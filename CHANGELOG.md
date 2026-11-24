@@ -77,7 +77,7 @@
   schema version is unchanged and the node kinds stay `Class` and `Function`. The block type is read
   from the `extra.hcl_type` the parser already wrote (`resource`, `data`, `module`, `variable`,
   `output`, `local`, `provider`) and is now returned as `hcl_type` by node results and by the steps of
-  `get_flow`. On a copy of acme-terraform the flow count went from 100 to 1067.
+  `get_flow`. On a copy of a large Terraform repository the flow count went from 100 to 1067.
 - `detect_changes_tool` with `pr` or `head` now scores the code a pull request adds. That code has
   no callers in the graph, so it used to look safe: a pull request adding 75 production symbols
   reported one changed function. `pull_request.new_code` gives the totals (symbols added, tests
