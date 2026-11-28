@@ -66,7 +66,7 @@ _ROW_EXTRA = (
     "arn_getter", "via", "target_source", "config_profile", "config_alternatives",
     "const_ref", "client_inferred", "constant", "client_factory", "parameter", "bound_via",
     "arg_form", "override_possible", "default_from", "target_alternatives", "env_key",
-    "env_forms", "variable",
+    "env_forms", "variable", "hops", "via_parameter", "call_sites",
 )
 #: What a client connection names besides the resource: never a user, password or query.
 _CONNECTION_FIELDS = (
