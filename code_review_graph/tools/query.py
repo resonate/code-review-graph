@@ -77,6 +77,7 @@ from .query_extras import (
     java_class_importers,
     match_route_endpoints,
     query_endpoints,
+    resolution_sentence,
     resolve_best,
 )
 
@@ -1497,10 +1498,7 @@ def _attach_resolution_notes(
     """Add how the target was read: a best pick, a route match, Java class-level rows."""
     if ambiguity:
         response.update(ambiguity)
-        response["summary"] += (
-            f" -- '{ambiguity['resolved_to']}' chosen of {ambiguity['alternatives_total'] + 1} "
-            "matches (see alternatives; strict=true returns the candidates instead)"
-        )
+        response["summary"] += " -- " + resolution_sentence(ambiguity)
     if route_endpoints:
         response["matched_endpoints"] = [endpoint_label(n) for n in route_endpoints[:10]]
         response["matched_endpoints_total"] = len(route_endpoints)
@@ -1915,6 +1913,8 @@ def query_graph(
                     ]
                     if exact_type_candidates:
                         candidates = exact_type_candidates
+                hint_narrowed = False
+                hint_matched = True
                 if file_hint and len(candidates) > 1:
                     # A hint only ever decides when it leaves exactly one candidate.
                     needle = file_hint.replace("\\", "/").lower()
@@ -1924,6 +1924,12 @@ def query_graph(
                     ]
                     if len(hinted) == 1:
                         candidates = hinted
+                    elif hinted and pattern == "callers_of" and not strict:
+                        # callers_of: the best match must lie in the hinted files.
+                        candidates = hinted
+                        hint_narrowed = True
+                    elif not hinted and pattern == "callers_of" and not strict:
+                        hint_matched = False
                 if len(candidates) == 1:
                     node = candidates[0]
                     target = node.qualified_name
@@ -1942,6 +1948,8 @@ def query_graph(
                         candidates = candidates[:_MAX_BARE_TARGET_CANDIDATES]
                     else:
                         candidate_count = store.count_search_nodes(target)
+                    if hint_narrowed:
+                        candidate_count = len(candidates)
                     if not strict and pattern in AUTO_RESOLVE_PATTERNS:
                         best = resolve_best(
                             store, candidates, target, pattern, root,
@@ -1950,6 +1958,9 @@ def query_graph(
                         if best is not None:
                             node, ambiguity = best
                             target = node.qualified_name
+                            if file_hint and pattern == "callers_of":
+                                ambiguity["file_hint"] = _sanitize_name(file_hint)
+                                ambiguity["file_hint_matched"] = hint_matched
                     ranked = (
                         [] if node else _rank_disambiguation_candidates(candidates, target, root)
                     )

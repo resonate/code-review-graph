@@ -386,8 +386,12 @@ def resolve_best(
     best_node, best_facts = ranked[0]
     if not best_facts["exact"]:
         return None
+    rest = ranked[1:]
+    if pattern == "callers_of":
+        # Most-called rival first: that is the one the caller is most likely to have meant.
+        rest = sorted(rest, key=lambda item: (-item[1]["in_degree"], item[0].qualified_name))
     alternatives = []
-    for node, facts in ranked[1:1 + _MAX_ALTERNATIVES]:
+    for node, facts in rest[:_MAX_ALTERNATIVES]:
         alternative = {
             "qualified_name": _field(_relative(node.qualified_name, root), spaces=True),
             "kind": _field(node.kind),
@@ -397,7 +401,7 @@ def resolve_best(
         if pattern == "callers_of":
             alternative["direct_callers"] = facts["in_degree"]
         alternatives.append(alternative)
-    fields = {
+    fields: dict[str, Any] = {
         "ambiguous": True,
         "resolved_to": _field(_relative(best_node.qualified_name, root), spaces=True),
         "alternatives": alternatives,
@@ -405,7 +409,27 @@ def resolve_best(
     }
     if pattern == "callers_of":
         fields["resolved_direct_callers"] = best_facts["in_degree"]
+        runner_up = max((f["in_degree"] for _n, f in rest), default=0)
+        # Close when the runner-up has at least half the best match's direct callers
+        # (a tie at zero counts), unless a file hint put the best match in place.
+        close = bool(rest) and not best_facts["near"] and (
+            runner_up * 2 >= best_facts["in_degree"]
+        )
+        fields["ambiguity_close"] = close
     return best_node, fields
+
+
+def resolution_sentence(fields: dict[str, Any]) -> str:
+    """One sentence saying which match answered, true to what the ranking found."""
+    total = int(fields.get("alternatives_total", 0)) + 1
+    sentence = f"resolved to {fields['resolved_to']} of {total} matches; alternatives listed"
+    if fields.get("file_hint_matched") is False:
+        sentence += f" (file_hint '{fields.get('file_hint')}' matched none of them)"
+    if fields.get("ambiguity_close"):
+        sentence += (
+            "; the top candidates have similar direct callers, so check alternatives"
+        )
+    return sentence + " (strict=true returns the candidates instead)"
 
 
 # ------------------------------------------------------------------ Java file importers
