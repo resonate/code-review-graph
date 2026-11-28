@@ -4,6 +4,12 @@
 
 ### Changed
 
+- New opt-in warm-up entry `search` for `CRG_CROSS_REPO_WARMUP_ORIGINS`: it reads every graph's
+  stamp and runs the real per-repo search for a query that matches nothing, so the pages of each
+  `nodes` table (which the substring scan of a name the full-text index misses reads) are in
+  the OS cache before the first registry-wide `cross_repo_search_tool` call. No answer changes.
+  The warm-up log no longer says "not fully cached" when only the page was cut: it says so only
+  when the budget skipped repos. Query side only; the index fingerprint does not move.
 - `cross_repo_requests_tool` (`feign` and `js`) is much faster on a large registry, with the same
   rows. The JS variable-route step reads an inverted (segment count, position, segment) index
   instead of every server route per call; one server index over all repos is built once per

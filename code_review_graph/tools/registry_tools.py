@@ -389,6 +389,11 @@ def _open_for_search(db_path: Path, *, lookup_only: bool = False) -> GraphStore:
     return GraphStore(str(db_path))
 
 
+#: The query the search warm-up runs: a name no node carries, so it finds nothing and changes
+#: no answer, while the substring scan it ends in reads the same pages every real search of a
+#: name the full-text index misses reads.
+_WARMUP_QUERY = "crgwarmupnosuchname"
+
 #: What ``_search_one_repo`` returns for a repo whose search the time budget cut off.
 _CUT_OFF: Any = object()
 #: SQLite virtual-machine steps between two looks at the clock while a search runs.
@@ -438,6 +443,39 @@ def _search_one_repo(
     except Exception as exc:
         logger.warning("Search failed for %s: %s", repo_path, exc)
         return None
+
+
+def warm_search() -> int:
+    """Prime the first registry-wide ``cross_repo_search_tool`` call; the number of repos warmed.
+
+    The first search after a start or a reindex is slow on a network disk, and what it waits for
+    is each graph file's pages: for a name the full-text index does not hold, the search ends in
+    a ``LIKE '%word%'`` scan of the whole ``nodes`` table, which no index can serve. Later calls
+    find those pages in the cache of the operating system, and a repeat of the same query is
+    answered from ``SEARCH_RESULTS``. This runs the real per-repo search (``_search_one_repo``,
+    the same statements, in the same order) for a query that matches nothing, on the shared
+    workers and within the call budget, and reads every graph stamp the real call reads (the
+    stamps are kept in ``repo_cache``). It never touches ``SEARCH_RESULTS`` or the cursor
+    bookkeeping, so no answer can change: the next real search computes its own rows, from
+    pages that are already in memory.
+    """
+    from ..registry import Registry
+
+    all_repos = Registry().list_repos()
+    if not all_repos:
+        return 0
+    workers = cross_repo_workers()
+    xf.prefetch_stamps(all_repos, workers)
+    budget = cross_repo_budget_seconds()
+    deadline = Deadline(budget, lambda: _now())
+    done = parallel_map_budget(
+        lambda item: _search_one_repo(
+            item[0], item[1], _WARMUP_QUERY, None, 1, deadline if item[0] else None,
+        ),
+        list(enumerate(all_repos)), workers, deadline.spent,
+    )
+    return sum(1 for found in done if found is not SKIPPED and found is not _CUT_OFF
+               and found is not None)
 
 
 #: Seconds the exact-name pass may spend on the repos the budget kept the full search
