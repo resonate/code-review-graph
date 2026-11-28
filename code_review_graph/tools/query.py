@@ -65,11 +65,11 @@ from ._common import (
     _error_response,
     _get_store,
     _resolve_graph_file_paths,
-    _resolve_graph_file_paths_with_unmatched,
     _unmatched_file_warning,
     _validate_positive_int,
 )
 from .change_scope import discover_changes_with_scope, record_explicit_scope, scoped
+from .path_resolve import resolve_graph_file_paths_with_unmatched
 from .query_extras import (
     AUTO_RESOLVE_PATTERNS,
     ENDPOINT_DIRECTIONS,
@@ -1269,7 +1269,7 @@ def get_impact_radius(
             data_dir=store.db_path.parent, tool="get_impact_radius_tool",
             detail_level=detail_level, files=len(changed_files), depth=max_depth,
         )
-        abs_files, unmatched_files = _resolve_graph_file_paths_with_unmatched(
+        abs_files, unmatched_files = resolve_graph_file_paths_with_unmatched(
             store, root, changed_files,
         )
         shown_unmatched, unmatched_total, unmatched_cut = _bounded(
