@@ -294,7 +294,10 @@ class TestNameTemplateScanner:
 
         from code_review_graph import name_templates as nt
 
-        block = 'resource "aws_s3_bucket" "b%d" {\n  bucket = "pre${x}"\n  tags = {\n  a = 1\n  }\n}\n'
+        block = (
+            'resource "aws_s3_bucket" "b%d" {\n  bucket = "pre${x}"\n'
+            "  tags = {\n  a = 1\n  }\n}\n"
+        )
         text = "".join(block % i for i in range(9000))
         assert len(text) < 1_048_576
         path = tmp_path / "big.tf"
