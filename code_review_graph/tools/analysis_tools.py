@@ -237,17 +237,14 @@ def get_hub_nodes_func(
                     found, only_config = with_config, True
             return found, only_config, found_stats
 
-        # The ranking reads only the edge columns and nodes it needs, in one scan each, so no
-        # whole-file in-memory copy is made; every cursor page reads the same untruncated
-        # ranking, kept per graph state (same key shape as ``cached_on_snapshot``).
-        state = file_state(store.db_path)
-        flags = (include_tests, exclude_leaf_primitives, include_config, include_generated,
-                 exclude_data_types, rank_by)
-        key = None if state is None else (
-            "hub_nodes", str(store.db_path), state,
-            *(("none",) if a is None else ("value", a) for a in flags),
+        # The ranking runs on an in-memory copy, so its statements see one consistent graph
+        # while the indexer writes the file; every cursor page reads the same untruncated ranking.
+        ranked, config_only, stats = cached_on_snapshot(
+            store, "hub_nodes",
+            (include_tests, exclude_leaf_primitives, include_config, include_generated,
+             exclude_data_types, rank_by),
+            compute,
         )
-        (ranked, config_only, stats), _ = RESULTS.get_or_compute(key, compute)
         page = paginate(
             ranked, top_n, _MAX_HUB_NODES, cursor,
             scope=make_scope(
