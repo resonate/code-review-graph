@@ -73,3 +73,22 @@ def test_a_rebound_parameter_and_a_value_from_a_path_stay_as_before(
     rows = _rows(tmp_path)
     assert "unresolved_reason" not in rows[_line('getObjectAsString(bucket, "k")')]
     assert _line("u.getBucket()") not in rows  # a call result is not a text argument
+
+
+def test_a_method_with_thousands_of_calls_is_read_once(tmp_path: Path) -> None:
+    import time
+
+    calls = "\n".join(
+        f"        client.getObjectAsString(bucket, \"k{i}\");" for i in range(3000)
+    )
+    source = SOURCE.split("    public void uri")[0].replace(
+        "    public void fixed",
+        "    public void many(String bucket) {\n" + calls + "\n    }\n    public void fixed",
+    ) + "}\n"
+    (tmp_path / "S3Client.java").write_text(source, encoding="utf-8")
+    started = time.perf_counter()
+    _nodes, edges = CodeParser(tmp_path).parse_file(tmp_path / "S3Client.java")
+    elapsed = time.perf_counter() - started
+    rows = [e for e in edges if (e.extra or {}).get("resolution") == "aws_sdk"]
+    assert len(rows) >= 1000
+    assert elapsed < 1.0

@@ -1614,6 +1614,7 @@ class _Java:
         self.v1_s3_vars: set[str] = set()
         self.string_vars: set[str] = set()
         self.var_types: dict[str, Optional[str]] = {}
+        self._method_facts: dict[tuple[int, int], tuple[str, frozenset[str], frozenset[str]]] = {}
         pairs: list[tuple[str, str]] = []
         self.props: dict[str, Optional[str]] = {}
         for node in _walk(root):
@@ -1792,6 +1793,8 @@ class _Java:
             or value.getter or value.const_ref
         ):
             return None
+        if len(self.out.edges) >= _MAX_EDGES_PER_FILE:
+            return None
         name = _text(node, self.src)
         method = node.parent
         while method is not None and method.type not in (
@@ -1800,25 +1803,35 @@ class _Java:
             method = method.parent
         if method is None or method.type == "lambda_expression":
             return None
+        key = (method.start_byte, method.end_byte)
+        facts = self._method_facts.get(key)
+        if facts is None:
+            facts = self._method_facts[key] = self._read_method(method)
+        fname, names, assigned = facts
+        if not fname or name not in names or name in assigned:
+            return None
+        return {
+            "parameter": name[:80], "parameter_function": fname[:80],
+            "unresolved_reason": PARAMETER_REASON,
+        }
+
+    def _read_method(self, method: Any) -> tuple[str, frozenset[str], frozenset[str]]:
+        """``(name, parameter names, names assigned in the body)``, read once per method."""
         params = method.child_by_field_name("parameters")
-        names = [
+        names = frozenset(
             _text(p.child_by_field_name("name"), self.src)
             for p in (params.named_children if params is not None else ())
             if p.type in ("formal_parameter", "spread_parameter")
             and p.child_by_field_name("name") is not None
-        ]
-        fname = method.child_by_field_name("name")
-        if name not in names or fname is None:
-            return None
+        )
+        assigned = set()
         for cur in _walk(method):
             if cur.type in ("assignment_expression", "update_expression"):
                 left = cur.child_by_field_name("left")
-                if left is not None and _text(left, self.src) == name:
-                    return None
-        return {
-            "parameter": name[:80], "parameter_function": _text(fname, self.src)[:80],
-            "unresolved_reason": PARAMETER_REASON,
-        }
+                if left is not None:
+                    assigned.add(_text(left, self.src))
+        fname = method.child_by_field_name("name")
+        return (_text(fname, self.src) if fname is not None else ""), names, frozenset(assigned)
 
     def _service_of(self, cls: str) -> Optional[tuple[str, str]]:
         if cls in self.classes:
