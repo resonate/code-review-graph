@@ -270,6 +270,16 @@ def _run_postprocess(
         except (sqlite3.Error, OSError, ValueError) as e:
             logger.warning("Config name resolution failed: %s", e)
             warnings.append(f"Config name resolution failed: {type(e).__name__}: {e}")
+        # The environment and parameter passes read what ``aws_config_names`` left, so they
+        # follow it. Without them here only ``run_post_processing`` (watch, ``postprocess``)
+        # bound names, and no build or update the indexer runs ever did.
+        from code_review_graph.postprocessing import (
+            _resolve_env_names,
+            _resolve_param_names,
+        )
+
+        _resolve_env_names(store, build_result, warnings)
+        _resolve_param_names(store, build_result, warnings)
 
     if postprocess == "none":
         _run_embedding_refresh(

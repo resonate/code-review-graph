@@ -265,3 +265,43 @@ def test_a_function_with_thousands_of_calls_is_read_once(tmp_path: Path) -> None
     _nodes, edges = CodeParser(root).parse_file(root / "big.py")
     assert time.perf_counter() - started < 1.0
     assert sum(1 for e in edges if (e.extra or {}).get("env_key")) >= 7
+
+
+def _built_extras(root: Path, **kwargs: Any) -> dict[int, dict[str, Any]]:
+    import sqlite3
+
+    from code_review_graph.tools.build import build_or_update_graph
+
+    result = build_or_update_graph(repo_root=str(root), **kwargs)
+    assert result["status"] in ("ok", "success"), result
+    conn = sqlite3.connect(root / ".code-review-graph" / "graph.db")
+    try:
+        rows = conn.execute(
+            "SELECT line, extra FROM edges WHERE kind = 'REFERENCES' AND json_valid(extra) "
+            "AND json_extract(extra, '$.resolution') = 'aws_sdk'"
+        ).fetchall()
+    finally:
+        conn.close()
+    return {line: json.loads(raw) for line, raw in rows}
+
+
+def test_build_entry_binds_env_names_from_units(tmp_path: Path) -> None:
+    """The server's indexer builds through ``build_or_update_graph``, not ``run_post_processing``.
+
+    The binding must happen on that path (every postprocess level), or a built graph keeps
+    ``env_key`` rows with no ``resolved_names``.
+    """
+    for level in ("full", "minimal", "none"):
+        root = tmp_path / level
+        (root / ".git").mkdir(parents=True)
+        for rel, text in FILES.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        extras = _built_extras(root.resolve(), full_rebuild=True, postprocess=level)
+        bound = [e for e in extras.values() if e.get("env_key") == "USER_PARAMETER"]
+        assert bound, level
+        assert bound[0]["resolved_names"] == {
+            "nonprod": "/app/nonprod/user", "prod": "/app/prod/user",
+        }, level
+        assert bound[0]["target_source"] == aws_env_names.SOURCE_UNIT, level
