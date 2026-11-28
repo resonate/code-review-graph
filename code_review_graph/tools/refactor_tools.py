@@ -12,7 +12,9 @@ from ..hints import generate_hints, get_session
 from ..incremental import find_project_root
 from ..paging import make_scope, paginate, shown_range
 from ..refactor import (
+    DEAD_CODE_CONFIDENCE,
     apply_refactor,
+    dead_code_reasons,
     find_dead_code,
     rename_edit_list,
     rename_preview,
@@ -32,7 +34,9 @@ from ._common import (
 # an uncapped ``dead_code`` sweep returned ~47k tokens on this repo alone.
 _MAX_REFACTOR_RESULTS = 150
 
-_MINIMAL_DEAD_FIELDS = ("name", "kind", "relative_path", "line", "test_support")
+_MINIMAL_DEAD_FIELDS = (
+    "name", "kind", "relative_path", "line", "test_support", "reason",
+)
 _MINIMAL_SUGGESTION_FIELDS = ("type", "description", "symbols")
 _MINIMAL_EDIT_FIELDS = ("file", "line", "confidence")
 
@@ -46,6 +50,12 @@ def _digest(edits: list[dict[str, Any]]) -> str:
     """Short digest of a rename's edit list, to tell a changed list from the same one."""
     text = json.dumps(edits, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _echo_cap(result: dict[str, Any], clamped: bool) -> None:
+    """Say so when the caller's max_results was cut down to the ceiling."""
+    if clamped:
+        result["max_results_applied"] = _MAX_REFACTOR_RESULTS
 
 
 def refactor_func(
@@ -102,6 +112,7 @@ def refactor_func(
             ),
         }
     _validate_positive_int(max_results, "max_results")
+    clamped = max_results > _MAX_REFACTOR_RESULTS
 
     store, root = _get_store(repo_root)
     try:
@@ -161,6 +172,7 @@ def refactor_func(
                 "truncated": page.truncated,
                 **page.fields(),
             }
+            _echo_cap(result, clamped)
             result["_hints"] = generate_hints(
                 "refactor_tool", result, get_session()
             )
@@ -180,6 +192,11 @@ def refactor_func(
                 stamp=graph_stamp(store),
             )
             dead, total = page.items, page.total
+            # Annotate the response copy only (rows are reused by suggest mode).
+            dead = [
+                {**row, "reason": reason}
+                for row, reason in zip(dead, dead_code_reasons(store, dead))
+            ]
             if detail_level == "minimal":
                 dead = _project(dead, _MINIMAL_DEAD_FIELDS)
             result = {
@@ -191,9 +208,11 @@ def refactor_func(
                 "dead_code": dead,
                 "total": total,
                 "test_support_total": test_support_total,
+                "confidence": DEAD_CODE_CONFIDENCE,
                 "truncated": page.truncated,
                 **page.fields(),
             }
+            _echo_cap(result, clamped)
             result["_hints"] = generate_hints(
                 "refactor_tool", result, get_session()
             )
@@ -218,6 +237,7 @@ def refactor_func(
                 "truncated": page.truncated,
                 **page.fields(),
             }
+            _echo_cap(result, clamped)
             result["_hints"] = generate_hints(
                 "refactor_tool", result, get_session()
             )

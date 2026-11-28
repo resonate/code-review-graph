@@ -82,7 +82,7 @@ class TestGenerateHints:
         hints = generate_hints("detect_changes_tool", result, session)
         assert len(hints["next_steps"]) <= _MAX_PER_CATEGORY
         assert len(hints["warnings"]) <= _MAX_PER_CATEGORY
-        assert len(hints["related"]) <= _MAX_PER_CATEGORY
+        assert len(hints.get("related", [])) <= _MAX_PER_CATEGORY
 
     def test_warnings_from_result_test_gaps(self):
         """test_gaps in result should produce a warning."""
@@ -107,25 +107,24 @@ class TestGenerateHints:
         session = SessionState()
         result = {"status": "ok", "risk_score": 0.3}
         hints = generate_hints("detect_changes_tool", result, session)
-        assert not any("High risk score" in w for w in hints["warnings"])
+        assert not any("High risk score" in w for w in hints.get("warnings", []))
 
     def test_generate_hints_empty_result(self):
         """An empty/minimal result should still return valid hints structure."""
         session = SessionState()
         hints = generate_hints("list_flows_tool", {}, session)
         assert "next_steps" in hints
-        assert "related" in hints
-        assert "warnings" in hints
         assert isinstance(hints["next_steps"], list)
-        assert isinstance(hints["related"], list)
-        assert isinstance(hints["warnings"], list)
+        # Empty related/warnings are omitted.
+        assert "related" not in hints
+        assert "warnings" not in hints
 
     def test_generate_hints_unknown_tool(self):
         """An unrecognized tool name should still return valid hints."""
         session = SessionState()
         hints = generate_hints("nonexistent_tool", {"status": "ok"}, session)
         assert hints["next_steps"] == []
-        assert hints["warnings"] == []
+        assert "warnings" not in hints
 
     def test_session_records_files(self):
         """Files from result should be tracked in session state."""
