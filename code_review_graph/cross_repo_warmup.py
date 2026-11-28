@@ -17,7 +17,11 @@ itself, so a client does not.
   origin already running is bounded by ``CRG_CROSS_REPO_BUDGET_SECONDS`` as any call is.
 * It never raises into the server and logs one line per origin with the seconds it took.
 
-``CRG_CROSS_REPO_WARMUP_ORIGINS`` is a comma list (default ``awssdk,feign,js``).
+``CRG_CROSS_REPO_WARMUP_ORIGINS`` is a comma list (default ``awssdk,feign,js``). The extra entry
+``search`` (opt-in, not in the default) primes the registry-wide ``cross_repo_search_tool``: it runs
+the real per-repo search for a query that matches nothing, so each graph's stamp is read and the
+pages of its ``nodes`` table are in the operating system's cache (the substring scan a name the
+full-text index misses ends in reads them all), and changes no answer.
 ``CRG_CROSS_REPO_WARMUP_INTERVAL_SECONDS`` (default 60) is the poll for changed graphs.
 
 A second, independent warm-up reads each registered repo's Git state. Change discovery
@@ -58,7 +62,7 @@ DEFAULT_INTERVAL_SECONDS = 60.0
 #: Origins ``cross_repo_requests_tool`` accepts; anything else in the list is ignored.
 KNOWN_ORIGINS = frozenset({
     "awssdk", "feign", "js", "stepfunction", "terraform", "workflow", "amqp", "trigger",
-    "external", "consumers",
+    "external", "consumers", "search",
 })
 
 
@@ -93,13 +97,37 @@ def registry_signature() -> tuple[Any, ...]:
 
 
 def _default_call(origin: str) -> Any:
-    from .tools.registry_tools import cross_repo_requests_func, warm_origin_context
+    from .tools.registry_tools import (
+        cross_repo_requests_func,
+        warm_origin_context,
+        warm_search,
+    )
 
+    if origin == "search":
+        # Not a ``cross_repo_requests_tool`` origin: primes the registry-wide
+        # ``cross_repo_search_tool`` (see ``warm_search``).
+        return {"status": "ok", "repos_warmed": warm_search()}
     reply = cross_repo_requests_func(origin=origin)
     # A client usually asks about some repos, and that call reads the context of the others
     # (``<origin>-context``), which the unscoped call above never does: fill it here too.
     warm_origin_context(origin)
     return reply
+
+
+def _truncation_note(reply: dict[str, Any]) -> str:
+    """What a ``truncated`` reply means for the cache.
+
+    ``truncated`` is also set when the answer holds more rows than one page: the per-repo reads
+    behind it are all cached, and the client's page 1 or any later page is served from them.
+    Only repos the call budget left out (``skipped_repos``) or could not read were not read, so
+    only those make the warm-up incomplete.
+    """
+    if not reply.get("truncated"):
+        return ""
+    skipped = reply.get("skipped_repos")
+    if skipped:
+        return f" (budget skipped {len(skipped)} repo(s): not fully cached)"
+    return " (page cut: every repo read, rows cached)"
 
 
 class Warmer:
@@ -199,8 +227,8 @@ class Warmer:
                 reply = self._call(origin)
                 status = reply.get("status", "ok") if isinstance(reply, dict) else "ok"
                 outcome = str(status)
-                if isinstance(reply, dict) and reply.get("truncated"):
-                    outcome += " (truncated: not fully cached)"
+                if isinstance(reply, dict):
+                    outcome += _truncation_note(reply)
             except Exception as exc:
                 outcome = f"failed: {type(exc).__name__}"
             seconds = self._clock() - begun

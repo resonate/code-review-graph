@@ -67,7 +67,7 @@ def test_an_error_in_one_origin_is_logged_and_the_next_still_runs(caplog):
     with caplog.at_level(logging.INFO, logger=cw.logger.name):
         report = warmer.run_pass()
     assert [r[2] for r in report] == [
-        "ok", "failed: RuntimeError", "ok (truncated: not fully cached)",
+        "ok", "failed: RuntimeError", "ok (page cut: every repo read, rows cached)",
     ]
 
 
