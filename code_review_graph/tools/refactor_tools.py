@@ -66,6 +66,46 @@ def _dead_code_rows(
         return find_dead_code(store, kind=kind, file_pattern=file_pattern, root=root)
     return rows
 
+def _annotate_and_count(
+    store: Any, rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], int]:
+    """Annotated copies of *rows* plus the whole-list counts (reason, kind group, test support)."""
+    all_dead = annotate_dead_code(store, rows)
+    counts_by_reason: dict[str, int] = {}
+    counts_by_kind_group: dict[str, int] = {}
+    for row in all_dead:
+        counts_by_reason[row["reason"]] = counts_by_reason.get(row["reason"], 0) + 1
+        group = dead_code_kind_group(row)
+        counts_by_kind_group[group] = counts_by_kind_group.get(group, 0) + 1
+    test_support_total = sum(1 for d in rows if d.get("test_support"))
+    return all_dead, counts_by_reason, counts_by_kind_group, test_support_total
+
+
+def _dead_code_annotated(
+    store: Any, kind: str | None, file_pattern: str | None, root: Any,
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], int]:
+    """Annotated dead-code rows and their counts, computed once per graph state.
+
+    Same key arguments, source-signature recheck and fallback as :func:`_dead_code_rows`,
+    under its own cache name. The cached rows and count dicts are shared: callers must not
+    change them (the reply copies the count dicts).
+    """
+    def compute() -> tuple[Any, ...]:
+        reads: set[str] = set()
+        rows = find_dead_code(
+            store, kind=kind, file_pattern=file_pattern, root=root, source_reads=reads,
+        )
+        return (*_annotate_and_count(store, rows), reads, source_signature(reads))
+
+    all_dead, by_reason, by_group, support, reads, signature = cached_on_snapshot(
+        store, "dead_code_annotated", (kind, file_pattern, str(root)), compute,
+    )
+    if source_signature(reads) != signature:
+        rows = find_dead_code(store, kind=kind, file_pattern=file_pattern, root=root)
+        return _annotate_and_count(store, rows)
+    return all_dead, by_reason, by_group, support
+
+
 _MINIMAL_DEAD_FIELDS = (
     "name", "kind", "relative_path", "line", "test_support", "reason",
 )
@@ -227,17 +267,11 @@ def refactor_func(
             return result
 
         elif mode == "dead_code":
-            cached_rows = _dead_code_rows(store, kind, file_pattern, root)
-            test_support_total = sum(1 for d in cached_rows if d.get("test_support"))
-            # Annotate every row (not just the page) so the counts describe the whole
-            # list. The copies carry reason; the cached rows are untouched.
-            all_dead = annotate_dead_code(store, cached_rows)
-            counts_by_reason: dict[str, int] = {}
-            counts_by_kind_group: dict[str, int] = {}
-            for row in all_dead:
-                counts_by_reason[row["reason"]] = counts_by_reason.get(row["reason"], 0) + 1
-                group = dead_code_kind_group(row)
-                counts_by_kind_group[group] = counts_by_kind_group.get(group, 0) + 1
+            all_dead, by_reason, by_group, test_support_total = _dead_code_annotated(
+                store, kind, file_pattern, root,
+            )
+            counts_by_reason = dict(by_reason)
+            counts_by_kind_group = dict(by_group)
             scope = make_scope(
                 "refactor_tool", mode=mode, kind=kind, file_pattern=file_pattern,
             )
