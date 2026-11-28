@@ -513,7 +513,7 @@ server, which holds only each repository's default branch, answers. The reply sa
 
 `files_considered` shows the size of a large last commit; the usual `max_results`, `max_files`,
 `max_flows` and `detail_level` limits still bound the payload. To widen the scope pass `pr`, `head`
-(with `base` for a stacked pull request), `base` for a larger range such as `base="HEAD~20"`, or
+(with `base` for a stacked pull request; with `pr`, `base` is a branch or a full commit SHA), `base` for a larger range such as `base="HEAD~20"`, or
 `changed_files`. A named change reports `scope.kind: "explicit"` with a `source` (`changed_files`,
 `base`, `pull_request` or `head`) and no hint. When no commit range can be resolved (no git
 history, or no commit yet) the reply is `status: "error"` and the message carries the same hint.
@@ -649,7 +649,10 @@ are not importers.
 and `paging_hint` says how to read the rest (`next_cursor`, or a larger `max_results`). In standard
 mode `edges` are capped with the rows, and for `callees_of` only the first edge of each target
 keeps its `ambiguous_targets` / `unresolved_targets` list, as its row does (the `*_target_count`
-fields stay on every edge).
+fields stay on every edge). A default (no `max_results`) standard `callees_of` page is also cut at
+about 30 000 characters of rows and edges: `size_capped` is `true`, `results_total` and
+`edges_total` hold the full counts, `results_truncated` and `edges_truncated` say rows remain, and
+`next_cursor` reads them. An explicit `max_results` is never size-capped.
 
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the
