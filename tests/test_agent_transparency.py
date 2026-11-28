@@ -247,7 +247,7 @@ class TestSymbolDisambiguation:
         finally:
             store.close()
 
-        result = query_graph("callers_of", "process", str(root))
+        result = query_graph("callers_of", "process", str(root), strict=True)
 
         assert result["status"] == "ambiguous"
         assert result["candidates"] == result["disambiguation"]
@@ -486,7 +486,7 @@ class TestSymbolDisambiguation:
         finally:
             store.close()
 
-        result = query_graph("callers_of", "Handler.Process", str(root))
+        result = query_graph("callers_of", "Handler.Process", str(root), strict=True)
 
         assert result["status"] == "ambiguous"
         assert f"matches {over_cap} node(s)" in result["summary"]

@@ -342,7 +342,9 @@ def _ambiguous_graph(repo):
 def test_file_hint_narrows_an_ambiguous_name(repo):
     ctrl, mgr = _ambiguous_graph(repo)
 
-    plain = query_graph(pattern="callers_of", target="createAttribute", repo_root=str(repo.root))
+    plain = query_graph(
+        pattern="callers_of", target="createAttribute", repo_root=str(repo.root), strict=True,
+    )
     assert plain["status"] == "ambiguous"
 
     hinted = query_graph(
@@ -357,7 +359,7 @@ def test_a_hint_matching_nothing_stays_ambiguous(repo):
     _ambiguous_graph(repo)
     result = query_graph(
         pattern="callers_of", target="createAttribute", repo_root=str(repo.root),
-        file_hint="nowhere",
+        file_hint="nowhere", strict=True,
     )
     assert result["status"] == "ambiguous"
     assert result["candidate_count"] == 2
@@ -367,6 +369,6 @@ def test_a_hint_matching_both_stays_ambiguous(repo):
     _ambiguous_graph(repo)
     result = query_graph(
         pattern="callers_of", target="createAttribute", repo_root=str(repo.root),
-        file_hint="Attribute",
+        file_hint="Attribute", strict=True,
     )
     assert result["status"] == "ambiguous"

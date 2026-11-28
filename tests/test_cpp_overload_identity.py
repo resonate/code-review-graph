@@ -119,7 +119,7 @@ void caller() { process(1); }
     finally:
         store.close()
 
-    ambiguous = query_graph("callers_of", "process", repo_root=str(tmp_path))
+    ambiguous = query_graph("callers_of", "process", repo_root=str(tmp_path), strict=True)
     assert ambiguous["status"] == "ambiguous"
     assert {
         candidate["qualified_name"] for candidate in ambiguous["disambiguation"]
@@ -379,7 +379,7 @@ def test_cpp_candidate_metadata_is_bounded_and_reports_truncation(tmp_path: Path
     assert callees["edges"][0]["ambiguous_target_count"] == 25
     assert callees["edges"][0]["ambiguous_targets_truncated"] is True
 
-    ambiguous = query_graph("callers_of", "process", repo_root=str(tmp_path))
+    ambiguous = query_graph("callers_of", "process", repo_root=str(tmp_path), strict=True)
     assert ambiguous["status"] == "ambiguous"
     assert len(ambiguous["disambiguation"]) == 20
     assert ambiguous["candidate_count"] == 25

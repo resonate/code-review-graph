@@ -156,7 +156,9 @@ def test_dotted_query_rechecks_ambiguity_after_addition_and_deletion(tmp_path, d
         store.store_file_batch(
             [(str(second), [function(second, "run", parent="Outer.Service")], [], "")]
         )
-    ambiguous = query_graph("callers_of", target, repo_root=str(root), detail_level=detail)
+    ambiguous = query_graph(
+        "callers_of", target, repo_root=str(root), detail_level=detail, strict=True,
+    )
     assert ambiguous["status"] == "ambiguous"
     assert ambiguous["candidate_count"] == 2
     assert {node["qualified_name"] for node in ambiguous["candidates"]} == {
