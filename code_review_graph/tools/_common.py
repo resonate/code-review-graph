@@ -245,6 +245,33 @@ def _open_graph_store(db_path: Path, command: str):
         return GraphStore(db_path)
 
 
+def _graph_has_file_under_root(store: GraphStore, root: Path) -> bool:
+    """Whether one File node sits under *root*: the case ``assert_graph_serves_root`` accepts.
+
+    That check reads every File row (sorted) to find the first path under the root, which on a
+    graph file on a network disk is a scattered read of the whole node table before any tool
+    has answered. A graph built for this root holds such a path, and one range read on the
+    ``file_path`` index finds it. A hit means the check would return without raising, so the
+    check is skipped; no hit (a graph of relative paths, another spelling of the root, a
+    foreign graph) runs the full check, which decides as it always did.
+    """
+    from ..incremental import _canonical_repo_root
+
+    prefix = normalize_file_path(_canonical_repo_root(root))
+    prefix = prefix if prefix.endswith("/") else prefix + "/"
+    # Every string that starts with *prefix* sorts in [prefix, prefix with its last character
+    # bumped); the prefix ends in "/", so the bound is the same text ending in "0".
+    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    try:
+        row = store._conn.execute(
+            "SELECT 1 FROM nodes WHERE file_path >= ? AND file_path < ? AND kind = 'File' LIMIT 1",
+            (prefix, upper),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 def _get_store(
     repo_root: str | None = None,
     *,
@@ -268,7 +295,8 @@ def _get_store(
         db_path = get_db_path(root)
     store = _open_graph_store(db_path, "build") if recover_corrupt else GraphStore(db_path)
     try:
-        assert_graph_serves_root(root, store)
+        if not _graph_has_file_under_root(store, root):
+            assert_graph_serves_root(root, store)
     except BaseException:
         store.close()
         raise
