@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ..analysis_snapshot import cached_on_snapshot
 from ..graph_counts import graph_stamp
 from ..hints import generate_hints, get_session
 from ..incremental import find_project_root
@@ -18,6 +19,7 @@ from ..refactor import (
     find_dead_code,
     rename_edit_list,
     rename_preview,
+    source_signature,
     suggest_refactorings,
 )
 from ._common import (
@@ -33,6 +35,35 @@ from ._common import (
 # Hard ceiling. Dead-code and suggestion lists grow with the repository:
 # an uncapped ``dead_code`` sweep returned ~47k tokens on this repo alone.
 _MAX_REFACTOR_RESULTS = 150
+
+
+def _dead_code_rows(
+    store: Any, kind: str | None, file_pattern: str | None, root: Any,
+) -> list[dict[str, Any]]:
+    """Every dead-code row, computed once per graph state and reused by every page.
+
+    The key holds ``kind``, ``file_pattern`` and ``root`` (the arguments that change the
+    row set) plus the graph path and file state (added by ``cached_on_snapshot``).
+    ``find_dead_code`` also reads source files that are not in the graph: JS/TS sources,
+    the first lines of each candidate file (ANTLR header) and the repo-root config files.
+    It reports every path it looked at, and the cached entry stores their size and mtime.
+    A hit is used only while those still match; otherwise the rows are recomputed on the
+    live store and not cached, so the reply equals the uncached one even after a source
+    edit that the graph has not seen.
+    """
+    def compute() -> tuple[list[dict[str, Any]], set[str], Any]:
+        reads: set[str] = set()
+        rows = find_dead_code(
+            store, kind=kind, file_pattern=file_pattern, root=root, source_reads=reads,
+        )
+        return rows, reads, source_signature(reads)
+
+    rows, reads, signature = cached_on_snapshot(
+        store, "dead_code", (kind, file_pattern, str(root)), compute,
+    )
+    if source_signature(reads) != signature:
+        return find_dead_code(store, kind=kind, file_pattern=file_pattern, root=root)
+    return rows
 
 _MINIMAL_DEAD_FIELDS = (
     "name", "kind", "relative_path", "line", "test_support", "reason",
@@ -179,9 +210,7 @@ def refactor_func(
             return result
 
         elif mode == "dead_code":
-            all_dead = find_dead_code(
-                store, kind=kind, file_pattern=file_pattern, root=root
-            )
+            all_dead = _dead_code_rows(store, kind, file_pattern, root)
             test_support_total = sum(1 for d in all_dead if d.get("test_support"))
             page = paginate(
                 all_dead,
