@@ -552,6 +552,31 @@ def _rank_disambiguation_candidates(
     ]
 
 
+def _flag_pr_files_not_indexed(
+    response: dict[str, Any], unmatched_files: list[str], pull_request: bool,
+) -> None:
+    """Say, machine-readably, that a pull-request radius skipped files the graph lacks.
+
+    The graph holds the base tree, so a file the pull request adds has no nodes and the
+    radius silently covers less than the diff. ``pr_blast_radius_tool`` parses the changed
+    files in memory, so added files count there. No change when every file is indexed.
+    """
+    if not pull_request or not unmatched_files:
+        return
+    count = len(unmatched_files)
+    sample = unmatched_files[:5]
+    shown = ", ".join(sample) + (f" (+{count - len(sample)} more)" if count > len(sample) else "")
+    response["files_not_indexed"] = count
+    response.setdefault("warnings", []).append(
+        f"{count} changed file(s) of this pull request are not in the graph and are not "
+        f"part of this radius (first {len(sample)}: {shown})"
+    )
+    response["hint"] = (
+        "Use pr_blast_radius_tool for this pull request: it parses the changed files in "
+        "memory, so files the pull request adds are counted."
+    )
+
+
 def _compact_impact_response(
     result: dict[str, Any], root: Path, changed_files: list[str],
     unmatched_files: list[str], max_files: int, resolution: str,
@@ -1301,6 +1326,9 @@ def get_impact_radius(
                 )
                 if confidence:
                     compact_response["confidence"] = confidence
+            _flag_pr_files_not_indexed(
+                compact_response, unmatched_files, pr is not None or bool(head),
+            )
             attach_context_savings(
                 compact_response, original_tokens=original_tokens, call=history_call,
             )
@@ -1442,6 +1470,9 @@ def get_impact_radius(
             }
             if confidence:
                 minimal_response["confidence"] = confidence
+            _flag_pr_files_not_indexed(
+                minimal_response, unmatched_files, pr is not None or bool(head),
+            )
             attach_context_savings(
                 minimal_response, original_tokens=original_tokens, call=history_call,
             )
@@ -1471,6 +1502,7 @@ def get_impact_radius(
         }
         if confidence:
             response["confidence"] = confidence
+        _flag_pr_files_not_indexed(response, unmatched_files, pr is not None or bool(head))
         attach_context_savings(response, original_tokens=original_tokens, call=history_call)
         return response
     except ChangeDiscoveryError as exc:
