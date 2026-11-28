@@ -34,6 +34,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import name_templates
 from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES
 
 AWSSDK_REASONS = (
@@ -102,6 +103,7 @@ _MODULE_SOURCES = {"aws_s3_bucket": ("s3", "bucket")}
 RES = "~res"          # (RES, terraform type, label)  a resource block of a type of interest
 DATA = "~data"        # (DATA, terraform type, ~folded label)
 MODULE = "~module"    # (MODULE, "", ~folded label)
+RESLOC = "~resloc"    # (RESLOC, terraform type, label)  "<file>\0<line>" of that resource block
 MODULE_SRC = "~modsrc"  # (MODULE_SRC, terraform type, "")  a wrapper module of that type
 DIR = "~dir"          # (DIR, "lambda", ~folded directory name) under a *lambda* folder
 
@@ -119,8 +121,9 @@ def _fold(name: str) -> str:
 def read_facts(store: Any, found: dict[tuple[str, str, str], str]) -> None:
     """Add the data, module, label and directory facts of one graph to *found*."""
     conn = store._conn
-    for (name,) in conn.execute(
-        "SELECT name FROM nodes WHERE language = 'hcl' AND kind = 'Class' "
+    for name, node_file, node_line in conn.execute(
+        "SELECT name, file_path, line_start FROM nodes WHERE language = 'hcl' "
+        "AND kind = 'Class' "
         "AND (name LIKE 'resource.aws\\_%' ESCAPE '\\' OR name LIKE 'data.aws\\_%' ESCAPE '\\' "
         "OR name LIKE 'module.%')"
     ):
@@ -131,6 +134,7 @@ def read_facts(store: Any, found: dict[tuple[str, str, str], str]) -> None:
             found.setdefault((DATA, parts[1], "~" + _fold(parts[2])), "data_block")
         elif len(parts) == 3 and parts[1] in _TYPES:
             found.setdefault((RES, parts[1], parts[2]), "resource_block")
+            found.setdefault((RESLOC, parts[1], parts[2]), f"{node_file}\x00{node_line or 0}")
     for (target,) in conn.execute(
         "SELECT target_qualified FROM edges WHERE kind = 'IMPORTS_FROM' "
         "AND (file_path LIKE '%.tf' OR file_path LIKE '%.hcl') "
@@ -217,29 +221,46 @@ def annotate_awssdk(
                     literal.setdefault(index, set()).add(
                         (extra["terraform_type"], str(extra.get("terraform_label"))),
                     )
-    dynamic: dict[str, list[str]] = {}
+    decls: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
-    def dynamic_repos(service: str) -> list[str]:
-        """Repos that declare a resource of *service* whose name was not read as a literal."""
-        if service not in dynamic:
-            types = [t for t, (svc, _kind) in _TYPES.items() if svc == service]
-            names: list[str] = []
-            for index, repo in enumerate(all_repos):
-                facts = _facts(known, repo)
-                hit = False
-                for rtype in types:
-                    if (MODULE_SRC, rtype, "") in facts:
-                        hit = True
-                    if any(
-                        key[0] == RES and key[1] == rtype
-                        and (rtype, key[2]) not in literal.get(index, ())
-                        for key in facts
+    def declarations(service: str, kind: str) -> list[dict[str, Any]]:
+        """Declarations of *service* whose name was not read as a literal, with their templates.
+
+        ``templates`` is ``None`` when the name expression cannot be read (a wrapper module, a
+        variable, a function call, an unreadable file): such a declaration could be any name.
+        """
+        key = (service, kind)
+        if key in decls:
+            return decls[key]
+        types = [t for t, (svc, _k) in _TYPES.items() if svc == service and _k == kind]
+        types = types or [t for t, (svc, _k) in _TYPES.items() if svc == service]
+        found: list[dict[str, Any]] = []
+        for index, repo in enumerate(all_repos):
+            facts = _facts(known, repo)
+            alias = str(repo.get("alias") or Path(str(repo["path"])).name)
+            for rtype in types:
+                if (MODULE_SRC, rtype, "") in facts:
+                    found.append({"repo": alias, "templates": None})
+                for fkey in facts:
+                    if (
+                        fkey[0] != RES or fkey[1] != rtype
+                        or (rtype, fkey[2]) in literal.get(index, ())
                     ):
-                        hit = True
-                if hit:
-                    names.append(str(repo.get("alias") or Path(str(repo["path"])).name))
-            dynamic[service] = names
-        return dynamic[service]
+                        continue
+                    templates, where, expr = None, None, None
+                    loc = facts.get((RESLOC, rtype, fkey[2]))
+                    if loc:
+                        file, _, line = loc.partition("\x00")
+                        path = file if Path(file).is_absolute() else str(Path(repo["path"]) / file)
+                        expr = name_templates.name_expression(path, rtype, fkey[2])
+                        templates = name_templates.templates_of(expr)
+                        where = (path, int(line or 0), Path(str(repo["path"])))
+                    found.append({
+                        "repo": alias, "templates": templates, "type": rtype, "label": fkey[2],
+                        "expression": expr, "where": where, "index": index,
+                    })
+        decls[key] = found
+        return found
 
     for row in pending:
         service, name = row["target_kind"], str(row["target_name"])
@@ -250,14 +271,59 @@ def annotate_awssdk(
             reason = "test_double"
         elif service not in _LOOKUP_SERVICES:
             reason = "no_owner_lookup"
-        elif dynamic_repos(service):
-            reason = "declared_name_dynamic"
-            row["dynamic_declared_in"] = dynamic_repos(service)[:_MAX_DYNAMIC_REPOS]
         else:
-            reason = "not_declared_in_registry"
+            possible = [
+                d for d in declarations(service, str(row.get("resource_kind") or ""))
+                if name_templates.compatible(name, d["templates"])
+            ]
+            readable = [
+                d for d in possible
+                if d["templates"] is not None and d.get("where")
+                and any(not exact and len(prefix) >= _MIN_TEMPLATE_PREFIX
+                        for prefix, exact in d["templates"])
+            ]
+            if len(readable) == 1 and len(possible) == 1:
+                _link_by_template(row, readable[0])
+                continue
+            if possible:
+                reason = "declared_name_dynamic"
+                repos = list(dict.fromkeys(d["repo"] for d in possible))
+                row["dynamic_declared_in"] = repos[:_MAX_DYNAMIC_REPOS]
+            else:
+                reason = "not_declared_in_registry"
         row["not_found_reason"] = reason
 
 
+def _link_by_template(row: dict[str, Any], decl: dict[str, Any]) -> None:
+    """Turn a ``not_found`` row into a LOW confidence ``matched`` one: the only declaration
+    whose literal name prefix fits the row's name. Never an exact match."""
+    path, line, root = decl["where"]
+    try:
+        file = str(Path(path).relative_to(root))
+    except ValueError:
+        file = path
+    row["status"] = "matched"
+    row["target_repo"] = decl["repo"]
+    row["matched_via"] = "name_template"
+    row["confidence"] = "low"
+    from .graph import _sanitize_name
+
+    prefixes = [_sanitize_name(p, _MAX_TEMPLATE_TEXT) for p, _exact in decl["templates"]]
+    row["declared_by"] = {
+        "repo": _sanitize_name(str(decl["repo"]), _MAX_TEMPLATE_TEXT),
+        "file": _sanitize_name(file, _MAX_TEMPLATE_TEXT), "line": line,
+        # The parsed literal prefix(es) of the name template, never the raw expression.
+        "name": _sanitize_name(" | ".join(prefixes) + "*", _MAX_TEMPLATE_TEXT),
+        "terraform_type": decl["type"],
+    }
+    row["name_template_prefixes"] = prefixes
+    row.pop("not_found_reason", None)
+
+
+#: A template prefix shorter than this fits too many names to be a join.
+_MIN_TEMPLATE_PREFIX = 8
+#: Longest repo-sourced string put in a ``name_template`` row.
+_MAX_TEMPLATE_TEXT = 200
 _MAX_DYNAMIC_REPOS = 5
 
 

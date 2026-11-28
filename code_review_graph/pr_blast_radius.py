@@ -388,15 +388,40 @@ def fetch_pull_request(repo_root: str, pr: int, base: Optional[str]) -> tuple[st
     head = resolve_commit(repo_root, pull_ref, "head")
     if base:
         _safe_ref(base, "base")
-        base_ref = f"refs/crg/base/{pr}"
-        try:
-            _scratch_fetch(repo_root, f"+refs/heads/{base}:{base_ref}", "base")
-            return resolve_commit(repo_root, base_ref, "base"), head
-        except PullRequestError as exc:
-            raise PullRequestError(
-                f"base {base!r} could not be fetched from origin: {exc}"
-            ) from exc
+        return _fetch_base(repo_root, base, f"refs/crg/base/{pr}"), head
     return resolve_commit(repo_root, default_branch(repo_root), "base"), head
+
+
+_ABBREVIATED_SHA = re.compile(r"[0-9a-fA-F]{7,39}")
+
+
+def _fetch_base(repo_root: str, base: str, dest: str) -> str:
+    """The commit of a pull request's ``base``: a branch, or a commit id of the base's history.
+
+    A full 40-character SHA that the checkout has is used as it stands, else it is fetched by
+    value (GitHub accepts that for a reachable commit). An abbreviated id is looked up in the
+    checkout, then tried as a branch name. A failure says to pass the branch name.
+    """
+    hint = "pass the base as a branch name (for example 'main') or a full 40-character SHA"
+    hexlike = bool(_COMMIT_RE.fullmatch(base) or _ABBREVIATED_SHA.fullmatch(base))
+    if hexlike:
+        try:
+            return resolve_commit(repo_root, base, "base")
+        except PullRequestError:
+            pass
+    spec = f"{base}:{dest}" if _COMMIT_RE.fullmatch(base) else f"+refs/heads/{base}:{dest}"
+    try:
+        _scratch_fetch(repo_root, spec, "base")
+        return resolve_commit(repo_root, dest, "base")
+    except PullRequestError as exc:
+        if _ABBREVIATED_SHA.fullmatch(base):
+            raise PullRequestError(
+                f"base {base!r} looks like an abbreviated commit id: it is not in this checkout "
+                f"and no branch has that name, and Git cannot fetch an abbreviated id; {hint}"
+            ) from exc
+        raise PullRequestError(
+            f"base {base!r} could not be fetched from origin: {exc}; {hint}"
+        ) from exc
 
 
 def default_branch(repo_root: str) -> str:

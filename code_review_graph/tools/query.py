@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections import defaultdict, deque
@@ -140,6 +141,10 @@ _JAVA_FQN_PART = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 #: A test block's name, such as ``it:adds@L12``, which ends in its line number.
 _TEST_BLOCK_NAME = re.compile(r"@L\d+$")
 _MAX_DOTTED_TARGET_CANDIDATES = 100
+#: Characters of ``results`` plus ``edges`` a default ``callees_of`` page may hold. A row with
+#: its edge is about 600 characters, so the 100-row page cap alone allowed ~65 000; rows past
+#: the budget are left for ``next_cursor``. An explicit ``max_results`` is never size-capped.
+_MAX_CALLEES_PAGE_CHARS = 40_000
 _MAX_BARE_TARGET_CANDIDATES = 20
 
 #: Patterns whose rows describe one edge, so a call site can be attached and
@@ -1599,6 +1604,12 @@ def query_graph(
         Matching nodes and their aligned edges, with total and omitted counts.
         ``next_cursor`` is present when more rows remain, and a page after the
         first adds ``offset``.
+        A default (no ``max_results``) standard ``callees_of`` page also stops at about
+        40 000 characters of rows and edges, whichever comes first with the 100-row cap:
+        ``size_capped`` is then true, ``results_total``/``edges_total`` are the full counts,
+        ``results_truncated``/``edges_truncated`` say rows remain, and ``next_cursor`` reads
+        them. An explicit ``max_results`` is not size-capped.
+
         For callers_of, callees_of and references_to each row also carries the
         ``call_site`` it was found at, one row per call site rather than one
         per node, plus a ``resolution_split`` saying how much of the answer is
@@ -1700,6 +1711,11 @@ def query_graph(
         children_note: str | None = None
         # Results matched by a name or an unpinned call, not a traced edge.
         inferred_results = 0
+        size_budget = (
+            _MAX_CALLEES_PAGE_CHARS
+            if pattern == "callees_of" and max_results is None and not minimal else None
+        )
+        size_state = {"used": 0, "cut": False}
         # (dedupe key, row, edge) for the call-site patterns, collected before
         # emission so repeats can be interleaved behind first sightings.
         call_sites: list[tuple[str, dict[str, Any], GraphEdge]] = []
@@ -1712,7 +1728,9 @@ def query_graph(
                 inferred_results += 1
             if total_results <= page_offset or len(results) >= response_limit:
                 return
-            results.append(result)
+            if size_state["cut"]:
+                return
+            edge_dict: dict[str, Any] | None = None
             if edge is not None:
                 edge_dict = edge_to_dict(edge)
                 if pattern == "callees_of" and "candidates" not in result:
@@ -1722,6 +1740,16 @@ def query_graph(
                     # counts stay on every edge.
                     edge_dict.pop("ambiguous_targets", None)
                     edge_dict.pop("unresolved_targets", None)
+            if size_budget is not None:
+                cost = len(json.dumps(result, default=str)) + (
+                    len(json.dumps(edge_dict, default=str)) if edge_dict is not None else 0
+                )
+                if results and size_state["used"] + cost > size_budget:
+                    size_state["cut"] = True
+                    return
+                size_state["used"] += cost
+            results.append(result)
+            if edge_dict is not None:
                 edges_out.append(edge_dict)
 
         # One row per call site means the same node is looked up once per
@@ -2666,6 +2694,11 @@ def query_graph(
         elif results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
         paging_hint: str | None = None
+        if size_state["cut"]:
+            summary += (
+                f" (page cut at about {_MAX_CALLEES_PAGE_CHARS} characters; "
+                "max_results sets a page size without that cap)"
+            )
         if results_omitted and page.next_cursor is not None:
             paging_hint = (
                 f"{results_omitted} more row(s): pass cursor=<next_cursor> for the next page "
@@ -2802,6 +2835,13 @@ def query_graph(
             "edges": edges_out,
             **page.fields(),
         }
+        if pattern == "callees_of":
+            response["results_total"] = total_results
+            response["results_truncated"] = results_omitted > 0
+            response["edges_total"] = total_results
+            response["edges_truncated"] = results_omitted > 0
+            if size_state["cut"]:
+                response["size_capped"] = True
         if pattern == "tests_for":
             response["tests_direct"] = tests_direct
             response["tests_inferred"] = tests_inferred

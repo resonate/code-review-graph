@@ -349,12 +349,18 @@ def _summarise_repo(
         ]),
     }
     counts: dict[str, int] = {}
+    omitted: dict[str, int] = {}
     for kind, key in _CATEGORIES:
         found = _dedupe(items[kind])
         if found:
             counts[key] = len(found)
             summary[key] = found[:MAX_ITEMS]
+            if len(found) > MAX_ITEMS:
+                omitted[key] = len(found) - MAX_ITEMS
     summary["counts"] = counts
+    if omitted:
+        # ``counts`` is the full number; each list stops at MAX_ITEMS (see ``omitted``).
+        summary["omitted"] = omitted
     return summary
 
 
