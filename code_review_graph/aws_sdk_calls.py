@@ -45,7 +45,7 @@ from typing import Any, NamedTuple, Optional
 from . import aws_terraform_wiring as _wiring
 from . import terraform_names as _tfnames
 from .config_keys import normalize_spring_config_key
-from .infra_references import aws_external_target, reduce_arn
+from .infra_references import aws_external_target, reduce_arn, reduce_env_literal
 from .java_config_hops import follow, getter_chain
 
 __all__ = [
@@ -98,6 +98,13 @@ class Val(NamedTuple):
     #: UPPER_CASE name of a constant that is not in this file (``BUCKET`` or ``consts.BUCKET``).
     #: Joined at build time with the resource-like module constants of the repo.
     const_ref: Optional[str] = None
+    #: The environment variable the value is read from (``os.environ["X"]``, directly or
+    #: through a constant or a local that is assigned once). The value is never read: the build
+    #: step ``aws_env_names`` looks the variable up in the Terragrunt unit that deploys the file.
+    env_key: Optional[str] = None
+    #: The literal default of ``os.environ.get("X", "default")`` / ``os.getenv`` / ``... or
+    #: "default"`` when it can be a resource name. Only a default the unit does not override.
+    env_default: Optional[str] = None
 
 
 class _Svc(NamedTuple):
@@ -552,6 +559,11 @@ class _Out:
                 info["placeholder"] = placeholder[:128]
             if value.const_ref:
                 info["const_ref"] = value.const_ref[:80]
+            if value.env_key and _ENV_KEY.fullmatch(value.env_key):
+                info["env_key"] = value.env_key
+                default = reduce_env_literal(value.env_key, value.env_default)
+                if default is not None:
+                    info["env_default"] = default
             if value.getter:
                 info["config_getter"] = {"type": value.getter[0][:128],
                                          "property": value.getter[1][:128]}
@@ -614,6 +626,7 @@ _CONST_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,80}")
 #: Names of a function that returns a boto3 client of the literal service it is given.
 _CLIENT_FACTORIES = frozenset({"make_client", "get_client"})
 _ENV_CALL = re.compile(r"^(?:os\.)?(?:environ\.get|getenv)$")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _FORMAT_FIELD = re.compile(r"\{[^{}]*\}|%[sdr]")
 
 
@@ -647,6 +660,7 @@ class _Python:
                     if value.template is not None and _DYN not in value.template:
                         pairs.append((_text(left, src), value.template))
         self.consts = _unique_consts(pairs)
+        self._module_env: Optional[dict[str, tuple[str, Optional[str]]]] = None
         self.class_consts: dict[tuple[str, str], str] = {}
         self.tables: dict[str, dict[str, str]] = {}
         self._collect_literals()
@@ -980,6 +994,9 @@ class _Python:
                 return Val()
             fn_text = _text(fn, src)
             if _ENV_CALL.match(fn_text) and args is not None and args.named_child_count:
+                env = self._env_read(node)
+                if env is not None:
+                    return Val(None, env[0], env_key=env[0], env_default=env[1])
                 key = self.val(args.named_children[0])
                 if key.template and _DYN not in key.template:
                     return Val(None, key.template)
@@ -1005,14 +1022,21 @@ class _Python:
             ):
                 key = self.val(sub)
                 if key.template and _DYN not in key.template:
-                    return Val(None, key.template)
+                    return Val(None, key.template, env_key=key.template)
             return Val()
+        if t == "boolean_operator":
+            env = self._env_read(node)
+            return Val(None, env[0], env_key=env[0], env_default=env[1]) if env else Val()
         if t == "identifier":
             name = _text(node, src)
             const = self.consts.get(name)
             if const is not None:
                 return Val(const)
-            return Val(const_ref=name) if _CONST_NAME.fullmatch(name) else Val()
+            env = self._env_name(node)
+            env_key, env_default = env if env is not None else (None, None)
+            if _CONST_NAME.fullmatch(name):
+                return Val(const_ref=name, env_key=env_key, env_default=env_default)
+            return Val(env_key=env_key, env_default=env_default)
         if t == "attribute":
             obj = node.child_by_field_name("object")
             attr = node.child_by_field_name("attribute")
@@ -1027,6 +1051,172 @@ class _Python:
                     and _text(obj, src) not in ("self", "cls"):
                 return Val(const_ref=_text(attr, src))
         return Val()
+
+    # environment variables
+    def _plain_string(self, node: Optional[Any]) -> Optional[str]:
+        """The text of a string literal or constant, else ``None`` (never a formatted string)."""
+        if node is None:
+            return None
+        text = self.val(node).template
+        return text if text is not None and _DYN not in text else None
+
+    def _env_read(self, node: Any) -> Optional[tuple[str, Optional[str]]]:
+        """``(variable, literal default)`` when *node* reads one environment variable.
+
+        ``os.environ["X"]``, ``os.environ.get("X")``, ``os.environ.get("X", "d")``,
+        ``os.getenv("X", default="d")`` and ``os.environ.get("X") or "d"``. The default is
+        ``None`` when there is none or it is not a plain string.
+        """
+        t = node.type
+        if t == "parenthesized_expression" and node.named_child_count:
+            return self._env_read(node.named_children[0])
+        if t == "boolean_operator":
+            op = node.child_by_field_name("operator")
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if op is None or _text(op, self.src) != "or" or left is None or right is None:
+                return None
+            got = self._env_read(left)
+            if got is None or got[1] is not None:
+                return got
+            return got[0], self._plain_string(right)
+        if t == "subscript":
+            value, sub = node.child_by_field_name("value"), node.child_by_field_name("subscript")
+            if value is None or sub is None or _text(value, self.src) not in (
+                "os.environ", "environ",
+            ):
+                return None
+            key = self._plain_string(sub)
+            return (key, None) if key and _ENV_KEY.fullmatch(key) else None
+        if t != "call":
+            return None
+        fn = node.child_by_field_name("function")
+        if fn is None or not _ENV_CALL.match(_text(fn, self.src)):
+            return None
+        positional, kws, _splat = self._args(node)
+        if not positional:
+            return None
+        key = self._plain_string(positional[0])
+        if not key or not _ENV_KEY.fullmatch(key):
+            return None
+        default = positional[1] if len(positional) > 1 else kws.get("default")
+        return key, self._plain_string(default)
+
+    def _env_name(self, node: Any) -> Optional[tuple[str, Optional[str]]]:
+        """The environment read behind a plain name: a local assigned once, else a constant.
+
+        A local counts when its function assigns it exactly once and takes it from nowhere else
+        (not a parameter, not ``global``, not rebound by a loop or ``with``); otherwise the
+        module-level assignments of that name, which must all read the same variable.
+        """
+        name = _text(node, self.src)
+        state, right = self._local_assignment(node)
+        if state == "local":
+            return self._env_read(right) if right is not None else None
+        if state == "blocked":
+            return None
+        if self._module_env is None:
+            self._module_env = self._collect_module_env()
+        return self._module_env.get(name)
+
+    def _collect_module_env(self) -> dict[str, tuple[str, Optional[str]]]:
+        """Module-level ``NAME = os.environ...`` assignments that agree and are never rebound."""
+        found: dict[str, Optional[tuple[str, Optional[str]]]] = {}
+        blocked: set[str] = set()
+        for node in _walk(self.root):
+            if node.type == "global_statement":
+                blocked.update(_text(c, self.src) for c in node.named_children)
+            elif node.type in ("augmented_assignment", "for_statement", "named_expression"):
+                target = node.child_by_field_name("left") or node.child_by_field_name("name")
+                if target is not None:
+                    blocked.update(
+                        _text(n, self.src) for n in _walk(target) if n.type == "identifier"
+                    )
+            elif node.type == "assignment" and not self._in_scope(node):
+                left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+                if left is None or right is None:
+                    continue
+                if left.type != "identifier":
+                    blocked.update(
+                        _text(n, self.src) for n in _walk(left) if n.type == "identifier"
+                    )
+                    continue
+                name = _text(left, self.src)
+                read = self._env_read(right)
+                if name in found and found[name] != read:
+                    blocked.add(name)
+                found[name] = read
+        return {k: v for k, v in found.items() if v is not None and k not in blocked}
+
+    @staticmethod
+    def _in_scope(node: Any) -> bool:
+        """Whether *node* is inside a function, lambda or class body."""
+        p = node.parent
+        while p is not None:
+            if p.type in ("function_definition", "lambda", "class_definition"):
+                return True
+            p = p.parent
+        return False
+
+    def _local_assignment(self, node: Any) -> tuple[str, Optional[Any]]:
+        """``("local", expression)`` for a name its function assigns exactly once before *node*.
+
+        ``("blocked", None)`` when the name is a parameter, declared ``global``, assigned twice,
+        rebound by a loop, ``with``, walrus or an import, or assigned in an enclosing function;
+        ``("none", None)`` when no function around *node* touches the name (a module-level name).
+        """
+        name = _text(node, self.src)
+        funcs: list[Any] = []
+        cur = node.parent
+        while cur is not None:
+            if cur.type == "lambda":
+                return "blocked", None
+            if cur.type == "function_definition":
+                funcs.append(cur)
+            cur = cur.parent
+        if not funcs:
+            return "none", None
+        for outer in funcs[1:]:
+            if name in function_parameters(outer, self.src) or any(
+                n.type == "assignment" and (n.child_by_field_name("left") is not None)
+                and name in {
+                    _text(x, self.src) for x in _walk(n.child_by_field_name("left"))
+                    if x.type == "identifier"
+                }
+                for n in self._own_nodes(outer)
+            ):
+                return "blocked", None
+        func = funcs[0]
+        if name in function_parameters(func, self.src) or self._declares_global(func, name):
+            return "blocked", None
+        assigned: list[Any] = []
+        for cur in self._own_nodes(func):
+            target: Optional[Any] = None
+            if cur.type in ("assignment", "augmented_assignment"):
+                target = cur.child_by_field_name("left")
+            elif cur.type in ("named_expression", "for_in_clause", "for_statement"):
+                target = cur.child_by_field_name("name") or cur.child_by_field_name("left")
+            elif cur.type == "as_pattern_target":
+                target = cur
+            elif cur.type in ("import_statement", "import_from_statement", "delete_statement",
+                              "nonlocal_statement"):
+                if name in _text(cur, self.src):
+                    return "blocked", None
+                continue
+            if target is None or not any(
+                n.type == "identifier" and _text(n, self.src) == name for n in _walk(target)
+            ):
+                continue
+            if cur.type != "assignment" or target.type != "identifier":
+                return "blocked", None
+            assigned.append(cur)
+        if not assigned:
+            return "none", None
+        if len(assigned) != 1:
+            return "blocked", None
+        right = assigned[0].child_by_field_name("right")
+        if right is None or assigned[0].start_point[0] >= node.start_point[0] + 1:
+            return "blocked", None
+        return "local", right
 
     def _table_lookup(self, table_node: Any, key_node: Any) -> Val:
         """``TABLE["key"]`` / ``TABLE.get("key")`` when TABLE is a literal dict in this file."""
