@@ -72,6 +72,99 @@ Files with no extension: the language comes from the shebang line (sh, bash, zsh
 Custom languages: .code-review-graph/languages.toml (extensions and node types per grammar), see docs/CUSTOM_LANGUAGES.md. Built-in extensions and language names cannot be overridden.
 </section>
 
+<section name="cross-repo-origins">
+cross_repo_requests_tool takes one ``origin``. This section says what each origin lists and how ``service``, ``route`` and ``status`` filter it; ``path_prefix``, ``source``, ``machine`` and ``include_tests`` apply to the origins named in their parameter text and are refused for others.
+
+``feign`` or ``js`` (default: both). ``terraform``
+    lists the remote Terraform module sources (``git::...//modules/x``)
+    the repos name and the registered repo and folder each resolves to:
+    ``service`` filters by module repo name, ``route`` by module folder
+    prefix, ``status`` is ``matched``, ``module_not_found``, ``ambiguous``,
+    ``repo_not_registered`` or ``registry_module`` (a Terraform registry
+    address such as ``cloudposse/x/aws``). Use it from a module repo to see which
+    stacks use a module. ``workflow`` lists the GitHub Actions ``uses``
+    references (reusable workflows and actions) that point at another repo
+    and the registered repo and path each resolves to: ``service`` filters
+    by target repo name, ``route`` by path prefix, ``status`` is ``matched``,
+    ``path_not_found``, ``ambiguous``, ``repo_not_registered`` (same org, not
+    indexed) or ``external_action`` (third-party owner). Local
+    ``./`` and ``docker://`` references are not listed. Use it from a
+    workflow-templates repo to see which repos call a workflow.
+    ``stepfunction`` lists what the Step Functions Task states of the repos
+    call (a Lambda function, an ECS task definition, an SNS topic, another
+    state machine), named in the definition or by the deploying Terragrunt
+    unit's replacement maps, and the registered repo that defines it:
+    ``service`` filters by target name, ``route`` by kind (``lambda``,
+    ``ecs``, ``sns``, ``states``) or ``kind/name``, ``status`` is
+    ``matched``, ``not_found`` or ``ambiguous``. Use it with
+    ``service=<function name>`` to see which state machines run a Lambda.
+    ``awssdk`` lists the AWS resources application code calls through the AWS SDK
+    (boto3, AWS SDK for Java v1/v2, ``@aws-sdk/client-*``), ``s3://`` locations and
+    ``aws s3`` commands: ``service`` filters by resource name, ``route`` by
+    ``<service>/<name>`` or ``<service>`` (``s3``, ``dynamodb``, ``lambda``, ``states``,
+    ``secretsmanager``, ``ssm``, ``kinesis``, ``firehose``, ``events``, ``ecs``,
+    ``glue``, ``batch``, ``rds``, ``elasticloadbalancing``, ``elasticache``, ``es``),
+    ``status`` is ``matched``, ``not_found``, ``ambiguous``,
+    ``unresolved`` or ``declared`` (or a reason below); each row has ``operation`` and
+    ``access`` (``read``, ``write``, ``invoke``, ``unknown``). Use it with
+    ``service=<bucket>`` to see which services read or write a bucket and which repo
+    defines it. A ``not_found`` row has ``not_found_reason``: ``no_owner_lookup``,
+    ``test_double`` (mock-like name, test file or mock/fixture folder),
+    ``declared_name_dynamic`` (about the registry, not this name, which may be a plain
+    literal: some registered repo declares that kind of resource under a name that could
+    not be read as a literal, listed in ``dynamic_declared_in``) or
+    ``not_declared_in_registry``; ``origin=stepfunction`` adds ``data_source_only``,
+    ``declared_via_module``, ``source_without_unit`` and ``environment_cluster``. An
+    ``unresolved`` row has ``unresolved_reason``: ``not_defined``, ``no_value``,
+    ``env_placeholder``, ``profiles_differ``, ``ambiguous``, ``non_aws_host``,
+    ``unrecognised_endpoint``, ``custom_endpoint``, ``proxy_endpoint``,
+    ``serverless_cache``, ``internal_prefix``, ``no_resource_param``,
+    ``name_is_parameter``, ``argument_not_static``, ``env_not_literal``,
+    ``env_unset_in_unit``, ``config_key_not_resolved``, ``constant_not_resolved``,
+    ``host_not_literal`` or ``name_not_literal``. The reply has ``counts_by_reason``;
+    ``status`` accepts each.
+    ``trigger`` answers "what invokes this Lambda, queue, state machine, topic or bucket
+    handler" from the Terraform already indexed (EventBridge rules and Scheduler
+    schedules, Lambda event source mappings, SNS subscriptions, S3 bucket notifications,
+    API Gateway routes and integrations, ``aws_lambda_permission``, EventBridge Pipes):
+    ``service`` keeps rows whose invoked side is that name, ``service/name`` or
+    Terraform label; ``route`` keeps rows whose firing side (rule, queue, topic, bucket,
+    route key) is that name, so "what does X fire" is ``route=X``. ``status`` is
+    ``resolved``, ``source_unresolved`` or ``target_unresolved``. Rows give
+    ``trigger_kind``, ``source``, ``target``, ``schedule``, ``event_pattern_sources``,
+    ``file``, ``line`` and ``via`` (``reference`` marks an inference).
+    A target that is a Spring config key is named from the YAML value (profiles,
+    ``${KEY:default}``, relaxed binding): ``target_source`` is ``config`` (with
+    ``config_profile``, ``via``, ``config_alternatives``) or ``config_key_unresolved``.
+    ``amqp`` lists the publishers and listeners of one RabbitMQ exchange across the
+    repos: ``service`` is the exchange (``orders.exchange`` or
+    ``external:rabbitmq:orders.exchange``), ``route`` an optional key and ``status``
+    ``publisher`` or ``listener``. Without ``service`` it lists every exchange instead,
+    one row each with publisher and listener counts and repos, and a ``status`` of
+    ``unlistened``, ``unpublished`` or ``matched`` (``status`` filters on those, and
+    ``route`` is a key substring). With ``route`` set, a listener row is kept when its
+    ``binding_key`` matches it and a publisher row when its ``routing_key`` matches it,
+    with AMQP topic wildcards (``*`` one word, ``#`` zero or more) applied only in
+    binding keys that hold one; ``matched_via`` is ``exact_key``, ``topic_pattern`` or
+    ``key_unknown``. Repos with no AMQP edges are named in ``repos_without_amqp``: a
+    repo indexed before the exchange edges existed shows nothing until it is rebuilt.
+    ``external`` groups the HTTP calls that reach no registered service by host: one
+    row per (host, repo) with a ``vendor`` guess from a small static table, ``calls``,
+    ``files`` and ``samples`` (JavaScript absolute URLs, ``baseURL``, Ember adapter
+    hosts, Feign clients of an unregistered service); a placeholder host is
+    ``host_unresolved`` with its key. ``service`` filters by host, domain, vendor or
+    Feign service name, ``route`` by path prefix, ``status`` is ``known_vendor``,
+    ``unknown_vendor`` or ``host_unresolved``. Query strings and credentials are never
+    shown. ``consumers`` is a reverse lookup: ``service`` is a queue, bucket, SSM
+    parameter, table, topic or secret name; the rows are its Terraform declarations
+    and the repos that reference it, with ``match`` ``exact``, ``prefix`` or
+    ``config_key``. ``route`` filters by AWS service or kind, ``status`` by
+    ``declaration``, ``consumer`` or a match. Names under 4 characters and generic ones
+    (``logs``, ``test``) are refused. With no ``service`` it lists SSM reads that match
+    no declared ``aws_ssm_parameter``. Environment variable values and string literals
+    are not in the graphs and are not joined.
+</section>
+
 <section name="troubleshooting">
 Locked database: SQLite runs in WAL mode with a 5 s busy timeout and recovers on its own.
 Overlapping writes: only one build, update, postprocess, embed or forget runs per repository. A second one stops with status contended (CLI exit code 75); pass --wait (CLI) to wait for the first, or retry the MCP call once it finishes.

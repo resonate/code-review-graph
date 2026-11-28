@@ -385,7 +385,8 @@ class TestLongRunningToolsAreAsync:
 
         result = await underlying(**kwargs)
 
-        assert result == {"status": "ok"}
+        # ``_cost`` is stamped on every offloaded reply (loop 4).
+        assert {k: v for k, v in result.items() if k != "_cost"} == {"status": "ok"}
         assert body_threads and all(tid != loop_thread for tid in body_threads)
 
     @pytest.mark.asyncio
