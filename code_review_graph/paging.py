@@ -27,6 +27,8 @@ import json
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from . import graph_totals
+
 __all__ = [
     "CursorError",
     "Page",
@@ -101,8 +103,12 @@ def graph_stamp(store: Any, *extra: Any) -> str:
     tool reads that those do not cover.
     """
     conn = store._conn
-    nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-    edges = conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+    stored = graph_totals.read(conn)
+    if stored is not None:
+        nodes, edges = stored["nodes"], stored["edges"]
+    else:
+        nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+        edges = conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
     return _digest(json.dumps(
         [store.get_metadata("last_updated"), nodes, edges, *extra],
         default=str, separators=(",", ":"),

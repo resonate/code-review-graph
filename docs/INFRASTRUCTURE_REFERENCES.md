@@ -107,7 +107,8 @@ anyway); the partition, the service and the name must be literal.
 
 The reduced data is on the unit's `File` node as `extra.terragrunt_inputs`
 (`state_machine_file`, `replacement_vars` as `{key, service, kind, name}`, `handler`,
-`function_name`, `source_dir`). `handler`, `function_name` and `source_dir` are recorded for a
+`function_name`, `source_dir`, and `skip: true` when the unit file itself sets the top-level
+`skip = true`; written only when true, so a missing key means not skipped). `handler`, `function_name` and `source_dir` are recorded for a
 unit that can be deployed (it has an `include` or a `terraform` block), not for a base file that
 other units include. A unit is looked at only when it, or a file it includes, defines
 `step_function_file_path`, one of the replacement maps or `handler`. A unit with more than 3

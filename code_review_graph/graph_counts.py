@@ -20,6 +20,7 @@ import threading
 from collections import OrderedDict
 from typing import Any
 
+from . import graph_totals
 from .analysis_snapshot import file_state
 from .paging import _digest
 
@@ -47,6 +48,9 @@ def _count(store: Any, name: str) -> int:
     under the state it did not belong to.
     """
     conn = store._conn
+    stored = graph_totals.read(conn)
+    if stored is not None:
+        return int(stored[name])
     state = None if conn.in_transaction else file_state(store.db_path)
     if state is None:
         return int(conn.execute(_SQL[name]).fetchone()[0])

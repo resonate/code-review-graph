@@ -1329,13 +1329,21 @@ or `conditional`), `confidence` 0.4 (0.3 for a default, `or` or conditional) and
 ARN of one machine give one target. One hop only: the callers of a function that itself passes a parameter on stay
 `argument_not_static`.
 
+A `states` call whose ARN argument is not a parameter but a call, an `or`, a conditional, or a local variable that the
+calling function assigns exactly once (`arn = input.state_machine_arn or _env.default_etl_state_machine_arn()` then
+`start_execution(stateMachineArn=arn)`) is read the same way and gets the same fields, with `target_source:
+local_variable` (plus `variable` and `bound_via: <function>.<variable>`) or `target_source: expression` (the argument
+was the expression itself). A name that is assigned twice, rebound by a loop, `with` or augmented assignment, or declared
+`global` is not followed, and an expression that cannot be reduced (an attribute of the input, an f-string, a function
+that returns a computed value) leaves the ordinary `unresolved` row (`name_not_literal`).
+
 When a state machine has two candidate owners (`ambiguous`) and exactly one of them deploys it (a Terraform resource or
 declaration, or a Terragrunt unit naming it) while the others only hold its definition file (`*.asl.json`), the row is
 `matched` to the deploying repo with `tie_break: deployed_declaration_over_definition_file`, `also_defined_in` (the
 other repos) and `also_defined_via` (`{repo: how it defines it}`). Two deploying repos, or none, stay `ambiguous`; the
 account id inside an ARN is not used. A Terragrunt unit or declaration deploys a machine only under exactly its name
 (`acme-look-a-like` does not deploy `acme-lookalike`); a Terraform resource label is matched ignoring case, `-` and
-`_`. A unit marked `skip = true` is still counted as a deployer (the graph does not record `skip`). This is read-side only and does not change what a build writes.
+`_`. A unit whose own file says `skip = true` deploys nothing, so it is not counted as a deployer (it still holds the definition); a graph built before the parser recorded `skip` reads as not skipped, until it is rebuilt.
 
 Reasons on `origin="awssdk"` rows (status is never changed by them; `status=<reason>` filters and the reply has
 `counts_by_reason` and a summary clause). A `not_found` row has `not_found_reason`: `no_owner_lookup` (the service has

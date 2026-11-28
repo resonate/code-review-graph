@@ -119,6 +119,22 @@ class TestReducers:
 
 
 class TestParser:
+    def test_skip_true_is_recorded_only_when_the_unit_says_so(self, tmp_path):
+        root = tmp_path.resolve()
+        (root / ".git").mkdir()
+        write_files(root, FILES)
+        unit = root / "terraform/step-functions/orders/prod/terragrunt.hcl"
+        text = unit.read_text()
+        info = CodeParser(root).parse_file(unit)[0][0].extra["terragrunt_inputs"]
+        assert "skip" not in info
+        for header, expected in (
+            ("skip = true\n", True), ("skip = false\n", None), ("skip = local.x\n", None),
+        ):
+            unit.write_text(header + text)
+            info = CodeParser(root).parse_file(unit)[0][0].extra["terragrunt_inputs"]
+            assert info.get("skip") is expected
+            assert info["state_machine_file"] == (root / MACHINE_PATH).as_posix()
+
     def test_a_unit_records_naming_data_only(self, tmp_path):
         root = tmp_path.resolve()
         (root / ".git").mkdir()
