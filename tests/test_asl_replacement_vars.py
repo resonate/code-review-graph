@@ -115,6 +115,8 @@ class TestReducers:
             # EventBridge rules, schedules, SNS topics and SQS queue of a Lambda unit.
             "aws_cloudwatch_event_rules", "aws_cloudwatch_event_rules_ignore_changes",
             "schedules", "existing_sns_topics", "include_sqs", "sqs_name",
+            # The Lambda environment: only plain resource names are kept (see aws_env_names).
+            "env_variables",
         }
 
 
