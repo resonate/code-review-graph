@@ -2904,6 +2904,7 @@ class TestGraphProvenance:
         result = asyncio.run(underlying(repo_root=str(repo)))
 
         envelope = result.pop("_graph")
+        result.pop("_cost")  # stamped on every offloaded reply (loop 4)
         assert result == expected
         assert envelope["updated_at"] == "2000-01-02T03:04:05"
         assert envelope["built_on_branch"] == "main"

@@ -30,5 +30,9 @@ def test_detail_level_is_last_parameter_of_previously_missing_tools():
     # Appended last so positional callers of these tools keep working.
     tools = _read_tools()
     names = ("get_flow_tool", "pr_blast_radius_tool", "traverse_graph_tool", "get_community_tool")
+    # Canonical names added later (max_depth, max_files) are appended after it, so it must be
+    # the last parameter that existed when it was added: only those may follow it.
+    later = {"max_depth", "max_files"}
     for name in names:
-        assert list(tools[name].parameters["properties"])[-1] == "detail_level", name
+        params = [p for p in tools[name].parameters["properties"] if p not in later]
+        assert params[-1] == "detail_level", name
