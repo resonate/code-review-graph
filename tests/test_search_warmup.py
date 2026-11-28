@@ -24,6 +24,8 @@ def _reset():
     _clear()
     rc.SEARCH_RESULTS.clear()
     rc._STAMP_MEMO.clear()
+    # Cursor state is module-level; an earlier test in the same process can leave an entry.
+    rt._UNSEARCHED.clear()
 
 
 class TestWarmSearch:
