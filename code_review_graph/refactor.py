@@ -2501,6 +2501,7 @@ def find_dead_code(
     file_pattern: Optional[str] = None,
     root: Optional[Union[str, Path]] = None,
     include_generated: bool = False,
+    source_reads: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     """Find functions/classes with no callers, no test refs, no importers, and no references.
 
@@ -2524,6 +2525,11 @@ def find_dead_code(
         include_generated: Also report symbols in generated code (jOOQ, protobuf,
             ``generated/`` directories). Left out by default: nobody edits those files,
             so an unused generated accessor is not a deletion candidate.
+        source_reads: Optional out-parameter. When given, it receives every path whose
+            content or existence the answer depended on besides the graph (source files
+            read for JSX/value/augmentation/default-export checks, the ANTLR header of
+            each candidate file, and the repo-root config files). ``source_signature``
+            turns it into a value that changes when any of them changes.
 
     Returns:
         List of dead-code dicts with name, qualified_name, kind, file_path,
@@ -2543,6 +2549,12 @@ def find_dead_code(
     test_root = root or store.get_repo_root()
     ember_wired = _make_ember_checker(test_root)
     antlr_cache: dict[str, bool] = {}
+    # Per-file checks are pure in the path, and a file holds many candidates.
+    test_file_memo: dict[str, bool] = {}
+    generated_memo: dict[str, bool] = {}
+    ember_memo: dict[tuple[str, Optional[str]], bool] = {}
+    # Written call targets already folded into ``member_call_names``.
+    folded_targets: set[str] = set()
 
     def _package_segments(file_path: str) -> tuple[str, ...]:
         """Directory segments of *file_path* that could name a package.
@@ -2566,7 +2578,18 @@ def find_dead_code(
         the other way round: a wrong "this is dead" report sends a reviewer
         to delete working code, while over-suppressing only costs a hint.
         """
-        return _is_test_file(file_path, test_root, include_helper_dirs=True)
+        hit = test_file_memo.get(file_path)
+        if hit is None:
+            hit = test_file_memo[file_path] = _is_test_file(
+                file_path, test_root, include_helper_dirs=True,
+            )
+        return hit
+
+    def _is_generated(file_path: str) -> bool:
+        hit = generated_memo.get(file_path)
+        if hit is None:
+            hit = generated_memo[file_path] = is_generated_file(file_path, test_root)
+        return hit
 
     # Build set of class names referenced in function type annotations.
     type_ref_names = _collect_type_referenced_names(store)
@@ -2645,6 +2668,11 @@ def find_dead_code(
                 # Elixir module. Bound suffixes by candidate name length, so
                 # long file paths do not create a quadratic set of irrelevant
                 # substrings.
+                # The result depends on the target alone, and 153k edges name far fewer
+                # distinct targets, so each is folded once.
+                if written_target in folded_targets:
+                    continue
+                folded_targets.add(written_target)
                 lowered_target = _ascii_fold(written_target)
                 for end, character in enumerate(lowered_target):
                     if character == ".":
@@ -2755,7 +2783,7 @@ def find_dead_code(
         if node.is_test or _in_test_file(node.file_path):
             continue
 
-        if not include_generated and is_generated_file(node.file_path, test_root):
+        if not include_generated and _is_generated(node.file_path):
             continue
 
         # Skip ambient type declarations (.d.ts) — they describe external APIs.
@@ -2867,9 +2895,11 @@ def find_dead_code(
             continue
 
         # Generated parser code (ANTLR) and Ember convention-resolved files.
-        if _is_antlr_generated(node.file_path, antlr_cache) or ember_wired(
-            node.file_path, node.language
-        ):
+        ember_key = (node.file_path, node.language)
+        ember_hit = ember_memo.get(ember_key)
+        if ember_hit is None:
+            ember_hit = ember_memo[ember_key] = bool(ember_wired(node.file_path, node.language))
+        if _is_antlr_generated(node.file_path, antlr_cache) or ember_hit:
             continue
 
         # A CommonJS default export is what a ``require`` of the file receives, and
@@ -3096,8 +3126,35 @@ def find_dead_code(
                     "test_support": is_test_support_path(rel),
                 })
 
+    if source_reads is not None:
+        source_reads.update(source_cache)
+        source_reads.update(antlr_cache)
+        if test_root is not None:
+            root_path = Path(test_root)
+            source_reads.update(
+                str(root_path / name)
+                for name in (
+                    *_NEXT_CONFIG_NAMES, "ember-cli-build.js",
+                    "app/router.js", "app/router.ts",
+                )
+            )
     logger.info("find_dead_code: found %d dead symbols", len(dead))
     return dead
+
+
+def source_signature(paths: Any) -> tuple[tuple[str, Optional[int], Optional[int]], ...]:
+    """``(path, mtime_ns, size)`` for each path, ``None`` fields when it cannot be read.
+
+    Two equal signatures mean the files ``find_dead_code`` read are unchanged.
+    """
+    out: list[tuple[str, Optional[int], Optional[int]]] = []
+    for path in sorted(paths):
+        try:
+            st = Path(path).stat()
+            out.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((path, None, None))
+    return tuple(out)
 
 
 # ---------------------------------------------------------------------------
