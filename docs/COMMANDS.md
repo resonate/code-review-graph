@@ -1329,7 +1329,9 @@ When a state machine has two candidate owners (`ambiguous`) and exactly one of t
 declaration, or a Terragrunt unit naming it) while the others only hold its definition file (`*.asl.json`), the row is
 `matched` to the deploying repo with `tie_break: deployed_declaration_over_definition_file`, `also_defined_in` (the
 other repos) and `also_defined_via` (`{repo: how it defines it}`). Two deploying repos, or none, stay `ambiguous`; the
-account id inside an ARN is not used. This is read-side only and does not change what a build writes.
+account id inside an ARN is not used. A Terragrunt unit or declaration deploys a machine only under exactly its name
+(`acme-look-a-like` does not deploy `acme-lookalike`); a Terraform resource label is matched ignoring case, `-` and
+`_`. A unit marked `skip = true` is still counted as a deployer (the graph does not record `skip`). This is read-side only and does not change what a build writes.
 
 Reasons on `origin="awssdk"` rows (status is never changed by them; `status=<reason>` filters and the reply has
 `counts_by_reason` and a summary clause). A `not_found` row has `not_found_reason`: `no_owner_lookup` (the service has
