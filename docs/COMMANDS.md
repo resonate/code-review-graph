@@ -1386,7 +1386,10 @@ per call site (`<caller>:<line>`), `target_source: parameter_callers`, `call_sit
 row. Callers are read by keyword or by position (an ARN-looking keyword still gives an `argument_not_static` row when it
 cannot be reduced; any other call gives a row only when static); a parameter handed on from the caller's own parameter is
 followed one more hop (`hops: 2`, `via_parameter`), never further, and only through callers in the same file. One caller
-that passes a variable, or a call edge no caller row covers, leaves the row `name_is_parameter`.
+that passes a variable, or a call edge no caller row covers, leaves the row `name_is_parameter`. A call edge from another,
+non-test file that the build did not read for AWS code (it names no SDK) is read after the build with the same caller
+rules (`cross_file_sites` counts them; their keys are `<module>.<caller>:<line>`; at most 12 such calls per function and 400
+files per run, one hop only); a splat, a missing argument, a non-static value or a test caller leaves the row unresolved.
 
 Reasons on `origin="awssdk"` rows (status is never changed by them; `status=<reason>` filters and the reply has
 `counts_by_reason` and a summary clause). A `not_found` row has `not_found_reason`: `no_owner_lookup` (the service has
