@@ -36,7 +36,13 @@ TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "pr_blast_radius": pr_blast_radius_func,
 }
 #: The tools that take ``pr`` and ``head``; the others take only ``base`` and ``changed_files``.
-TAKES_PR = {"detect_changes", "pr_blast_radius", "get_review_context", "get_affected_flows"}
+TAKES_PR = {
+    "detect_changes",
+    "pr_blast_radius",
+    "get_impact_radius",
+    "get_review_context",
+    "get_affected_flows",
+}
 
 
 def _hint_for(name: str) -> str:

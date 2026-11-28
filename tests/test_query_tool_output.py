@@ -263,7 +263,7 @@ class TestAmbiguousCallers:
     def test_ambiguous_callers_report_a_caller_count_per_candidate(self, overloads):
         result = query_graph(
             pattern="callers_of", target="VerticalRefreshMgr.refresh",
-            repo_root=overloads["root"],
+            repo_root=overloads["root"], strict=True,
         )
         assert result["status"] == "ambiguous"
         counts = {c["file_path"]: c["direct_callers"] for c in result["candidates"]}
@@ -275,7 +275,7 @@ class TestAmbiguousCallers:
     def test_minimal_ambiguous_callers_carry_the_counts_too(self, overloads):
         result = query_graph(
             pattern="callers_of", target="refresh", repo_root=overloads["root"],
-            detail_level="minimal",
+            detail_level="minimal", strict=True,
         )
         assert result["status"] == "ambiguous"
         # The rows stay two keys each; the counts are in the summary and the total.
