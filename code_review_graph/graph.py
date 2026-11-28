@@ -54,6 +54,7 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
+from . import graph_totals
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
@@ -1707,6 +1708,7 @@ class GraphStore:
     def remove_file_data(self, file_path: str) -> None:
         """Remove all nodes and edges associated with a file."""
         file_path = normalize_file_path(file_path)
+        graph_totals.drop(self._conn)
         self._conn.execute("DELETE FROM nodes WHERE file_path = ?", (file_path,))
         self._conn.execute("DELETE FROM edges WHERE file_path = ?", (file_path,))
         self._invalidate_cache()
@@ -1748,6 +1750,7 @@ class GraphStore:
                         "(SELECT qualified_name FROM nodes WHERE file_path = ?)",
                         (file_path,),
                     )
+                graph_totals.drop(self._conn)
                 self._conn.execute(
                     "DELETE FROM edges WHERE file_path = ? OR source_qualified IN "
                     "(SELECT qualified_name FROM nodes WHERE file_path = ?) OR "
@@ -1874,6 +1877,7 @@ class GraphStore:
                 )
                 for row in stored
             )
+            graph_totals.drop(self._conn)
             self._conn.execute("DELETE FROM edges WHERE file_path = ?", (normalized,))
             self._insert_edges(
                 self._aligned_edges(normalized, edges, collisions), time.time(),
@@ -1921,6 +1925,7 @@ class GraphStore:
         # Same-file definitions that share a base qualified name keep their
         # own rows (#585). Plan identities before the old rows are deleted.
         identities = self._plan_file_identities(normalized, nodes)
+        graph_totals.drop(self._conn)
         self._conn.execute("DELETE FROM nodes WHERE file_path = ?", (normalized,))
         self._conn.execute("DELETE FROM edges WHERE file_path = ?", (normalized,))
 
@@ -2130,6 +2135,29 @@ class GraphStore:
     def get_metadata(self, key: str) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def stored_counts(self) -> dict[str, Any] | None:
+        """Totals the last write pass stored, when they describe this file as it is now.
+
+        ``None`` (missing, stale or unreadable) means: count the rows. See ``graph_totals``.
+        """
+        return graph_totals.read(self._conn)
+
+    def drop_stored_counts(self) -> None:
+        """Forget the stored totals (a write pass is about to change the graph)."""
+        graph_totals.drop(self._conn)
+        self._conn.commit()
+
+    def record_graph_counts(self) -> bool:
+        """Count the graph once and store the totals with the state they describe.
+
+        Called when a build, an update or a ``forget`` ends. Returns ``False`` when the
+        connection holds an open transaction or the graph changed while counting; readers
+        then simply count for themselves.
+        """
+        if self._conn.in_transaction:
+            return False
+        return graph_totals.write(self._conn)
 
     def get_repo_root(self) -> Optional[str]:
         """Absolute root of the repository this graph describes, if known.
@@ -5157,37 +5185,22 @@ class GraphStore:
             return self._get_stats_locked()
 
     def _get_stats_locked(self) -> GraphStats:
-        total_nodes = self._conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-        total_edges = self._conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+        stored = self.stored_counts()
+        if stored is not None:
+            counted = stored
+        else:
+            counted = graph_totals.count_rows(self._conn)
+        total_nodes = counted["nodes"]
+        total_edges = counted["edges"]
+        nodes_by_kind = dict(counted["nodes_by_kind"])
+        edges_by_kind = dict(counted["edges_by_kind"])
+        languages = list(counted["languages"])
+        files_count = counted["files"]
 
-        nodes_by_kind: dict[str, int] = {}
-        for row in self._conn.execute(
-            "SELECT CASE WHEN extra LIKE '%\"verilog_kind\"%' THEN 'Signal' "
-            "ELSE kind END AS display_kind, COUNT(*) AS cnt FROM nodes "
-            "GROUP BY CASE WHEN extra LIKE '%\"verilog_kind\"%' "
-            "THEN 'Signal' ELSE kind END"
-        ):
-            nodes_by_kind[row["display_kind"]] = row["cnt"]
-
-        edges_by_kind: dict[str, int] = {}
-        for row in self._conn.execute("SELECT kind, COUNT(*) as cnt FROM edges GROUP BY kind"):
-            edges_by_kind[row["kind"]] = row["cnt"]
-
-        # Derive languages from the live File inventory, not from every node
-        # row: virtual or leftover rows without a backing File node (e.g. the
-        # synthetic Spring Event nodes) must not keep a language alive in
-        # `status` after its last real file left the graph (issue #474).
-        languages = [
-            r["language"] for r in self._conn.execute(
-                "SELECT DISTINCT language FROM nodes WHERE kind = 'File' "
-                "AND language IS NOT NULL AND language != '' ORDER BY language"
-            )
-        ]
-
-        files_count = self._conn.execute(
-            "SELECT COUNT(*) FROM nodes WHERE kind = 'File'"
-        ).fetchone()[0]
-
+        # Languages come from the live File inventory, not from every node row: virtual or
+        # leftover rows without a backing File node (e.g. the synthetic Spring Event nodes)
+        # must not keep a language alive in `status` after its last real file left the graph
+        # (issue #474). ``graph_totals.count_rows`` holds that query.
         last_updated = self.get_metadata("last_updated")
 
         return GraphStats(

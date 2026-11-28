@@ -3164,6 +3164,7 @@ def full_build(
             ``CRG_FOLLOW_SYMLINKS`` env var. Default: off.
     """
     repo_root = _canonical_repo_root(repo_root)
+    store.drop_stored_counts()
     parser = _get_code_parser_cls()(repo_root)
     files, followed, followed_dirs = _collect_files(
         repo_root, recurse_submodules, follow_symlinks,
@@ -3296,6 +3297,8 @@ def full_build(
     # anchor still describes the commit the stored files were parsed at.
     _store_vcs_metadata(repo_root, store)
     store.commit()
+    # Every row and every resolver pass is in: store the totals for the readers.
+    store.record_graph_counts()
 
     return {
         "files_parsed": len(files),
@@ -3522,6 +3525,9 @@ def incremental_update(
             "errors": [],
             "freshness_advanced": False,
         }
+
+    # From here the graph changes: the stored totals are no longer true.
+    store.drop_stored_counts()
 
     # Find dependent files (files that import from changed files)
     dependents_pending = _load_dependents_pending(store)
@@ -3874,6 +3880,8 @@ def incremental_update(
         advance_to_postprocess_pending(store)
         freshness_advanced = _store_vcs_metadata(repo_root, store)
         store.commit()
+    # The write pass is over (rows, resolver passes, freshness): store the totals.
+    store.record_graph_counts()
 
     if parsed_files >= 20 and hasattr(parser, "clear_caches"):
         parser.clear_caches(include_parsers=True, release_memory=(parsed_files >= 50))
