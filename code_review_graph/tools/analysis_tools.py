@@ -99,6 +99,7 @@ def get_hub_nodes_func(
     include_generated: bool = False,
     exclude_data_types: bool = False,
     rank_by: str = "resolved",
+    max_results: int | None = None,
 ) -> dict[str, Any]:
     """Find the most connected nodes in the codebase graph.
 
@@ -106,9 +107,15 @@ def get_hub_nodes_func(
     These are architectural hotspots -- changes to them have
     disproportionate blast radius.
 
+    Flag naming: ``include_*`` flags add a class of nodes that is hidden by default
+    (``include_tests``, ``include_generated``, ``include_config``); the two ``exclude_*``
+    flags (``exclude_leaf_primitives``, ``exclude_data_types``) remove nodes that are
+    shown by default. ``exclude_X=true`` is the opposite of an ``include_X`` flag.
+
     Args:
         repo_root: Repository root (auto-detected if omitted).
         top_n: Number of top hubs to return (default 10, capped at 100).
+        max_results: Canonical name for ``top_n``; wins when both are given.
         detail_level: "standard" (default) returns full node data;
             "minimal" returns only name, kind, and total_degree.
         cursor: ``next_cursor`` from the previous reply, to read the next
@@ -154,7 +161,9 @@ def get_hub_nodes_func(
         ceiling cut the list; then
         ``next_cursor`` is the ``cursor`` that returns the next page.
     """
-    _validate_positive_int(top_n, "top_n")
+    if max_results is not None:
+        top_n = max_results
+    _validate_positive_int(top_n, "max_results" if max_results is not None else "top_n")
     if rank_by not in HUB_RANK_BY:
         raise ValueError(f"rank_by must be one of {list(HUB_RANK_BY)}, got {rank_by!r}")
 
@@ -251,6 +260,7 @@ def get_bridge_nodes_func(
     include_tests: bool = False,
     include_config: bool = False,
     include_generated: bool = False,
+    max_results: int | None = None,
 ) -> dict[str, Any]:
     """Find architectural chokepoints via betweenness centrality.
 
@@ -261,6 +271,7 @@ def get_bridge_nodes_func(
     Args:
         repo_root: Repository root (auto-detected if omitted).
         top_n: Number of top bridges to return (default 10, capped at 100).
+        max_results: Canonical name for ``top_n``; wins when both are given.
         detail_level: "standard" (default) returns full node data;
             "minimal" returns only name, qualified_name, file (both
             relative to the repository root), kind, and betweenness.
@@ -284,7 +295,9 @@ def get_bridge_nodes_func(
         ``truncated`` marks that ``top_n`` or the ceiling cut the list; then
         ``next_cursor`` is the ``cursor`` that returns the next page.
     """
-    _validate_positive_int(top_n, "top_n")
+    if max_results is not None:
+        top_n = max_results
+    _validate_positive_int(top_n, "max_results" if max_results is not None else "top_n")
 
     store, root = _get_store(repo_root or None)
     try:
@@ -360,6 +373,9 @@ def get_knowledge_gaps_func(
     (< 3 members), untested hotspots (high-degree, no tests),
     single-file communities, and import cycles (files that
     import each other).
+
+    Flag naming: ``include_*`` flags add nodes hidden by default; ``exclude_data_types``
+    removes nodes shown by default (``exclude_X=true`` is the opposite of ``include_X``).
 
     Args:
         repo_root: Repository root (auto-detected if omitted).
@@ -473,6 +489,7 @@ def get_surprising_connections_func(
     cursor: str | None = None,
     include_tests: bool = False,
     include_generated: bool = False,
+    max_results: int | None = None,
 ) -> dict[str, Any]:
     """Find unexpected architectural coupling in the codebase.
 
@@ -482,6 +499,7 @@ def get_surprising_connections_func(
     Args:
         repo_root: Repository root (auto-detected if omitted).
         top_n: Number of top surprises to return (default 15, capped at 100).
+        max_results: Canonical name for ``top_n``; wins when both are given.
         detail_level: "standard" (default) returns full edge records;
             "minimal" returns only source and target (each with its
             qualified name and file, relative to the repository root),
@@ -505,7 +523,9 @@ def get_surprising_connections_func(
         count and ``truncated`` marks that ``top_n`` or the ceiling cut the list; then
         ``next_cursor`` is the ``cursor`` that returns the next page.
     """
-    _validate_positive_int(top_n, "top_n")
+    if max_results is not None:
+        top_n = max_results
+    _validate_positive_int(top_n, "max_results" if max_results is not None else "top_n")
 
     store, root = _get_store(repo_root or None)
     try:

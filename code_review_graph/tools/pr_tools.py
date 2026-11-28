@@ -168,6 +168,8 @@ def pr_blast_radius_func(
     repo_root: str | None = None,
     files_limit: int = _MAX_FILES_SHOWN,
     cursor: str | None = None,
+    max_depth: int | None = None,
+    max_files: int | None = None,
 ) -> dict[str, Any]:
     """Blast radius of a pull request from its changed files, reached through the base graph.
 
@@ -195,13 +197,21 @@ def pr_blast_radius_func(
             registered repos (default True).
         repo_root: Repository root path. Auto-detected if omitted.
         files_limit: File rows per page (default 50, at most 200).
+        max_depth: Canonical name for ``depth``; wins when both are given.
+        max_files: Canonical name for ``files_limit``; wins when both are given.
         cursor: The ``next_cursor`` of a previous reply, to read the next page of ``files``.
             Refused for other ``pr``, ``head``, ``base``, ``depth`` or ``include_external``
             values, or when the changed files differ now. A later page leaves out the other
             lists (see ``continuation_note``).
     """
-    _validate_positive_int(depth, "depth")
-    _validate_positive_int(files_limit, "files_limit")
+    if max_depth is not None:
+        depth = max_depth
+    if max_files is not None:
+        files_limit = max_files
+    _validate_positive_int(depth, "max_depth" if max_depth is not None else "depth")
+    _validate_positive_int(
+        files_limit, "max_files" if max_files is not None else "files_limit",
+    )
     depth = min(depth, _MAX_DEPTH)
     scope = make_scope(
         "pr_blast_radius_tool", pr=pr, head=head, base=base, depth=depth,

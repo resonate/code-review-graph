@@ -42,6 +42,7 @@ from ..paging import (
     shown_range,
 )
 from ..parser import is_test_file, normalize_file_path
+from ..pr_blast_radius import PullRequestError
 from ._common import (
     _bounded,
     _error_response,
@@ -458,7 +459,31 @@ def _render_regions(
 # ---------------------------------------------------------------------------
 
 
-@scoped(takes_pr=False)
+def _pull_request_scope(
+    store: Any, root: Path, pr: int | None, head: str | None, base: str,
+    max_depth: int, notes: list[str],
+) -> tuple[list[str], str]:
+    """Resolve ``pr`` / ``head`` to ``(changed_files, base_ref)`` the way detect_changes does.
+
+    Loads the pull request through :func:`load_pull_request` (same base rule: the default
+    ``HEAD~1`` means "the remote's default branch"), records the explicit scope and appends
+    the loader's notes. Raises ``ValueError`` (``PullRequestError``) when it cannot be read.
+    """
+    from .pr_tools import load_pull_request
+
+    loaded = load_pull_request(
+        store, str(root), pr, head, None if base == "HEAD~1" else base, max_depth,
+    )
+    changed = [c.path for c in loaded["changes"]]
+    record_explicit_scope(
+        "pull_request" if pr is not None else "head", len(changed),
+        base=loaded["base_ref"], head=loaded["head_sha"],
+    )
+    notes.extend(loaded["notes"])
+    return changed, loaded["base_ref"]
+
+
+@scoped
 def get_review_context(
     changed_files: list[str] | None = None,
     max_depth: int = 2,
@@ -470,6 +495,8 @@ def get_review_context(
     max_results: int = 50,
     max_files: int = 25,
     cursor: str | None = None,
+    pr: int | None = None,
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Generate a focused review context from changed files.
 
@@ -497,12 +524,16 @@ def get_review_context(
             of changed files. Omit it for the first page. A cursor is opaque
             and only valid for the same base, changed-file list, depth and
             detail level on the same graph; ``"minimal"`` has no pages.
+        pr: A pull request number; its changed files are read as detect_changes_tool
+            reads them (``base`` then names the branch it merges into, default the
+            remote's default branch). ``include_source`` is not available in this mode.
+        head: A ref or commit to read the changed files from, instead of ``pr``.
 
     Returns:
         Structured review context with subgraph, source snippets, and
         review guidance, plus a ``truncated`` flag. When more changed files
-        remain, ``context.next_cursor`` is the ``cursor`` that returns the
-        next page (``context.offset`` names where a later page starts). Only
+        remain, ``next_cursor`` (also ``context.next_cursor``) is the ``cursor`` that
+        returns the next page (``context.offset`` names where a later page starts). Only
         the risk-ranked changed files are paged, each page with its own
         ``file_risk`` and source snippets; ``impacted_files``, the ``graph``
         lists and ``review_guidance`` describe the whole change, so they are
@@ -525,7 +556,19 @@ def get_review_context(
         # usable base, because the snippets are cut to the regions that base
         # changed. Discovery resolves it as part of the chain, on the short
         # discovery budget, so it is never resolved twice.
-        if changed_files is None:
+        if pr is not None or head:
+            if changed_files is not None:
+                return _error_response(
+                    "give changed_files or a pull request (pr/head), not both"
+                )
+            try:
+                changed_files, base = _pull_request_scope(
+                    store, root, pr, head, base, max_depth, [],
+                )
+            except PullRequestError as exc:
+                return _error_response(str(exc))
+            include_source = False
+        elif changed_files is None:
             changed_files, base = discover_changes_with_scope(
                 root, base, discover=discover_review_changes,
             )
@@ -818,6 +861,8 @@ def get_review_context(
             "context": context,
         }
         attach_context_savings(result, original_tokens=original_tokens, call=history_call)
+        if context.get("next_cursor"):
+            result["next_cursor"] = context["next_cursor"]
         return result
     except ChangeDiscoveryError as exc:
         # Distinct from the "no changed files" answer above, and deliberately
@@ -935,13 +980,15 @@ def _generate_review_guidance(
 # ---------------------------------------------------------------------------
 
 
-@scoped(takes_pr=False)
+@scoped
 def get_affected_flows_func(
     changed_files: list[str] | None = None,
     base: str = "HEAD~1",
     repo_root: str | None = None,
     detail_level: str = "standard",
     max_flows: int = 50,
+    pr: int | None = None,
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Find execution flows affected by changed files.
 
@@ -975,7 +1022,11 @@ def get_affected_flows_func(
     """
     store, root = _get_store(repo_root)
     try:
-        if changed_files is None:
+        if pr is not None or head:
+            if changed_files is not None:
+                raise ValueError("give changed_files or a pull request (pr/head), not both")
+            changed_files, base = _pull_request_scope(store, root, pr, head, base, 2, [])
+        elif changed_files is None:
             changed_files, base = discover_changes_with_scope(
                 root, base, discover=discover_review_changes,
             )
