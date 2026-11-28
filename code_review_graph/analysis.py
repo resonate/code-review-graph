@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
@@ -1326,9 +1327,19 @@ def generate_suggested_questions(
     questions = []
     sub: dict[str, int] = {}
     excluded = 0
+    stage_ms: dict[str, int] = {}
+    lap_start = time.perf_counter()
+
+    def _lap(stage: str) -> None:
+        nonlocal lap_start
+        now = time.perf_counter()
+        stage_ms[stage] = int((now - lap_start) * 1000)
+        lap_start = now
+
     # One load of the nodes and edges feeds every analysis below.
     all_nodes = store.get_all_nodes(exclude_files=True)
     all_edges = store.get_all_edges()
+    _lap("load")
 
     # Bridge node questions
     bridges = find_bridge_nodes(
@@ -1336,6 +1347,7 @@ def generate_suggested_questions(
         include_generated=include_generated, stats=sub,
     )
     excluded += sub.get("generated_excluded", 0)
+    _lap("bridge")
     for b in bridges:
         questions.append({
             "category": "bridge_node",
@@ -1359,6 +1371,7 @@ def generate_suggested_questions(
         e.source_qualified
         for e in all_edges if e.kind == "TESTED_BY"
     }
+    _lap("hub")
     for h in hubs:
         if h["qualified_name"] not in tested:
             questions.append({
@@ -1379,6 +1392,7 @@ def generate_suggested_questions(
         include_generated=include_generated, stats=sub,
     )
     excluded += sub.get("generated_excluded", 0)
+    _lap("surprise")
     for s in surprises:
         if "cross-community" in s["reasons"]:
             questions.append({
@@ -1401,6 +1415,11 @@ def generate_suggested_questions(
     )
     excluded += sub.get("generated_isolated_excluded", 0) + sub.get(
         "generated_hotspot_candidates_excluded", 0,
+    )
+    _lap("gaps")
+    logger.info(
+        "suggested_questions stage_ms=%s nodes=%d edges=%d",
+        stage_ms, len(all_nodes), len(all_edges),
     )
     if stats is not None:
         stats["generated_excluded"] = excluded
