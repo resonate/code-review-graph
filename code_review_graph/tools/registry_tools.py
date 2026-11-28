@@ -120,7 +120,9 @@ def list_repos_func(
         limit: Maximum repositories in one reply. Default: 50. At most 100.
         cursor: The ``next_cursor`` of a previous reply, to read the next page.
         detail_level: ``minimal`` returns only ``alias`` and ``path`` per repository.
-            Anything else keeps the standard rows.
+            ``full`` keeps every registry field, including ``data_dir`` (an external graph
+            directory, when one is set). Anything else returns the standard rows, which
+            leave ``data_dir`` out.
 
     Returns:
         A page of registered repos with paths and aliases.
@@ -132,13 +134,17 @@ def list_repos_func(
         registry = Registry()
         repos = registry.list_repos()
         minimal = detail_level == "minimal"
+        full = detail_level == "full"
         if minimal:
             repos = [{"alias": r.get("alias"), "path": r.get("path")} for r in repos]
+        elif not full:
+            repos = [{k: v for k, v in r.items() if k != "data_dir"} for r in repos]
+        level = "minimal" if minimal else "full" if full else None
         page = paginate(
             repos, limit, _MAX_REPOS_PER_PAGE, cursor,
             scope=(
-                make_scope("list_repos_tool", detail_level="minimal")
-                if minimal else make_scope("list_repos_tool")
+                make_scope("list_repos_tool", detail_level=level)
+                if level else make_scope("list_repos_tool")
             ),
             stamp=content_stamp(repos),
         )
@@ -2066,6 +2072,7 @@ def _infra_links(
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     reason_counts = nfr.counts_by_reason(rows)
+    unfiltered_reason_counts = reason_counts
     if status:
         rows = [
             r for r in rows
@@ -2075,6 +2082,9 @@ def _infra_links(
                 and r.get("unresolved_reason") == status
             )
         ]
+        # ``counts_by_reason`` describes the rows the filter kept; the tally over every row
+        # stays readable under ``counts_by_reason_unfiltered``.
+        reason_counts = nfr.counts_by_reason(rows)
     page = paginate(
         rows, max_results, 100, cursor,
         scope=make_scope(
@@ -2098,7 +2108,7 @@ def _infra_links(
             f"{total} {noun} across {len(selected)} repo(s)" + shown_range(page)
             + (f"; {tests_hidden} test row(s) hidden (include_tests=True shows them)"
                if tests_hidden else "")
-            + nfr.summary_clause(counts, reason_counts)
+            + nfr.summary_clause(counts, unfiltered_reason_counts)
         ),
         "origin": origin,
         "results": shown,
@@ -2111,6 +2121,8 @@ def _infra_links(
     }
     if reason_counts:
         result["counts_by_reason"] = reason_counts
+    if status and unfiltered_reason_counts:
+        result["counts_by_reason_unfiltered"] = unfiltered_reason_counts
     if origin == "awssdk":
         result["tests_hidden"] = tests_hidden
     if skipped:

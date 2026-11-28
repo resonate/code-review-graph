@@ -2820,6 +2820,13 @@ def query_graph(
                 "results": minimal_results,
                 **page.fields(),
             }
+            if pattern == "callees_of":
+                # The same totals the standard reply carries: a minimal page cut at 5 rows
+                # must say so without making the caller compare counts.
+                minimal_response["results_total"] = total_results
+                minimal_response["results_truncated"] = results_omitted > 0
+                if size_state["cut"]:
+                    minimal_response["size_capped"] = True
             if pattern in ("next_states_of", "previous_states_of"):
                 # The names alone say which states, not how they are reached: keep the
                 # branch's kind, test and line, without the ids, confidence and long paths.

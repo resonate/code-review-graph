@@ -856,7 +856,9 @@ class TestMainLazyAttrsAndPromptsDirect:
             crg_main, "list_repos_func", lambda **_kwargs: {"repos": []}, raising=False
         )
         repos_res = crg_main.list_repos_tool()
-        assert repos_res == {"repos": []}
+        # Loop 6 D: list_repos_tool stamps ``_cost`` like every other tool.
+        assert repos_res["repos"] == []
+        assert repos_res["_cost"]["cache"] == "none"
 
         assert isinstance(crg_main.review_changes(base="HEAD~1"), list)
         assert isinstance(crg_main.architecture_map(), list)

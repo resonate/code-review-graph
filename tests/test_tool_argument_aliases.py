@@ -84,7 +84,8 @@ def test_stamp_copies_and_adds_fields_only_when_there_are_any():
 
 
 def test_cost_of_reports_cache_state_and_stays_small():
-    assert aa.cost_of(0.0123, {}) == {"work_ms": 12}
+    # Loop 6 D: no cache asked is "none", not an absent key (the tool has no cache).
+    assert aa.cost_of(0.0123, {}) == {"work_ms": 12, "cache": "none"}
     assert aa.cost_of(0.5, {"a": (3, 0, 9)})["cache"] == "warm"
     assert aa.cost_of(0.5, {"a": (3, 1, 9)})["cache"] == "cold"
     assert len(str(aa.cost_of(12.345, {"a": (1, 1, 1)}))) < 80
@@ -285,7 +286,7 @@ async def test_reply_carries_a_small_cost_field(capture):
     reply = await _fn(crg_main.list_graph_stats_tool)()
     cost = reply["_cost"]
     assert isinstance(cost["work_ms"], int)
-    assert cost.get("cache", "cold") in ("warm", "cold")
+    assert cost["cache"] in ("warm", "cold", "none")
     assert len(str(cost)) < 80
 
 
