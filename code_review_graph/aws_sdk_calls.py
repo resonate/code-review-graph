@@ -1247,6 +1247,61 @@ class _Python:
             return
         self._by_params(svc, method, kws, splat, line)
 
+    def _bound_expression(self, node: Any) -> tuple[Optional[Any], dict[str, Any]]:
+        """The expression that stands for a call's resource argument, and how it was reached.
+
+        The argument itself when it is a call, an ``or`` or a conditional. A plain name that
+        the enclosing function assigns exactly once, anywhere before the call, is replaced by
+        the assigned expression (``arn = x or default_arn()`` then ``start_execution(
+        stateMachineArn=arn)``); a name that is a parameter, assigned twice, rebound by a loop,
+        ``with``, walrus or augmented assignment, or declared ``global`` gives nothing.
+        """
+        if node.type != "identifier":
+            if node.type in ("call", "boolean_operator", "conditional_expression",
+                             "parenthesized_expression", "attribute"):
+                return node, {"target_source": "expression"}
+            return None, {}
+        name = _text(node, self.src)
+        func = node.parent
+        while func is not None and func.type not in ("function_definition", "lambda"):
+            func = func.parent
+        if func is None or func.type != "function_definition":
+            return None, {}
+        fname = func.child_by_field_name("name")
+        if fname is None or name in function_parameters(func, self.src) \
+                or self._declares_global(func, name):
+            return None, {}
+        assigned: list[Any] = []
+        for cur in self._own_nodes(func):
+            target: Optional[Any] = None
+            if cur.type in ("assignment", "augmented_assignment"):
+                target = cur.child_by_field_name("left")
+            elif cur.type in ("named_expression", "for_in_clause", "for_statement"):
+                target = cur.child_by_field_name("name") or cur.child_by_field_name("left")
+            elif cur.type == "as_pattern_target":
+                target = cur
+            elif cur.type in ("import_statement", "import_from_statement", "delete_statement",
+                              "nonlocal_statement"):
+                if name in _text(cur, self.src):
+                    return None, {}
+                continue
+            if target is None or not any(
+                n.type == "identifier" and _text(n, self.src) == name for n in _walk(target)
+            ):
+                continue
+            if cur.type != "assignment" or target.type != "identifier":
+                return None, {}
+            assigned.append(cur)
+        if len(assigned) != 1:
+            return None, {}
+        right = assigned[0].child_by_field_name("right")
+        if right is None or assigned[0].start_point[0] >= node.start_point[0] + 1:
+            return None, {}
+        return right, {
+            "target_source": "local_variable", "variable": name[:80],
+            "bound_via": f"{_text(fname, self.src)}.{name}"[:300],
+        }
+
     def _parameter_extra(self, node: Any) -> Optional[dict[str, Any]]:
         """``parameter`` fields when the resource argument is a parameter of its function.
 
@@ -1314,9 +1369,20 @@ class _Python:
                     for item in node.named_children[:_MAX_LIST_ITEMS]:
                         self.out.add(svc, op, self.val(item), line, sdk)
                     return
-                self.out.add(
-                    svc, op, self.val(node), line, sdk, extra=self._parameter_extra(node),
-                )
+                value = self.val(node)
+                param_extra = self._parameter_extra(node)
+                if (
+                    param_extra is None and svc == "states" and self.xfile is not None
+                    and value.template is None and value.placeholder is None
+                    and value.const_ref is None
+                ):
+                    expr, how = self._bound_expression(node)
+                    kind = _OP_KIND.get((svc, op)) or SERVICES[svc].kind
+                    if expr is not None and self.xfile.bind_expression(
+                        self, expr, kind, (svc, op), line, sdk, how,
+                    ):
+                        return
+                self.out.add(svc, op, value, line, sdk, extra=param_extra)
                 return
         if splat:
             self.out.add(svc, op, Val(), line, sdk)

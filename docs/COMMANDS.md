@@ -1329,6 +1329,14 @@ or `conditional`), `confidence` 0.4 (0.3 for a default, `or` or conditional) and
 ARN of one machine give one target. One hop only: the callers of a function that itself passes a parameter on stay
 `argument_not_static`.
 
+A `states` call whose ARN argument is not a parameter but a call, an `or`, a conditional, or a local variable that the
+calling function assigns exactly once (`arn = input.state_machine_arn or _env.default_etl_state_machine_arn()` then
+`start_execution(stateMachineArn=arn)`) is read the same way and gets the same fields, with `target_source:
+local_variable` (plus `variable` and `bound_via: <function>.<variable>`) or `target_source: expression` (the argument
+was the expression itself). A name that is assigned twice, rebound by a loop, `with` or augmented assignment, or declared
+`global` is not followed, and an expression that cannot be reduced (an attribute of the input, an f-string, a function
+that returns a computed value) leaves the ordinary `unresolved` row (`name_not_literal`).
+
 When a state machine has two candidate owners (`ambiguous`) and exactly one of them deploys it (a Terraform resource or
 declaration, or a Terragrunt unit naming it) while the others only hold its definition file (`*.asl.json`), the row is
 `matched` to the deploying repo with `tie_break: deployed_declaration_over_definition_file`, `also_defined_in` (the

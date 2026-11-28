@@ -34,6 +34,13 @@ keyword** gets a row of its own at its own line: the same service, operation and
 * an argument that cannot be reduced (another parameter, an attribute, a variable, an
   f-string) gives a row to ``?`` with ``unresolved_reason: argument_not_static``.
 
+**A name assigned in the calling function.** A ``states`` call whose resource argument is not a
+parameter but a call, an ``or`` or a conditional, or a plain local name that the function
+assigns exactly once before the call, is evaluated the same way (``bind_expression``):
+``target_source`` is ``local_variable`` (``variable``, ``bound_via: <function>.<variable>``) or
+``expression``, with the same ``arg_form``, confidence and ``override_possible`` fields. A name
+assigned twice, rebound by a loop, ``with`` or ``+=``, or declared ``global``, is not followed.
+
 Only the direct callers of the function are bound (one hop), only a keyword argument whose
 name looks like an ARN or a state machine (``*_arn``, ``arn``, ``*state_machine*``) is looked
 at, and only a callee that is a plain function named by an import or defined in the same file.
@@ -410,6 +417,31 @@ class XFile:
                 },
             )
             return
+        self._emit(py, done, kind, common, line, sink.get("sdk", "boto3"), sink.get("access"),
+                   extra)
+
+    def bind_expression(
+        self, py: _Python, expr: Any, kind: str, common: tuple[str, str], line: int, sdk: str,
+        how: dict[str, Any],
+    ) -> bool:
+        """Rows for a call whose resource argument is an expression the repo can reduce.
+
+        The caller side of ``_bind`` without a parameter: ``start_execution(stateMachineArn=
+        arn)`` after ``arn = x or default_arn()``, or ``stateMachineArn=default_arn()``. *how* says
+        what the argument was (``target_source``: ``local_variable`` or ``expression``). Returns
+        ``False`` when nothing can be read, and the caller then writes its ordinary row.
+        """
+        done = self.evaluate(py, expr, kind)
+        if done is None or not done.names:
+            return False
+        self._emit(py, done, kind, common, line, sdk, None, dict(how))
+        return True
+
+    @staticmethod
+    def _emit(
+        py: _Python, done: _Evaluated, kind: str, common: tuple[str, str], line: int, sdk: str,
+        access: Optional[str], extra: dict[str, Any],
+    ) -> None:
         extra["arg_form"] = done.form
         if done.override:
             extra["override_possible"] = True
@@ -424,8 +456,7 @@ class XFile:
         )
         for name in done.names[:_MAX_NAMES]:
             py.out.add(
-                *common, Val(name), line, sink.get("sdk", "boto3"), kind=kind,
-                access=sink.get("access"), extra=dict(extra),
+                *common, Val(name), line, sdk, kind=kind, access=access, extra=dict(extra),
             )
 
     def evaluate(self, py: _Python, node: Any, kind: str) -> Optional[_Evaluated]:
