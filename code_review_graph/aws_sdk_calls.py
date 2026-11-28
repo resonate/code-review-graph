@@ -1779,6 +1779,47 @@ class _Java:
                     elif _text(obj, self.src) in self.v1_s3_vars:
                         self._v1_direct(node, _text(name, self.src))
 
+    def _parameter_extra(self, node: Any, value: Val) -> Optional[dict[str, Any]]:
+        """``parameter`` fields when the resource argument is a parameter of its method.
+
+        ``void put(String bucket, ...) { client.putObject(bucket, ...) }``: the name is
+        whatever the callers pass, so the row says ``name_is_parameter`` instead of a name
+        that is "not literal". Only a plain parameter that the method never assigns counts,
+        and only when nothing else (a constant, a property, a getter) names the value.
+        """
+        if (
+            node.type != "identifier" or value.template is not None or value.placeholder
+            or value.getter or value.const_ref
+        ):
+            return None
+        name = _text(node, self.src)
+        method = node.parent
+        while method is not None and method.type not in (
+            "method_declaration", "constructor_declaration", "lambda_expression",
+        ):
+            method = method.parent
+        if method is None or method.type == "lambda_expression":
+            return None
+        params = method.child_by_field_name("parameters")
+        names = [
+            _text(p.child_by_field_name("name"), self.src)
+            for p in (params.named_children if params is not None else ())
+            if p.type in ("formal_parameter", "spread_parameter")
+            and p.child_by_field_name("name") is not None
+        ]
+        fname = method.child_by_field_name("name")
+        if name not in names or fname is None:
+            return None
+        for cur in _walk(method):
+            if cur.type in ("assignment_expression", "update_expression"):
+                left = cur.child_by_field_name("left")
+                if left is not None and _text(left, self.src) == name:
+                    return None
+        return {
+            "parameter": name[:80], "parameter_function": _text(fname, self.src)[:80],
+            "unresolved_reason": PARAMETER_REASON,
+        }
+
     def _service_of(self, cls: str) -> Optional[tuple[str, str]]:
         if cls in self.classes:
             return self.classes[cls]
@@ -1803,6 +1844,7 @@ class _Java:
             operation = "put_events"
         params = set(_OP_PARAMS.get((service, operation), tuple(params)))
         value: Optional[Val] = None
+        value_node: Optional[Any] = None
         node = root
         while True:
             parent = node.parent
@@ -1814,16 +1856,19 @@ class _Java:
             norm = re.sub(r"^(with|set)", "", name).lower() if not builder else name.lower()
             args = parent.child_by_field_name("arguments")
             if norm in params and args is not None and args.named_child_count and value is None:
-                value = self.val(args.named_children[0])
+                value_node = args.named_children[0]
+                value = self.val(value_node)
         if value is None and not builder and service == "s3" and cls in _V1_S3_BUCKET_FIRST:
             args = root.child_by_field_name("arguments")
             if args is not None and args.named_child_count:
-                value = self.val(args.named_children[0])
+                value_node = args.named_children[0]
+                value = self.val(value_node)
         if value is None and cls == "PutEventsRequestEntry":
             value = Val("default")
         if value is None:
             return
-        self.out.add(service, operation, value, _line(root), sdk)
+        extra = self._parameter_extra(value_node, value) if value_node is not None else None
+        self.out.add(service, operation, value, _line(root), sdk, extra=extra)
 
     def _v1_direct(self, call: Any, method: str) -> None:
         if method not in _V1_S3_DIRECT:
@@ -1839,7 +1884,11 @@ class _Java:
         ) or first.type == "method_invocation" and self.val(first).placeholder is not None
         if not is_text:
             return
-        self.out.add("s3", _snake(method), self.val(first), _line(call), "aws-sdk-java-v1")
+        value = self.val(first)
+        self.out.add(
+            "s3", _snake(method), value, _line(call), "aws-sdk-java-v1",
+            extra=self._parameter_extra(first, value),
+        )
 
 
 # -- JavaScript / TypeScript ----------------------------------------------------------------
