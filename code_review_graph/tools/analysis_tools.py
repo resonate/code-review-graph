@@ -648,15 +648,25 @@ def get_suggested_questions_func(
     store, _root = _get_store(repo_root or None)
     open_ms = int((time.perf_counter() - t_open) * 1000)
     try:
-        stats: dict[str, int] = {}
-        t_generate = time.perf_counter()
-        questions = generate_suggested_questions(
-            store, include_tests=include_tests,
-            include_generated=include_generated, stats=stats,
+        def compute() -> tuple[list[dict[str, Any]], dict[str, int]]:
+            found_stats: dict[str, int] = {}
+            t_generate = time.perf_counter()
+            found = generate_suggested_questions(
+                store, include_tests=include_tests,
+                include_generated=include_generated, stats=found_stats,
+            )
+            found_stats["ms_generate_total"] = int((time.perf_counter() - t_generate) * 1000)
+            return found, found_stats
+
+        # The analysis reads every node and edge, and the knowledge-gap stage alone issues tens
+        # of thousands of statements. On the file that took 100 s of 113 s on a 116k-edge graph;
+        # run it on an in-memory copy, once per graph state, as the other analysis tools do.
+        # ``stage_ms`` holds the timings of the call that computed the result.
+        questions, stats = cached_on_snapshot(
+            store, "suggested_questions", (include_tests, include_generated), compute,
         )
         stage_ms = {"store_open": open_ms}
         stage_ms.update({k[3:]: v for k, v in stats.items() if k.startswith("ms_")})
-        stage_ms["generate_total"] = int((time.perf_counter() - t_generate) * 1000)
         by_priority: dict[str, list[dict[str, Any]]] = {
             "high": [], "medium": [], "low": [],
         }
