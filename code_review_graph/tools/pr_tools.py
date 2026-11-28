@@ -158,6 +158,37 @@ def _external_callers(
     return rows, info
 
 
+def _base_fields(loaded: dict[str, Any], base_given: bool, last_commit: bool) -> dict[str, Any]:
+    """The base the pull request was compared with: ``base_sha`` and ``base_ref`` (read-only Git).
+
+    ``base_sha`` is the commit the files were compared against. ``base_ref`` is the branch
+    name: the one the caller passed, else the remote's default branch as Git records it
+    locally (``base_ref_source`` says which). Git does not record which branch a pull request
+    targets, only GitHub does, so a pull request into a non-default branch needs ``base``
+    to be named. With the last commit as scope there is no base branch: ``base_ref`` is null.
+    """
+    sha = loaded.get("base_ref")
+    name = _sanitize_name(str(loaded.get("base_name") or ""))
+    out: dict[str, Any] = {"base_sha": sha}
+    if last_commit:
+        out.update(
+            base_ref=None,
+            base_ref_reason="no pull request or head was given: the last commit was compared "
+                            "with its parent, so there is no base branch",
+        )
+    elif not name:
+        out.update(base_ref=None, base_ref_reason="Git did not give a base branch name")
+    else:
+        out["base_ref"] = name
+        out["base_ref_source"] = "requested" if base_given else "default_branch"
+        if not base_given:
+            out["base_ref_note"] = (
+                "the remote's default branch; Git does not record the branch a pull request "
+                "targets, so pass base for a pull request into another branch"
+            )
+    return out
+
+
 @scoped
 def pr_blast_radius_func(
     pr: int | None = None,
@@ -245,12 +276,16 @@ def pr_blast_radius_func(
                     ),
                     "already_merged": False, "files": [], "total_files": 0,
                     "notes": scope_notes,
+                    "base_sha": None, "base_ref": None,
+                    "base_ref_reason": "there is no parent commit to compare with",
                 }
             last_commit = base is None
             base = base or parent
         else:
             last_commit = False
+        base_given = base is not None and not last_commit
         loaded = load_pull_request(store, str(root), pr, head, base, depth)
+        base_info = _base_fields(loaded, base_given, last_commit)
         if last_commit:
             # The parent commit is not a branch the caller named, so the "stacked pull
             # request" comparison with the default branch does not apply.
@@ -282,11 +317,14 @@ def pr_blast_radius_func(
                 ),
                 "already_merged": loaded["already_merged"],
                 "files": [], "total_files": 0, "notes": loaded["notes"],
+                **base_info,
             }
-        return _build_result(
+        result = _build_result(
             root, loaded["found"], loaded["changes"], loaded["notes"], include_external, depth,
             files_limit=files_limit, cursor=cursor, scope=scope,
         )
+        result.update(base_info)
+        return result
     except pbr.PullRequestError as exc:
         return {"status": "error", "error": _sanitize_name(str(exc))}
     except ChangeDiscoveryError as exc:
