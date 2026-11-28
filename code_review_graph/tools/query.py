@@ -196,6 +196,12 @@ def _direct_caller_counts(
     return counts
 
 
+_NOT_FOUND_HINT = (
+    "Next step: find the exact symbol with semantic_search_nodes_tool (query = the name), "
+    "then pass its qualified_name (file/path::name) as target."
+)
+
+
 def _ambiguous_callers_summary(
     target: str, candidate_count: int, counts: dict[str, int], ranked: list[dict[str, Any]],
 ) -> str:
@@ -847,6 +853,7 @@ def _unresolved_route_endpoint(
             "status": "not_found",
             "endpoint": which,
             "summary": f"No node found matching {which} '{name}'.",
+            "hint": _NOT_FOUND_HINT,
         }
         note = empty_query_confidence(store, root, "path_to", name, None)
         if note:
@@ -1125,7 +1132,7 @@ def _query_route(
     return response
 
 
-@scoped(takes_pr=False)
+@scoped
 def get_impact_radius(
     changed_files: list[str] | None = None,
     max_depth: int = 2,
@@ -1136,6 +1143,8 @@ def get_impact_radius(
     resolution: str = RESOLUTION_ALL,
     max_files: int = 25,
     cursor: str | None = None,
+    pr: int | None = None,
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Analyze the blast radius of changed files.
 
@@ -1163,6 +1172,10 @@ def get_impact_radius(
             before and are repeated on every page. Not supported with "minimal".
             A cursor is refused if the changed files, depth, resolution, detail
             level or graph differ from the call that made it.
+        pr: A pull request number whose changed files are analysed, as detect_changes reads it.
+            Not combined with changed_files.
+        head: A head commit or branch whose changes against ``base`` are analysed. Not
+            combined with changed_files.
 
     Returns:
         Changed nodes, impacted nodes, impacted files, connecting edges,
@@ -1186,10 +1199,16 @@ def get_impact_radius(
             'cursor is not supported with detail_level="minimal", which is a summary; '
             'use "standard" or "compact"'
         )
+    if (pr is not None or head) and changed_files is not None:
+        raise ValueError("give changed_files or a pull request (pr/head), not both")
 
     store, root = _get_store(repo_root)
     try:
-        if changed_files is None:
+        if pr is not None or head:
+            from .review import _pull_request_scope
+
+            changed_files, base = _pull_request_scope(store, root, pr, head, base, max_depth, [])
+        elif changed_files is None:
             changed_files, base = discover_changes_with_scope(
                 root, base, discover=discover_review_changes,
             )
@@ -1661,7 +1680,9 @@ def query_graph(
                 "status": "error",
                 "error": (
                     f"Unknown pattern '{pattern}'. "
-                    f"Available: {list(_QUERY_PATTERNS.keys())}"
+                    f"Available: {list(_QUERY_PATTERNS.keys())}. external_targets takes an "
+                    "optional 'external:<family>' prefix as target; endpoints takes an "
+                    "optional substring of \"<METHOD> <route>\"."
                 ),
             }
 
@@ -2023,6 +2044,7 @@ def query_graph(
             unresolved: dict[str, Any] = {
                 "status": "not_found",
                 "summary": f"No node found matching '{target}'.",
+                "hint": _NOT_FOUND_HINT,
             }
             unresolved_note = empty_query_confidence(store, root, pattern, target, None)
             if unresolved_note:

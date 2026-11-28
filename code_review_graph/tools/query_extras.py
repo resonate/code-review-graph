@@ -50,7 +50,7 @@ _ROUTE_TARGET = re.compile(rf"^(?:({_HTTP_METHODS})\s+)?(/[^\s]*)$", re.IGNORECA
 _PLACEHOLDER_SEGMENT = re.compile(r"^(?:\{[^}]*\}|:[A-Za-z_]\w*|<[^>]*>)$")
 
 #: Candidate patterns that pick a best match instead of answering ``ambiguous``.
-AUTO_RESOLVE_PATTERNS = frozenset({"handlers_of", "references_to"})
+AUTO_RESOLVE_PATTERNS = frozenset({"handlers_of", "references_to", "callers_of"})
 _MAX_ALTERNATIVES = 10
 
 
@@ -273,6 +273,15 @@ def _in_degree(store: GraphStore, qualified_name: str) -> int:
     return int(row[0])
 
 
+def _direct_callers(store: GraphStore, qualified_name: str) -> int:
+    """Distinct sources with a CALLS edge bound to the node (bare-name matches excluded)."""
+    row = store._conn.execute(
+        "SELECT COUNT(DISTINCT source_qualified) FROM edges "
+        "WHERE kind = 'CALLS' AND target_qualified = ?", (qualified_name,),
+    ).fetchone()
+    return int(row[0])
+
+
 def _has_handles_edge(store: GraphStore, qualified_name: str) -> bool:
     row = store._conn.execute(
         "SELECT 1 FROM edges WHERE kind = 'HANDLES' AND source_qualified = ? LIMIT 1",
@@ -307,7 +316,11 @@ def rank_candidates(
     hint = file_hint.replace("\\", "/").lower() if file_hint else None
     scored = []
     for node in candidates:
-        in_degree = _in_degree(store, node.qualified_name)
+        # callers_of ranks by the callers it would return, not by every inbound edge.
+        in_degree = (
+            _direct_callers(store, node.qualified_name) if pattern == "callers_of"
+            else _in_degree(store, node.qualified_name)
+        )
         if pattern == "references_to":
             kind_rank = 0 if node.kind in ("Class", "Interface", "Enum", "Type", "Struct") else 1
         elif pattern == "handlers_of":
@@ -373,18 +386,24 @@ def resolve_best(
         return None
     alternatives = []
     for node, facts in ranked[1:1 + _MAX_ALTERNATIVES]:
-        alternatives.append({
+        alternative = {
             "qualified_name": _field(_relative(node.qualified_name, root), spaces=True),
             "kind": _field(node.kind),
             "file": f"{_field(_relative(node.file_path, root))}:{int(node.line_start)}",
             "reason": _reason(best_facts, facts, best_node, node, pattern),
-        })
-    return best_node, {
+        }
+        if pattern == "callers_of":
+            alternative["direct_callers"] = facts["in_degree"]
+        alternatives.append(alternative)
+    fields = {
         "ambiguous": True,
         "resolved_to": _field(_relative(best_node.qualified_name, root), spaces=True),
         "alternatives": alternatives,
         "alternatives_total": candidate_count - 1,
     }
+    if pattern == "callers_of":
+        fields["resolved_direct_callers"] = best_facts["in_degree"]
+    return best_node, fields
 
 
 # ------------------------------------------------------------------ Java file importers

@@ -108,6 +108,7 @@ _MAX_REPOS_PER_PAGE = 100
 
 def list_repos_func(
     limit: int = _DEFAULT_REPOS_LIMIT, cursor: str | None = None,
+    detail_level: str = "standard",
 ) -> dict[str, Any]:
     """List the registered repositories, one page at a time.
 
@@ -118,6 +119,8 @@ def list_repos_func(
     Args:
         limit: Maximum repositories in one reply. Default: 50. At most 100.
         cursor: The ``next_cursor`` of a previous reply, to read the next page.
+        detail_level: ``minimal`` returns only ``alias`` and ``path`` per repository.
+            Anything else keeps the standard rows.
 
     Returns:
         A page of registered repos with paths and aliases.
@@ -128,9 +131,15 @@ def list_repos_func(
     try:
         registry = Registry()
         repos = registry.list_repos()
+        minimal = detail_level == "minimal"
+        if minimal:
+            repos = [{"alias": r.get("alias"), "path": r.get("path")} for r in repos]
         page = paginate(
             repos, limit, _MAX_REPOS_PER_PAGE, cursor,
-            scope=make_scope("list_repos_tool"),
+            scope=(
+                make_scope("list_repos_tool", detail_level="minimal")
+                if minimal else make_scope("list_repos_tool")
+            ),
             stamp=content_stamp(repos),
         )
         return {
@@ -631,6 +640,15 @@ def _search_results_key(
     return (query, kind, limit, include_fuzzy, match, cross_repo_budget_seconds(), tuple(stamps))
 
 
+def _registered_name(entries: list[dict[str, Any]], repo_root: str) -> str:
+    """The name ``repos`` takes for the repo at *repo_root*: its alias, else its folder name."""
+    want = os.path.normpath(repo_root)
+    for entry in entries:
+        if os.path.normpath(str(entry.get("path") or "")) == want:
+            return str(entry.get("alias") or Path(want).name)
+    return Path(want).name
+
+
 def cross_repo_search_func(
     query: str,
     kind: str | None = None,
@@ -641,6 +659,7 @@ def cross_repo_search_func(
     include_fuzzy: bool = False,
     include_repo_list: bool = False,
     match: str = "fuzzy",
+    repo_root: str | None = None,
 ) -> dict[str, Any]:
     """Search across registered repositories.
 
@@ -692,6 +711,8 @@ def cross_repo_search_func(
             With ``"fuzzy"`` and no exact hit, ``fuzzy`` rows that share fewer than half of the
             query's words are dropped and at most 10 are kept (``include_fuzzy=True`` keeps
             all). ``exact`` in the reply is ``"found"`` or ``"none"``.
+        repo_root: Shorthand for ``repos=[<registered name>]`` when ``repos`` is not given:
+            the alias of the registry entry at that path, else the folder name.
 
     Returns:
         Combined search results from the searched repos, plus ``total``
@@ -712,6 +733,8 @@ def cross_repo_search_func(
     try:
         registry = Registry()
         all_repos = registry.list_repos()
+        if repo_root and not repos:
+            repos = [_registered_name(all_repos, repo_root)]
         if not all_repos:
             if cursor:
                 raise CursorError(_NO_RESULTS_FOR_CURSOR)
@@ -2985,6 +3008,7 @@ def handlers_of_route_across_repos(
     target: str,
     detail_level: str = "standard",
     max_results: int | None = None,
+    repos: list[str] | None = None,
 ) -> dict[str, Any]:
     """Answer ``handlers_of <route>`` from whichever registered repos serve the route.
 
@@ -2996,6 +3020,10 @@ def handlers_of_route_across_repos(
     ``results_omitted`` counts the rest; ``repos_without_graph`` and ``repos_unreadable`` count
     registered repos that could not be asked, and ``repos_skipped`` those left when the call
     budget (``CRG_CROSS_REPO_BUDGET_SECONDS``) ran out.
+
+    ``repos`` (aliases or folder names, matched as ``cross_repo_search_func`` does) narrows the
+    fan-out to those repos; omitted or empty asks every registered repo. Names that match no
+    repo come back in ``unknown`` and names matching several in ``ambiguous``.
     """
     from ..registry import Registry
     from .query import query_graph
@@ -3006,6 +3034,15 @@ def handlers_of_route_across_repos(
     if budget > 0:
         deadline = _now() + budget
     entries = Registry().list_repos()
+    narrowing: dict[str, Any] = {}
+    if repos:
+        entries, unknown, ambiguous = _select_repos(entries, repos)
+        for key, names in (("unknown", unknown), ("ambiguous", ambiguous)):
+            shown, total, truncated = _echoed(names)
+            if total:
+                narrowing.update({
+                    key: shown, f"{key}_total": total, f"{key}_truncated": truncated,
+                })
     pattern, lookups = _route_probe_terms(target)
     verdicts = _probe_repos(entries, pattern, lookups, deadline)
     matched: list[dict[str, Any]] = []
@@ -3052,6 +3089,7 @@ def handlers_of_route_across_repos(
         "repos_without_graph": without_graph,
         "repos_unreadable": unreadable,
         "repos_skipped": skipped,
+        **narrowing,
     }
     note = "".join(
         f", {n} {why}" for n, why in (
