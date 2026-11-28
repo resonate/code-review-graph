@@ -1335,6 +1335,8 @@ def generate_suggested_questions(
         now = time.perf_counter()
         stage_ms[stage] = int((now - lap_start) * 1000)
         lap_start = now
+        if stats is not None:
+            stats[f"ms_{stage}"] = stage_ms[stage]
 
     # One load of the nodes and edges feeds every analysis below.
     all_nodes = store.get_all_nodes(exclude_files=True)

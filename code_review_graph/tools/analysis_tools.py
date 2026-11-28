@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections import namedtuple
 from typing import Any
 
@@ -643,13 +644,19 @@ def get_suggested_questions_func(
         include_generated: Include generated code such as jOOQ output (default False).
             ``generated_excluded`` reports how many nodes and edges that removed.
     """
+    t_open = time.perf_counter()
     store, _root = _get_store(repo_root or None)
+    open_ms = int((time.perf_counter() - t_open) * 1000)
     try:
         stats: dict[str, int] = {}
+        t_generate = time.perf_counter()
         questions = generate_suggested_questions(
             store, include_tests=include_tests,
             include_generated=include_generated, stats=stats,
         )
+        stage_ms = {"store_open": open_ms}
+        stage_ms.update({k[3:]: v for k, v in stats.items() if k.startswith("ms_")})
+        stage_ms["generate_total"] = int((time.perf_counter() - t_generate) * 1000)
         by_priority: dict[str, list[dict[str, Any]]] = {
             "high": [], "medium": [], "low": [],
         }
@@ -664,6 +671,7 @@ def get_suggested_questions_func(
             "by_priority": {
                 k: len(v) for k, v in by_priority.items()
             },
+            "stage_ms": stage_ms,
             "next_tool_suggestions": [
                 "get_knowledge_gaps_tool -- structural weaknesses",
                 "detect_changes_tool -- risk-scored review",
