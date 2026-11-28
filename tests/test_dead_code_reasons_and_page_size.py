@@ -33,10 +33,10 @@ def _build(tmp: str, extra_functions: int = 0) -> GraphStore:
     store = GraphStore(str(Path(tmp) / "g.db"))
     java = str(Path(tmp) / "src" / "A.java")
     sql = str(Path(tmp) / "db" / "routines.sql")
-    helper = str(Path(tmp) / "src" / "e2e" / "Helper.java")
+    helper = str(Path(tmp) / "src" / "card.stories.py")
     _file(store, java, "java")
     _file(store, sql, "sql")
-    _file(store, helper, "java")
+    _file(store, helper, "python")
     store.upsert_node(NodeInfo(
         kind="Class", name="Repo", file_path=java, line_start=1, line_end=9, language="java"))
     store.upsert_node(NodeInfo(
@@ -49,7 +49,7 @@ def _build(tmp: str, extra_functions: int = 0) -> GraphStore:
     _fn(store, java, "plainOrphan", 20, "java")
     _fn(store, sql, "refresh_totals", 3, "sql")
     _fn(store, sql, "audit_trigger", 30, "sql")
-    _fn(store, helper, "buildFixture", 3, "java")
+    _fn(store, helper, "buildFixture", 3, "python")
     for i in range(extra_functions):
         _fn(store, java, f"orphan_with_a_fairly_long_descriptive_name_{i:04d}", 100 + 3 * i,
             "java")
