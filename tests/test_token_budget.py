@@ -994,9 +994,16 @@ def test_hard_ceilings_bind(repo):
             crg_main.refactor_tool,
         repo_root=root, mode="dead_code", max_results=HUGE,
     )
-    assert len(dead["dead_code"]) == min(
-        dead["total"], refactor_mod._MAX_REFACTOR_RESULTS,
-    )
+    expected_rows = min(dead["total"], refactor_mod._MAX_REFACTOR_RESULTS)
+    if len(dead["dead_code"]) == expected_rows:
+        assert not dead.get("size_capped")
+    else:
+        # A standard page also stops at a character budget (round 9). A short
+        # page must say so and say where to continue, never be silently short.
+        assert dead["size_capped"] is True
+        assert dead["max_results_applied"] == len(dead["dead_code"])
+        assert len(dead["dead_code"]) < expected_rows
+        assert dead["next_cursor"]
 
     search = _invoke(
         crg_main.semantic_search_nodes_tool,
