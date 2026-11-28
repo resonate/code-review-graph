@@ -14,8 +14,9 @@ build time. Every insert moves a counter. A deletion that inserts nothing does n
 store method that deletes nodes or edges drops the row in the same transaction, and a write
 pass drops it before it starts and writes it when it ends.
 
-Only unfiltered totals and plain per-kind counts are stored (the file languages are the distinct ones of the ``File`` nodes; the per-kind node counts fold
-Verilog signals into ``Signal`` exactly as ``GraphStore.get_stats`` always reported them).
+Only unfiltered totals and plain per-kind counts are stored, and the distinct languages of the
+``File`` nodes. The per-kind node counts fold Verilog signals into ``Signal`` exactly as
+``GraphStore.get_stats`` always reported them.
 """
 
 from __future__ import annotations

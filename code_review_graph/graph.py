@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from .parser import EdgeInfo, NodeInfo
 
+from . import graph_totals
 from .constants import (
     BFS_ENGINE,
     CALLER_TEST_ROUTE_DEPTH,
@@ -54,7 +55,6 @@ from .constants import (
     release_os_memory,
 )
 from .errors import GraphStoreError, is_lock_error
-from . import graph_totals
 from .inheritance import InheritanceIndex
 from .migrations import (
     LATEST_VERSION,
