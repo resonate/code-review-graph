@@ -183,7 +183,9 @@ def pr_blast_radius_func(
             checkout's ``origin`` into a temporary repository that is removed afterwards.
         head: A ref or commit to read the new files from, when no ``pr`` is given.
             A full commit SHA, or a branch the checkout lacks, is fetched from origin first.
-        base: The branch the pull request merges into. Default: the remote's default
+        base: The branch the pull request merges into (a branch name, or with ``pr`` a
+            full 40-character commit SHA, fetched by value; an abbreviated SHA the checkout
+            lacks cannot be fetched, so pass a branch). Default: the remote's default
             branch. With no ``pr`` and no ``head`` the last commit (HEAD~1..HEAD) is used
             and ``scope`` says so; ``base`` then widens the range. A stacked pull request
             should name its parent branch; the result then also says how many files differ
