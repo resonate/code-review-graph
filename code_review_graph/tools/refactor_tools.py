@@ -14,8 +14,9 @@ from ..incremental import find_project_root
 from ..paging import make_scope, paginate, shown_range
 from ..refactor import (
     DEAD_CODE_CONFIDENCE,
+    annotate_dead_code,
     apply_refactor,
-    dead_code_reasons,
+    dead_code_kind_group,
     find_dead_code,
     rename_edit_list,
     rename_preview,
@@ -68,6 +69,22 @@ def _dead_code_rows(
 _MINIMAL_DEAD_FIELDS = (
     "name", "kind", "relative_path", "line", "test_support", "reason",
 )
+# A standard dead-code page stops once its rows would pass this many characters of JSON
+# (about 40k, a few thousand tokens), whatever ``max_results`` allows. The rest comes
+# through ``next_cursor``. Minimal rows are short enough to need no such stop.
+_DEAD_STANDARD_PAGE_CHARS = 40_000
+
+
+def _rows_within_budget(rows: list[dict[str, Any]], offset: int, wanted: int) -> int:
+    """How many of ``rows[offset:offset + wanted]`` fit the standard page budget (at least 1)."""
+    used = 0
+    count = 0
+    for row in rows[offset:offset + wanted]:
+        used += len(json.dumps(row, default=str, separators=(",", ":"))) + 1
+        if count and used > _DEAD_STANDARD_PAGE_CHARS:
+            break
+        count += 1
+    return max(count, 1)
 _MINIMAL_SUGGESTION_FIELDS = ("type", "description", "symbols")
 _MINIMAL_EDIT_FIELDS = ("file", "line", "confidence")
 
@@ -210,22 +227,35 @@ def refactor_func(
             return result
 
         elif mode == "dead_code":
-            all_dead = _dead_code_rows(store, kind, file_pattern, root)
-            test_support_total = sum(1 for d in all_dead if d.get("test_support"))
+            cached_rows = _dead_code_rows(store, kind, file_pattern, root)
+            test_support_total = sum(1 for d in cached_rows if d.get("test_support"))
+            # Annotate every row (not just the page) so the counts describe the whole
+            # list. The copies carry reason; the cached rows are untouched.
+            all_dead = annotate_dead_code(store, cached_rows)
+            counts_by_reason: dict[str, int] = {}
+            counts_by_kind_group: dict[str, int] = {}
+            for row in all_dead:
+                counts_by_reason[row["reason"]] = counts_by_reason.get(row["reason"], 0) + 1
+                group = dead_code_kind_group(row)
+                counts_by_kind_group[group] = counts_by_kind_group.get(group, 0) + 1
+            scope = make_scope(
+                "refactor_tool", mode=mode, kind=kind, file_pattern=file_pattern,
+            )
+            stamp = graph_stamp(store)
+            limit = max_results
+            size_capped = False
+            if detail_level != "minimal":
+                start = paginate(
+                    all_dead, max_results, _MAX_REFACTOR_RESULTS, cursor,
+                    scope=scope, stamp=stamp,
+                )
+                fits = _rows_within_budget(all_dead, start.offset, len(start.items))
+                if fits < len(start.items):
+                    limit, size_capped = fits, True
             page = paginate(
-                all_dead,
-                max_results, _MAX_REFACTOR_RESULTS, cursor,
-                scope=make_scope(
-                    "refactor_tool", mode=mode, kind=kind, file_pattern=file_pattern,
-                ),
-                stamp=graph_stamp(store),
+                all_dead, limit, _MAX_REFACTOR_RESULTS, cursor, scope=scope, stamp=stamp,
             )
             dead, total = page.items, page.total
-            # Annotate the response copy only (rows are reused by suggest mode).
-            dead = [
-                {**row, "reason": reason}
-                for row, reason in zip(dead, dead_code_reasons(store, dead))
-            ]
             if detail_level == "minimal":
                 dead = _project(dead, _MINIMAL_DEAD_FIELDS)
             result = {
@@ -237,11 +267,18 @@ def refactor_func(
                 "dead_code": dead,
                 "total": total,
                 "test_support_total": test_support_total,
+                "counts_by_reason": counts_by_reason,
+                "counts_by_kind_group": counts_by_kind_group,
                 "confidence": DEAD_CODE_CONFIDENCE,
                 "truncated": page.truncated,
                 **page.fields(),
             }
             _echo_cap(result, clamped)
+            if size_capped:
+                # The page ended early to stay near the size budget; say how many rows
+                # it holds and that next_cursor continues from there.
+                result["size_capped"] = True
+                result["max_results_applied"] = len(dead)
             result["_hints"] = generate_hints(
                 "refactor_tool", result, get_session()
             )

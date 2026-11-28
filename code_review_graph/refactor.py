@@ -3510,14 +3510,32 @@ DEAD_CODE_CONFIDENCE = (
 )
 
 
-def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str]:
-    """Return a short reason per dead-code row.
+#: Closed set of ``reason`` values on a dead-code row.
+DEAD_CODE_REASONS = (
+    "no_callers",
+    "test_support_code",
+    "interface_method_declaration_check_implementation",
+    "sql_routine",
+)
 
-    ``no_callers`` is the general case. A method whose parent type has
-    implementors/subtypes is reported as
-    ``interface_method_declaration_check_implementation`` because the
-    declaration may be reached through an implementation. Best effort: any
-    lookup failure falls back to ``no_callers``.
+
+def dead_code_kind_group(row: dict[str, Any]) -> str:
+    """``sql_routine`` for a SQL function/procedure/trigger, else the lowercase kind."""
+    kind = str(row.get("kind") or "")
+    if kind == "Function" and str(row.get("language") or "").lower() == "sql":
+        return "sql_routine"
+    return kind.lower() or "unknown"
+
+
+def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str]:
+    """Return a short reason per dead-code row, from :data:`DEAD_CODE_REASONS`.
+
+    ``sql_routine``: a SQL routine, which application code rarely calls by name.
+    ``interface_method_declaration_check_implementation``: a method whose parent type
+    has implementors/subtypes, so the declaration may be reached through an
+    implementation. ``test_support_code``: the symbol sits in a test helper path.
+    ``no_callers`` is the general case. Best effort: any lookup failure falls back to
+    ``no_callers``.
     """
     reasons: list[str] = []
     parent_cache: dict[str, bool] = {}
@@ -3525,7 +3543,9 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
         reason = "no_callers"
         try:
             qn = str(row.get("qualified_name") or "")
-            if row.get("kind") == "Function" and "." in qn.split("::", 1)[-1]:
+            if dead_code_kind_group(row) == "sql_routine":
+                reason = "sql_routine"
+            elif row.get("kind") == "Function" and "." in qn.split("::", 1)[-1]:
                 file_part, _, scoped = qn.partition("::")
                 parent_qn = f"{file_part}::{scoped.rsplit('.', 1)[0]}"
                 if parent_qn not in parent_cache:
@@ -3535,7 +3555,20 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
                     )
                 if parent_cache[parent_qn]:
                     reason = "interface_method_declaration_check_implementation"
+            if reason == "no_callers" and row.get("test_support"):
+                reason = "test_support_code"
         except Exception:  # best effort only
             reason = "no_callers"
         reasons.append(reason)
     return reasons
+
+
+def annotate_dead_code(store: GraphStore, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of *rows*, in the same order, each with its ``reason``.
+
+    The input rows are not changed (they are shared through the snapshot cache).
+    """
+    return [
+        {**row, "reason": reason}
+        for row, reason in zip(rows, dead_code_reasons(store, rows))
+    ]
