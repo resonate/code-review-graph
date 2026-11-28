@@ -37,6 +37,7 @@ def list_flows(
     cursor: str | None = None,
     entry_kind: str | None = None,
     group_duplicates: bool = True,
+    max_results: int | None = None,
 ) -> dict[str, Any]:
     """List execution flows in the codebase, sorted by criticality.
 
@@ -52,7 +53,10 @@ def list_flows(
         sort_by: Sort column: criticality, depth, node_count, file_count,
                  or name.
         limit: Maximum flows to return (default: 50, capped at 200).
-        kind: Optional filter by entry point kind (e.g. "Test", "Function").
+        kind: Optional filter by the node kind of the entry point (e.g. "Test",
+                "Function"); a comma-separated list ("Function,Test") keeps flows
+                whose entry point is any of them. Not ``entry_kind``, which says how
+                the flow starts.
         detail_level: "standard" (default) returns full flow data;
                       "minimal" returns only name, qualified_name and
                       file (the entry point's, relative to the repository
@@ -65,6 +69,7 @@ def list_flows(
                 ``get_flow(flow_key=...)`` finds the flow by them.
         entry_kind: Optional filter by how the flow starts: ``http``, ``scheduler``,
                 ``queue_listener``, ``event``, ``main`` or ``other``.
+        max_results: Canonical name for ``limit``; wins when both are given.
         group_duplicates: When true (default), flows whose call tree below the entry is
                 the same set of nodes (a public and an admin controller calling one
                 service method) are one flow: the most critical stands for the group and
@@ -76,7 +81,10 @@ def list_flows(
         Flows with criticality scores, plus ``total`` and ``truncated``. When more
         flows remain, ``next_cursor`` is the ``cursor`` that returns the next page.
     """
-    _validate_positive_int(limit, "limit")
+    if max_results is not None:
+        limit = max_results
+    _validate_positive_int(limit, "max_results" if max_results is not None else "limit")
+    kinds = {k.strip() for k in kind.split(",") if k.strip()} if kind else set()
     if entry_kind is not None and entry_kind not in ENTRY_KINDS:
         return {
             "status": "error",
@@ -95,14 +103,14 @@ def list_flows(
                 found = [f for f in found if f.get("entry_kind") == entry_kind]
 
             def _of_kind(items: list[dict]) -> list[dict]:
-                if not kind:
+                if not kinds:
                     return items
                 filtered = []
                 for f in items:
                     ep_id = f.get("entry_point_id")
                     if ep_id is not None:
                         node_kind = store.get_node_kind_by_id(ep_id)
-                        if node_kind == kind:
+                        if node_kind in kinds:
                             filtered.append(f)
                 return filtered
 
