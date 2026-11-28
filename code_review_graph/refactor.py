@@ -3440,3 +3440,45 @@ def apply_refactor(
         result["edits_skipped"] = edits_skipped
     logger.info("apply_refactor: completed %s — %d edits applied", refactor_id, edits_applied)
     return result
+
+
+# ---------------------------------------------------------------------------
+# dead_code reply helpers (query-only, additive)
+# ---------------------------------------------------------------------------
+
+DEAD_CODE_CONFIDENCE = (
+    "Graph-only check: it cannot see Spring Data fragment classes (XImpl) extended by a "
+    "repository interface, META-INF/services entries, entity names used only in HQL/JPQL "
+    "strings, or reflection. Confirm those before deleting."
+)
+
+
+def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str]:
+    """Return a short reason per dead-code row.
+
+    ``no_callers`` is the general case. A method whose parent type has
+    implementors/subtypes is reported as
+    ``interface_method_declaration_check_implementation`` because the
+    declaration may be reached through an implementation. Best effort: any
+    lookup failure falls back to ``no_callers``.
+    """
+    reasons: list[str] = []
+    parent_cache: dict[str, bool] = {}
+    for row in rows:
+        reason = "no_callers"
+        try:
+            qn = str(row.get("qualified_name") or "")
+            if row.get("kind") == "Function" and "." in qn.split("::", 1)[-1]:
+                file_part, _, scoped = qn.partition("::")
+                parent_qn = f"{file_part}::{scoped.rsplit('.', 1)[0]}"
+                if parent_qn not in parent_cache:
+                    parent_cache[parent_qn] = any(
+                        e.kind in ("IMPLEMENTS", "INHERITS")
+                        for e in store.get_edges_by_target(parent_qn)
+                    )
+                if parent_cache[parent_qn]:
+                    reason = "interface_method_declaration_check_implementation"
+        except Exception:  # best effort only
+            reason = "no_callers"
+        reasons.append(reason)
+    return reasons
