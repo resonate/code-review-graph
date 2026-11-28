@@ -275,9 +275,11 @@ def _in_degree(store: GraphStore, qualified_name: str) -> int:
 
 def _direct_callers(store: GraphStore, qualified_name: str) -> int:
     """Distinct sources with a CALLS edge bound to the node (bare-name matches excluded)."""
+    # ``+kind`` keeps the planner on idx_edges_target_kind: without ANALYZE statistics
+    # it scans every CALLS edge through the composite index, once per candidate.
     row = store._conn.execute(
         "SELECT COUNT(DISTINCT source_qualified) FROM edges "
-        "WHERE kind = 'CALLS' AND target_qualified = ?", (qualified_name,),
+        "WHERE +kind = 'CALLS' AND target_qualified = ?", (qualified_name,),
     ).fetchone()
     return int(row[0])
 
