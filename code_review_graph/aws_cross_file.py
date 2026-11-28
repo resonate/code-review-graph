@@ -65,6 +65,7 @@ from .aws_sdk_calls import (
     _Scopes,
     _text,
     _walk,
+    function_parameters,
     resolve_name,
 )
 
@@ -129,6 +130,14 @@ class Facts:
                         self._defs.setdefault(_text(ident, self.src), []).append(node)
         found = self._defs.get(name, [])
         return found[0] if len(found) == 1 else None
+
+    def parameters(self, name: str) -> list[str]:
+        """The parameter names of the function *name*, without ``self`` and ``cls``."""
+        func = self.function(name)
+        if func is None:
+            return []
+        names = function_parameters(func, self.src)
+        return names[1:] if names and names[0] in ("self", "cls") else names
 
     def label(self, name: str) -> str:
         return f"{self.owner.relative(self.path)}::{name}"
@@ -377,25 +386,41 @@ class XFile:
 
     # ---- gap 2: a name passed through a parameter
     def bind_callers(self, py: _Python) -> None:
-        """A row at each call that passes a keyword argument to a function with a sink."""
+        """A row at each call that passes an argument to a function with a sink.
+
+        The argument is found by keyword or by position. A call with an ARN-looking keyword
+        keeps the first behaviour: a row to ``?`` (``argument_not_static``) when the argument
+        cannot be reduced. Any other call (a positional argument, any other keyword) gets a row
+        only when the argument is static, so a function called with a hundred variable
+        arguments adds no noise; ``aws_param_names`` checks the graph's call edges before it
+        trusts that every call was seen.
+        """
         for node in _walk(py.root):
             if node.type != "call":
-                continue
-            _pos, kws, _splat = py._args(node)
-            if not any(_ARN_KEYWORD.search(k) for k in kws):
                 continue
             fn = node.child_by_field_name("function")
             target = self.resolve_function(fn) if fn is not None else None
             if target is None:
                 continue
             facts, name = target
-            for sink in facts.sinks(name):
-                arg = kws.get(str(sink.extra["parameter"]).lower())
+            sinks = facts.sinks(name)
+            if not sinks:
+                continue
+            pos, kws, _splat = py._args(node)
+            legacy = any(_ARN_KEYWORD.search(k) for k in kws)
+            params = facts.parameters(name)
+            for sink in sinks:
+                param = str(sink.extra["parameter"])
+                arg = kws.get(param.lower())
+                keyword = arg is not None
+                if arg is None and param in params and params.index(param) < len(pos):
+                    arg = pos[params.index(param)]
                 if arg is not None:
-                    self._bind(py, node, arg, facts, name, sink.extra)
+                    self._bind(py, node, arg, facts, name, sink.extra, report=legacy and keyword)
 
     def _bind(
         self, py: _Python, call: Any, arg: Any, facts: Facts, function: str, sink: dict[str, Any],
+        report: bool = True,
     ) -> None:
         kind = sink["target_kind"]
         extra: dict[str, Any] = {
@@ -406,8 +431,12 @@ class XFile:
             if field in sink:
                 extra[field] = sink[field]
         done = self.evaluate(py, arg, kind)
+        if done is None or not done.names:
+            done = self._through_parameter(py, arg, kind, extra)
         line = call.start_point[0] + 1
         common = (sink["service"], sink["operation"])
+        if (done is None or not done.names) and not report:
+            return
         if done is None or not done.names:
             py.out.add(
                 *common, Val(), line, sink.get("sdk", "boto3"), kind=kind,
@@ -419,6 +448,62 @@ class XFile:
             return
         self._emit(py, done, kind, common, line, sink.get("sdk", "boto3"), sink.get("access"),
                    extra)
+
+    def _through_parameter(
+        self, py: _Python, arg: Any, kind: str, extra: dict[str, Any],
+    ) -> Optional[_Evaluated]:
+        """Second hop: *arg* is a parameter of the enclosing function, and every call of that
+        function in this file passes a static value for it.
+
+        ``def get_xeloss_results(bucket): get_subfolders(bucket, "p/")`` called as
+        ``get_xeloss_results("a")`` and ``get_xeloss_results("b")`` gives the names ``a`` and
+        ``b`` for the call of ``get_subfolders``. Any call that passes something else, leaves
+        the parameter out or splats its arguments, a function that rebinds the parameter, and a
+        function nobody calls here give nothing. At most two hops, never more.
+        """
+        if arg.type != "identifier":
+            return None
+        name = _text(arg, py.src)
+        func = arg.parent
+        while func is not None and func.type not in ("function_definition", "lambda"):
+            func = func.parent
+        if func is None or func.type != "function_definition":
+            return None
+        fname_node = func.child_by_field_name("name")
+        if fname_node is None:
+            return None
+        outer = _text(fname_node, py.src)
+        params, globals_, plain, blocked = py._function_facts(func)
+        if name not in params or name in globals_ or name in plain or name in blocked:
+            return None
+        names_in_order = function_parameters(func, py.src)
+        shift = 1 if names_in_order and names_in_order[0] in ("self", "cls") else 0
+        index = names_in_order.index(name) - shift
+        found: list[str] = []
+        calls = 0
+        for node in _walk(py.root):
+            if node.type != "call":
+                continue
+            callee = node.child_by_field_name("function")
+            if callee is None or callee.type != "identifier" or _text(callee, py.src) != outer:
+                continue
+            calls += 1
+            pos, kws, splat = py._args(node)
+            if splat or any(c.type in ("list_splat", "dictionary_splat")
+                            for c in (node.child_by_field_name("arguments") or node).children):
+                return None
+            value = kws.get(name.lower())
+            if value is None and 0 <= index < len(pos):
+                value = pos[index]
+            done = self.evaluate(py, value, kind) if value is not None else None
+            if done is None or not done.names or done.override:
+                return None
+            found.extend(n for n in done.names if n not in found)
+        if not calls or not found or len(found) > _MAX_NAMES:
+            return None
+        extra["hops"] = 2
+        extra["via_parameter"] = f"{outer}({name})"[:300]
+        return _Evaluated(found, "parameter_chain")
 
     def bind_expression(
         self, py: _Python, expr: Any, kind: str, common: tuple[str, str], line: int, sdk: str,

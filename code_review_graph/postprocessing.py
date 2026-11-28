@@ -62,6 +62,8 @@ def run_post_processing(
 
     _resolve_bare_endpoints(store, result, warnings)
     _resolve_config_names(store, result, warnings)
+    _resolve_env_names(store, result, warnings)
+    _resolve_param_names(store, result, warnings)
     _compute_signatures(store, result, warnings)
     _sync_fts_index(store, result, warnings, changed_files)
     _trace_flows(store, result, warnings)
@@ -118,6 +120,36 @@ def _resolve_config_names(
     except (sqlite3.Error, OSError, ValueError) as e:
         logger.warning("Config name resolution failed: %s", e)
         warnings.append(f"Config name resolution failed: {type(e).__name__}: {e}")
+
+
+def _resolve_env_names(
+    store: GraphStore,
+    result: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Name AWS edges whose resource is an environment variable, from the deploying unit."""
+    from .aws_env_names import resolve_env_names
+
+    try:
+        result["env_names"] = resolve_env_names(store._conn)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        logger.warning("Environment name resolution failed: %s", e)
+        warnings.append(f"Environment name resolution failed: {type(e).__name__}: {e}")
+
+
+def _resolve_param_names(
+    store: GraphStore,
+    result: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Name AWS calls whose resource is a parameter, from the static values every caller passes."""
+    from .aws_param_names import resolve_param_names
+
+    try:
+        result["param_names"] = resolve_param_names(store._conn)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        logger.warning("Parameter name resolution failed: %s", e)
+        warnings.append(f"Parameter name resolution failed: {type(e).__name__}: {e}")
 
 
 def _compute_signatures(

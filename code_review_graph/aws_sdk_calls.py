@@ -45,8 +45,9 @@ from typing import Any, NamedTuple, Optional
 from . import aws_terraform_wiring as _wiring
 from . import terraform_names as _tfnames
 from .config_keys import normalize_spring_config_key
-from .infra_references import aws_external_target, reduce_arn
+from .infra_references import aws_external_target, reduce_arn, reduce_env_literal
 from .java_config_hops import follow, getter_chain
+from .shell_variables import ShellVars
 
 __all__ = [
     "aws_sdk_edges", "RESOLUTION", "UNRESOLVED_NAME", "NO_RESOURCE_PARAM", "classify_access",
@@ -98,6 +99,13 @@ class Val(NamedTuple):
     #: UPPER_CASE name of a constant that is not in this file (``BUCKET`` or ``consts.BUCKET``).
     #: Joined at build time with the resource-like module constants of the repo.
     const_ref: Optional[str] = None
+    #: The environment variable the value is read from (``os.environ["X"]``, directly or
+    #: through a constant or a local that is assigned once). The value is never read: the build
+    #: step ``aws_env_names`` looks the variable up in the Terragrunt unit that deploys the file.
+    env_key: Optional[str] = None
+    #: The literal default of ``os.environ.get("X", "default")`` / ``os.getenv`` / ``... or
+    #: "default"`` when it can be a resource name. Only a default the unit does not override.
+    env_default: Optional[str] = None
 
 
 class _Svc(NamedTuple):
@@ -552,6 +560,11 @@ class _Out:
                 info["placeholder"] = placeholder[:128]
             if value.const_ref:
                 info["const_ref"] = value.const_ref[:80]
+            if value.env_key and _ENV_KEY.fullmatch(value.env_key):
+                info["env_key"] = value.env_key
+                default = reduce_env_literal(value.env_key, value.env_default)
+                if default is not None:
+                    info["env_default"] = default
             if value.getter:
                 info["config_getter"] = {"type": value.getter[0][:128],
                                          "property": value.getter[1][:128]}
@@ -614,6 +627,7 @@ _CONST_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,80}")
 #: Names of a function that returns a boto3 client of the literal service it is given.
 _CLIENT_FACTORIES = frozenset({"make_client", "get_client"})
 _ENV_CALL = re.compile(r"^(?:os\.)?(?:environ\.get|getenv)$")
+_ENV_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _FORMAT_FIELD = re.compile(r"\{[^{}]*\}|%[sdr]")
 
 
@@ -647,6 +661,8 @@ class _Python:
                     if value.template is not None and _DYN not in value.template:
                         pairs.append((_text(left, src), value.template))
         self.consts = _unique_consts(pairs)
+        self._module_env: Optional[dict[str, tuple[str, Optional[str]]]] = None
+        self._function_cache: dict[tuple[int, int], Any] = {}
         self.class_consts: dict[tuple[str, str], str] = {}
         self.tables: dict[str, dict[str, str]] = {}
         self._collect_literals()
@@ -980,6 +996,9 @@ class _Python:
                 return Val()
             fn_text = _text(fn, src)
             if _ENV_CALL.match(fn_text) and args is not None and args.named_child_count:
+                env = self._env_read(node)
+                if env is not None:
+                    return Val(None, env[0], env_key=env[0], env_default=env[1])
                 key = self.val(args.named_children[0])
                 if key.template and _DYN not in key.template:
                     return Val(None, key.template)
@@ -1005,14 +1024,21 @@ class _Python:
             ):
                 key = self.val(sub)
                 if key.template and _DYN not in key.template:
-                    return Val(None, key.template)
+                    return Val(None, key.template, env_key=key.template)
             return Val()
+        if t == "boolean_operator":
+            env = self._env_read(node)
+            return Val(None, env[0], env_key=env[0], env_default=env[1]) if env else Val()
         if t == "identifier":
             name = _text(node, src)
             const = self.consts.get(name)
             if const is not None:
                 return Val(const)
-            return Val(const_ref=name) if _CONST_NAME.fullmatch(name) else Val()
+            env = self._env_name(node)
+            env_key, env_default = env if env is not None else (None, None)
+            if _CONST_NAME.fullmatch(name):
+                return Val(const_ref=name, env_key=env_key, env_default=env_default)
+            return Val(env_key=env_key, env_default=env_default)
         if t == "attribute":
             obj = node.child_by_field_name("object")
             attr = node.child_by_field_name("attribute")
@@ -1027,6 +1053,194 @@ class _Python:
                     and _text(obj, src) not in ("self", "cls"):
                 return Val(const_ref=_text(attr, src))
         return Val()
+
+    # environment variables
+    def _plain_string(self, node: Optional[Any]) -> Optional[str]:
+        """The text of a string literal or constant, else ``None`` (never a formatted string)."""
+        if node is None:
+            return None
+        text = self.val(node).template
+        return text if text is not None and _DYN not in text else None
+
+    def _env_read(self, node: Any) -> Optional[tuple[str, Optional[str]]]:
+        """``(variable, literal default)`` when *node* reads one environment variable.
+
+        ``os.environ["X"]``, ``os.environ.get("X")``, ``os.environ.get("X", "d")``,
+        ``os.getenv("X", default="d")`` and ``os.environ.get("X") or "d"``. The default is
+        ``None`` when there is none or it is not a plain string.
+        """
+        t = node.type
+        if t == "parenthesized_expression" and node.named_child_count:
+            return self._env_read(node.named_children[0])
+        if t == "boolean_operator":
+            op = node.child_by_field_name("operator")
+            left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+            if op is None or _text(op, self.src) != "or" or left is None or right is None:
+                return None
+            got = self._env_read(left)
+            if got is None or got[1] is not None:
+                return got
+            return got[0], self._plain_string(right)
+        if t == "subscript":
+            value, sub = node.child_by_field_name("value"), node.child_by_field_name("subscript")
+            if value is None or sub is None or _text(value, self.src) not in (
+                "os.environ", "environ",
+            ):
+                return None
+            key = self._plain_string(sub)
+            return (key, None) if key and _ENV_KEY.fullmatch(key) else None
+        if t != "call":
+            return None
+        fn = node.child_by_field_name("function")
+        if fn is None or not _ENV_CALL.match(_text(fn, self.src)):
+            return None
+        positional, kws, _splat = self._args(node)
+        if not positional:
+            return None
+        key = self._plain_string(positional[0])
+        if not key or not _ENV_KEY.fullmatch(key):
+            return None
+        default = positional[1] if len(positional) > 1 else kws.get("default")
+        return key, self._plain_string(default)
+
+    def _env_name(self, node: Any) -> Optional[tuple[str, Optional[str]]]:
+        """The environment read behind a plain name: a local assigned once, else a constant.
+
+        A local counts when its function assigns it exactly once and takes it from nowhere else
+        (not a parameter, not ``global``, not rebound by a loop or ``with``); otherwise the
+        module-level assignments of that name, which must all read the same variable.
+        """
+        name = _text(node, self.src)
+        state, right = self._local_assignment(node)
+        if state == "local":
+            return self._env_read(right) if right is not None else None
+        if state == "blocked":
+            return None
+        if self._module_env is None:
+            self._module_env = self._collect_module_env()
+        return self._module_env.get(name)
+
+    def _collect_module_env(self) -> dict[str, tuple[str, Optional[str]]]:
+        """Module-level ``NAME = os.environ...`` assignments that agree and are never rebound."""
+        found: dict[str, Optional[tuple[str, Optional[str]]]] = {}
+        blocked: set[str] = set()
+        for node in _walk(self.root):
+            if node.type == "global_statement":
+                blocked.update(_text(c, self.src) for c in node.named_children)
+            elif node.type in ("augmented_assignment", "for_statement", "named_expression"):
+                target = node.child_by_field_name("left") or node.child_by_field_name("name")
+                if target is not None:
+                    blocked.update(
+                        _text(n, self.src) for n in _walk(target) if n.type == "identifier"
+                    )
+            elif node.type == "assignment" and not self._in_scope(node):
+                left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+                if left is None or right is None:
+                    continue
+                if left.type != "identifier":
+                    blocked.update(
+                        _text(n, self.src) for n in _walk(left) if n.type == "identifier"
+                    )
+                    continue
+                name = _text(left, self.src)
+                read = self._env_read(right)
+                if name in found and found[name] != read:
+                    blocked.add(name)
+                found[name] = read
+        return {k: v for k, v in found.items() if v is not None and k not in blocked}
+
+    @staticmethod
+    def _in_scope(node: Any) -> bool:
+        """Whether *node* is inside a function, lambda or class body."""
+        p = node.parent
+        while p is not None:
+            if p.type in ("function_definition", "lambda", "class_definition"):
+                return True
+            p = p.parent
+        return False
+
+    def _function_facts(self, func: Any) -> tuple[
+        frozenset[str], frozenset[str], dict[str, list[Any]], frozenset[str],
+    ]:
+        """``(parameters, global names, plain assignments by name, blocked names)`` of a function.
+
+        Read once per function: a function with thousands of SDK calls is not walked per call.
+        A name is blocked when the body rebinds it other than by one plain ``name = ...``
+        (augmented assignment, loop, ``with``, walrus, import, ``del``, ``nonlocal``, a
+        destructuring target).
+        """
+        key = (func.start_byte, func.end_byte)
+        found = self._function_cache.get(key)
+        if found is not None:
+            return found
+        src = self.src
+        globals_: set[str] = set()
+        plain: dict[str, list[Any]] = {}
+        blocked: set[str] = set()
+        for cur in self._own_nodes(func):
+            target: Optional[Any] = None
+            if cur.type == "global_statement":
+                globals_.update(_text(c, src) for c in cur.named_children)
+                continue
+            if cur.type in ("assignment", "augmented_assignment"):
+                target = cur.child_by_field_name("left")
+            elif cur.type in ("named_expression", "for_in_clause", "for_statement"):
+                target = cur.child_by_field_name("name") or cur.child_by_field_name("left")
+            elif cur.type == "as_pattern_target":
+                target = cur
+            elif cur.type in ("import_statement", "import_from_statement", "delete_statement",
+                              "nonlocal_statement"):
+                blocked.update(re.findall(r"[A-Za-z_]\w*", _text(cur, src)))
+                continue
+            if target is None:
+                continue
+            if cur.type == "assignment" and target.type == "identifier":
+                plain.setdefault(_text(target, src), []).append(cur)
+            else:
+                blocked.update(
+                    _text(n, src) for n in _walk(target) if n.type == "identifier"
+                )
+        facts = (
+            frozenset(function_parameters(func, src)), frozenset(globals_), plain,
+            frozenset(blocked),
+        )
+        self._function_cache[key] = facts
+        return facts
+
+    def _local_assignment(self, node: Any) -> tuple[str, Optional[Any]]:
+        """``("local", expression)`` for a name its function assigns exactly once before *node*.
+
+        ``("blocked", None)`` when the name is a parameter, declared ``global``, assigned twice,
+        rebound by a loop, ``with``, walrus or an import, or assigned in an enclosing function;
+        ``("none", None)`` when no function around *node* touches the name (a module-level name).
+        """
+        name = _text(node, self.src)
+        funcs: list[Any] = []
+        cur = node.parent
+        while cur is not None:
+            if cur.type == "lambda":
+                return "blocked", None
+            if cur.type == "function_definition":
+                funcs.append(cur)
+            cur = cur.parent
+        if not funcs:
+            return "none", None
+        for outer in funcs[1:]:
+            params, _globals, plain, blocked = self._function_facts(outer)
+            if name in params or name in plain or name in blocked:
+                return "blocked", None
+        params, globals_, plain, blocked = self._function_facts(funcs[0])
+        if name in params or name in globals_ or name in blocked:
+            return "blocked", None
+        assigned = plain.get(name, [])
+        if not assigned:
+            return "none", None
+        if len(assigned) != 1:
+            return "blocked", None
+        right = assigned[0].child_by_field_name("right")
+        if right is None or assigned[0].start_point[0] >= node.start_point[0] + 1:
+            return "blocked", None
+        return "local", right
 
     def _table_lookup(self, table_node: Any, key_node: Any) -> Val:
         """``TABLE["key"]`` / ``TABLE.get("key")`` when TABLE is a literal dict in this file."""
@@ -1424,6 +1638,7 @@ class _Java:
         self.v1_s3_vars: set[str] = set()
         self.string_vars: set[str] = set()
         self.var_types: dict[str, Optional[str]] = {}
+        self._method_facts: dict[tuple[int, int], tuple[str, frozenset[str], frozenset[str]]] = {}
         pairs: list[tuple[str, str]] = []
         self.props: dict[str, Optional[str]] = {}
         for node in _walk(root):
@@ -1589,6 +1804,59 @@ class _Java:
                     elif _text(obj, self.src) in self.v1_s3_vars:
                         self._v1_direct(node, _text(name, self.src))
 
+    def _parameter_extra(self, node: Any, value: Val) -> Optional[dict[str, Any]]:
+        """``parameter`` fields when the resource argument is a parameter of its method.
+
+        ``void put(String bucket, ...) { client.putObject(bucket, ...) }``: the name is
+        whatever the callers pass, so the row says ``name_is_parameter`` instead of a name
+        that is "not literal". Only a plain parameter that the method never assigns counts,
+        and only when nothing else (a constant, a property, a getter) names the value.
+        """
+        if (
+            node.type != "identifier" or value.template is not None or value.placeholder
+            or value.getter or value.const_ref
+        ):
+            return None
+        if len(self.out.edges) >= _MAX_EDGES_PER_FILE:
+            return None
+        name = _text(node, self.src)
+        method = node.parent
+        while method is not None and method.type not in (
+            "method_declaration", "constructor_declaration", "lambda_expression",
+        ):
+            method = method.parent
+        if method is None or method.type == "lambda_expression":
+            return None
+        key = (method.start_byte, method.end_byte)
+        facts = self._method_facts.get(key)
+        if facts is None:
+            facts = self._method_facts[key] = self._read_method(method)
+        fname, names, assigned = facts
+        if not fname or name not in names or name in assigned:
+            return None
+        return {
+            "parameter": name[:80], "parameter_function": fname[:80],
+            "unresolved_reason": PARAMETER_REASON,
+        }
+
+    def _read_method(self, method: Any) -> tuple[str, frozenset[str], frozenset[str]]:
+        """``(name, parameter names, names assigned in the body)``, read once per method."""
+        params = method.child_by_field_name("parameters")
+        names = frozenset(
+            _text(p.child_by_field_name("name"), self.src)
+            for p in (params.named_children if params is not None else ())
+            if p.type in ("formal_parameter", "spread_parameter")
+            and p.child_by_field_name("name") is not None
+        )
+        assigned = set()
+        for cur in _walk(method):
+            if cur.type in ("assignment_expression", "update_expression"):
+                left = cur.child_by_field_name("left")
+                if left is not None:
+                    assigned.add(_text(left, self.src))
+        fname = method.child_by_field_name("name")
+        return (_text(fname, self.src) if fname is not None else ""), names, frozenset(assigned)
+
     def _service_of(self, cls: str) -> Optional[tuple[str, str]]:
         if cls in self.classes:
             return self.classes[cls]
@@ -1613,6 +1881,7 @@ class _Java:
             operation = "put_events"
         params = set(_OP_PARAMS.get((service, operation), tuple(params)))
         value: Optional[Val] = None
+        value_node: Optional[Any] = None
         node = root
         while True:
             parent = node.parent
@@ -1624,16 +1893,19 @@ class _Java:
             norm = re.sub(r"^(with|set)", "", name).lower() if not builder else name.lower()
             args = parent.child_by_field_name("arguments")
             if norm in params and args is not None and args.named_child_count and value is None:
-                value = self.val(args.named_children[0])
+                value_node = args.named_children[0]
+                value = self.val(value_node)
         if value is None and not builder and service == "s3" and cls in _V1_S3_BUCKET_FIRST:
             args = root.child_by_field_name("arguments")
             if args is not None and args.named_child_count:
-                value = self.val(args.named_children[0])
+                value_node = args.named_children[0]
+                value = self.val(value_node)
         if value is None and cls == "PutEventsRequestEntry":
             value = Val("default")
         if value is None:
             return
-        self.out.add(service, operation, value, _line(root), sdk)
+        extra = self._parameter_extra(value_node, value) if value_node is not None else None
+        self.out.add(service, operation, value, _line(root), sdk, extra=extra)
 
     def _v1_direct(self, call: Any, method: str) -> None:
         if method not in _V1_S3_DIRECT:
@@ -1649,7 +1921,11 @@ class _Java:
         ) or first.type == "method_invocation" and self.val(first).placeholder is not None
         if not is_text:
             return
-        self.out.add("s3", _snake(method), self.val(first), _line(call), "aws-sdk-java-v1")
+        value = self.val(first)
+        self.out.add(
+            "s3", _snake(method), value, _line(call), "aws-sdk-java-v1",
+            extra=self._parameter_extra(first, value),
+        )
 
 
 # -- JavaScript / TypeScript ----------------------------------------------------------------
@@ -2031,7 +2307,44 @@ def _aws_s3_commands(line: str) -> Iterator[tuple[bool, str, str]]:
             yield words[i] == "s3api", words[i + 1], " ".join(words[i + 2:])
 
 
-def _scan_shell(text: str, out: _Out) -> None:
+#: Most names one shell word may stand for before it is left unresolved.
+_MAX_SHELL_NAMES = 8
+
+
+def _followed_names(
+    variables: Optional[ShellVars], raw: str, number: int,
+) -> Optional[tuple[list[str], dict[str, Any]]]:
+    """The bucket names a word with ``$VAR`` parts stands for, and the fields that say how.
+
+    ``None`` unless the script assigns every variable of the word a literal on every path and
+    each alternative is a valid bucket name (see :class:`~code_review_graph.shell_variables.
+    ShellVars`). One row is written per alternative: the script runs once with one of them.
+    """
+    if variables is None:
+        return None
+    found = variables.expand(raw.strip("'\""), number)
+    if found is None or not found.values or len(found.values) > _MAX_SHELL_NAMES:
+        return None
+    names: list[str] = []
+    for value in found.values:
+        name, _placeholder = resolve_name("bucket", Val(value))
+        if name is None:
+            return None
+        names.append(name)
+    extra: dict[str, Any] = {
+        "target_source": "shell_variable", "variable": found.variables[0][:80],
+        "arg_form": "variable" if found.exact else "alternatives",
+        "confidence": 0.4 if len(names) == 1 else 0.3, "confidence_tier": "INFERRED",
+    }
+    if len(names) > 1:
+        extra["target_alternatives"] = len(names)
+    if found.maybe_unset:
+        extra["override_possible"] = True
+    return names, extra
+
+
+def _scan_shell(text: str, out: _Out, follow: bool = False) -> None:
+    variables = ShellVars(text[:_MAX_TEXT]) if follow and "=" in text else None
     joined: list[tuple[int, str]] = []
     buffer, start = "", 0
     for number, raw in enumerate(text[:_MAX_TEXT].splitlines(), 1):
@@ -2057,14 +2370,22 @@ def _scan_shell(text: str, out: _Out) -> None:
                 flag = _BUCKET_FLAG.search(rest)
                 if flag:
                     op = sub.replace("-", "_")
+                    followed = _followed_names(variables, flag.group("v"), number)
+                    if followed is not None:
+                        for name in followed[0]:
+                            out.add("s3", op, Val(name), number, "aws-cli", kind="bucket",
+                                    extra=dict(followed[1]))
+                        continue
                     out.add("s3", op, _shell_value(flag.group("v")), number, "aws-cli",
                             kind="bucket")
                 continue
             uris = list(_S3_ARG_URI.finditer(rest))
             for idx, m in enumerate(uris):
+                followed = None
                 if m.group("b"):
                     value = Val(m.group("b"))
                 else:
+                    followed = _followed_names(variables, m.group("d"), number)
                     value = _shell_value(m.group("d"))
                 dest = (
                     idx == 1 if len(uris) > 1 else bool(_words_before(rest[: m.start()]))
@@ -2074,6 +2395,11 @@ def _scan_shell(text: str, out: _Out) -> None:
                     continue
                 prefix = (m.group("k") or "").strip("/")
                 extra = {"key_prefix": prefix.rsplit("/", 1)[0][:128]} if "/" in prefix else {}
+                if followed is not None:
+                    for name in followed[0]:
+                        out.add("s3", sub, Val(name), number, "aws-cli", kind="bucket",
+                                access=access, extra={**extra, **followed[1]})
+                    continue
                 out.add("s3", sub, value, number, "aws-cli", kind="bucket", access=access,
                         extra=extra)
 
@@ -2260,7 +2586,7 @@ def aws_sdk_edges(
             )
     if wants_uri:
         if suffix in (".sh", ".bash") or is_workflow:
-            _scan_shell(text, out)
+            _scan_shell(text, out, follow=suffix in (".sh", ".bash"))
         if suffix not in (".sh", ".bash") and not is_workflow:
             _scan_uris(text, out)
     if store_text or store_config:

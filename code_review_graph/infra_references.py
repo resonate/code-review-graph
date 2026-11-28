@@ -376,6 +376,10 @@ REPLACEMENT_VAR_MAPS: tuple[str, ...] = (UNTYPED_REPLACEMENT_VARS, *TYPED_REPLAC
 
 #: Keys of a Lambda unit that are read: the handler, the deployed name and the source directory.
 LAMBDA_INPUT_KEYS: tuple[str, ...] = ("handler", "function_name", "git_repo_sub_dir")
+#: The Lambda environment of a unit: ``env_variables = { Variables = { NAME = "value" } }``. Only
+#: the entries that reduce to a plain resource name are kept (see :func:`reduce_env_literal`).
+ENV_INPUT_KEY = "env_variables"
+ENV_INPUT_INNER = "Variables"
 
 #: The deployed state machine name of a Step Functions unit (read only next to
 #: ``step_function_file_path``).
@@ -399,7 +403,7 @@ SQS_KEYS: tuple[str, ...] = ("include_sqs", "sqs_name")
 TERRAGRUNT_INPUT_KEYS: frozenset[str] = frozenset(
     {
         "step_function_file_path", STATE_MACHINE_NAME_KEY, *REPLACEMENT_VAR_MAPS,
-        *LAMBDA_INPUT_KEYS, *EVENT_RULE_LIST_KEYS, SNS_TOPICS_KEY, *SQS_KEYS,
+        *LAMBDA_INPUT_KEYS, *EVENT_RULE_LIST_KEYS, SNS_TOPICS_KEY, *SQS_KEYS, ENV_INPUT_KEY,
     }
 )
 
@@ -570,3 +574,44 @@ def reduce_lambda_name(value: Optional[str]) -> Optional[str]:
     if value is None or not _LAMBDA_NAME.match(value):
         return None
     return value
+
+
+_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+#: A plain resource name: a bucket, table, queue, function, parameter path, secret id.
+_ENV_NAME_VALUE = re.compile(r"^[A-Za-z0-9/_][A-Za-z0-9_.\-/:]{0,127}$")
+_ACCOUNT_ID_VALUE = re.compile(r"^\d{12}$")
+#: The last word of an environment variable that holds a LOCATOR (the name of a parameter or
+#: secret, a table, a queue), not a credential: ``GITHUB_TOKEN_PARAMETER`` names an SSM
+#: parameter although it contains ``TOKEN``. A secret-looking key without one of these
+#: endings is never kept.
+_ENV_LOCATOR_SUFFIX = re.compile(
+    r"(?:PARAMETER|PARAMETERS|PARAM|PARAM_NAME|SECRET_ID|SECRET_NAME|SECRET_PATH|SECRET_ARN|"
+    r"_NAME|_ID|_PATH|_ARN)$"
+)
+MAX_ENV_ENTRIES = 64
+
+
+def reduce_env_literal(key: str, value: Optional[str]) -> Optional[str]:
+    """The value of a Lambda environment variable when it is a plain resource name, else ``None``.
+
+    The value is kept only when all hold: the key is an identifier; the key does not look like a
+    secret, or ends in a locator word (``..._PARAMETER``, ``..._SECRET_ID``, ``..._NAME`` ...)
+    so that it names a parameter or secret and is not one; the value is one line of at most
+    128 characters of ``[A-Za-z0-9_./:-]`` (no whitespace, no ``@``, no ``://``, so no URL with
+    a credential and no ARN, which would carry an account id); it is not an account id, an
+    access key or a token-shaped run. Anything else (a log level, a host with a scheme, a
+    value that could not be evaluated) leaves nothing behind.
+    """
+    if value is None or not _ENV_KEY.match(key):
+        return None
+    from .config_keys import is_secret_key, value_looks_secret
+
+    if is_secret_key(key) and not _ENV_LOCATOR_SUFFIX.search(key.upper()):
+        return None
+    if not _ENV_NAME_VALUE.match(value) or "//" in value or value.startswith("arn:"):
+        return None
+    if _ACCOUNT_ID_VALUE.match(value) or value_looks_secret(value):
+        return None
+    from .aws_config_names import _looks_like_token
+
+    return None if _looks_like_token(value) else value

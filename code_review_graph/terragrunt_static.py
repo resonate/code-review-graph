@@ -242,6 +242,52 @@ class TerragruntEvaluator:
                 merged[name] = (value, value_expr.start_point[0] + 1)
         return [(k, v[0], v[1]) for k, v in merged.items()], self._include_reason
 
+    def input_nested_entries(
+        self, key: str, inner: str,
+    ) -> tuple[list[tuple[str, Optional[str], bool]], bool, Optional[str]]:
+        """``([(entry key, value, plain)], found, reason)`` of ``inputs.<key>.<inner>``.
+
+        For ``env_variables = { Variables = { NAME = "value" } }``: the map named *inner*
+        inside the object *key*, both written out. The unit's own ``inputs`` wins over an
+        included file's, as in :meth:`input_value`; no other entry of *key* is visited. A value
+        that does not reduce to a string is ``None``. *plain* is true when the value is written
+        as one quoted literal with no interpolation, so a consumer can tell ``"a-b"`` from
+        ``"a-${local.env}"``. *found* is false when no file defines the nested map.
+        """
+        for frame in self._input_frames():
+            expr = self._inputs(frame).get(key)
+            if expr is None:
+                continue
+            for name, value_expr in self._object_entries(expr):
+                if name != inner:
+                    continue
+                out: list[tuple[str, Optional[str], bool]] = []
+                for entry, entry_expr in self._object_entries(value_expr)[:MAX_INPUT_ENTRIES]:
+                    value, _reason = self._evaluate_in(entry_expr, frame)
+                    out.append((entry, value, self._is_plain_literal(entry_expr)))
+                return out, True, self._include_reason
+            return [], False, self._include_reason
+        return [], False, self._include_reason
+
+    @staticmethod
+    def _is_plain_literal(expr: Any) -> bool:
+        """Whether *expr* is one quoted string made of literal text only (no interpolation)."""
+        kids = [c for c in expr.named_children if c.type != "comment"]
+        if len(kids) != 1:
+            return False
+        node = kids[0]
+        if node.type == "literal_value" and node.children:
+            node = node.children[0]
+            return node.type == "string_lit" and all(
+                c.type != "template_interpolation" and c.type != "template_directive"
+                for c in node.children
+            )
+        template = TerragruntEvaluator._quoted_template(expr)
+        return template is not None and all(
+            c.type not in ("template_interpolation", "template_directive")
+            for c in template.children
+        )
+
     def input_objects(
         self, key: str, fields: frozenset[str],
     ) -> tuple[list[dict[str, Optional[str]]], Optional[str]]:

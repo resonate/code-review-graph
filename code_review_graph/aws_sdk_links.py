@@ -65,7 +65,8 @@ _ROW_EXTRA = (
     "schedule", "event_sources", "wiring", "route", "protocol", "dead_letter_target",
     "arn_getter", "via", "target_source", "config_profile", "config_alternatives",
     "const_ref", "client_inferred", "constant", "client_factory", "parameter", "bound_via",
-    "arg_form", "override_possible", "default_from", "target_alternatives",
+    "arg_form", "override_possible", "default_from", "target_alternatives", "env_key",
+    "env_forms", "variable", "hops", "via_parameter", "call_sites",
 )
 #: What a client connection names besides the resource: never a user, password or query.
 _CONNECTION_FIELDS = (
@@ -202,7 +203,8 @@ def read_edges(store: GraphStore) -> list[dict[str, Any]]:
                 k: info[k]
                 for k in (
                     "notify_targets", "key_prefix", "terraform_label", "terraform_type",
-                    "source_ref", *_ROW_EXTRA, *_NAME_FIELDS, *_CONNECTION_FIELDS,
+                    "source_ref", "env_units", *_ROW_EXTRA, *_NAME_FIELDS,
+                    *_CONNECTION_FIELDS,
                 )
                 if k in info
             },
@@ -497,6 +499,13 @@ def _declared_by(
     }
 
 
+def _relative(path: str, root: Path) -> str:
+    try:
+        return str(Path(path).relative_to(root))
+    except ValueError:
+        return path
+
+
 def resolve_links(
     edges_by_repo: dict[int, list[dict[str, Any]]],
     all_repos: list[dict[str, Any]],
@@ -616,6 +625,8 @@ def resolve_links(
             if edge["placeholder"]:
                 row["placeholder"] = edge["placeholder"]
             for field in _CONNECTION_FIELDS:
+                if field == "unresolved_reason" and names:
+                    continue
                 if field in edge["extra"]:
                     row[field] = edge["extra"][field]
             if edge["extra"].get("key_prefix"):
@@ -630,6 +641,11 @@ def resolve_links(
                 row["env_placeholder"] = edge["extra"]["env_placeholder"]
             if edge["extra"].get("names_masked"):
                 row["names_masked"] = True
+            units = edge["extra"].get("env_units")
+            if isinstance(units, dict) and names:
+                row["env_units"] = {
+                    str(p): _relative(str(u), source_path) for p, u in units.items()
+                }
             for field in _ROW_EXTRA:
                 if edge["extra"].get(field):
                     row[field] = edge["extra"][field]

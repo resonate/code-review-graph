@@ -65,6 +65,8 @@ from .constants import (
 from .custom_languages import CustomLanguage, load_custom_languages
 from .infra_references import (
     DYNAMIC_GITHUB_ACTIONS_TARGET,
+    ENV_INPUT_INNER,
+    ENV_INPUT_KEY,
     EVENT_RULE_FIELDS,
     EVENT_RULE_LIST_KEYS,
     EXTERNAL_DYNAMIC_DOCKER_TARGET,
@@ -73,6 +75,7 @@ from .infra_references import (
     EXTERNAL_TERRAFORM_MODULE_PREFIX,
     MAX_DOCKERFILE_BYTES,
     MAX_DOCKERFILE_LINES,
+    MAX_ENV_ENTRIES,
     MAX_EVENT_RULES,
     MAX_INFRA_REFERENCES_PER_FILE,
     MAX_REPLACEMENT_VARS,
@@ -91,6 +94,7 @@ from .infra_references import (
     parse_docker_image,
     parse_github_uses,
     parse_terragrunt_source,
+    reduce_env_literal,
     reduce_event_rule,
     reduce_lambda_handler,
     reduce_lambda_name,
@@ -14655,6 +14659,9 @@ class CodeParser:
           string, the deployed name, and the in-repository directory ``git_repo_sub_dir``
           evaluates to. They are recorded for a unit that can be deployed (it includes a
           file or has a ``terraform`` block), not for a base file other units include.
+        * ``env``: the entries of ``env_variables.Variables`` that are plain resource names
+          (``literal`` and ``derived``), the names of the others (``other``) and
+          ``defined: true`` (see :meth:`_terragrunt_env`).
         * ``skip``: ``True`` when the unit file sets ``skip = true`` (Terragrunt then deploys
           nothing). Written only when true; a missing key means not skipped.
         * ``dynamic_reason``: ``depth_limit`` when the unit includes more files than may be
@@ -14713,6 +14720,9 @@ class CodeParser:
             )
             if source_dir:
                 info["source_dir"] = source_dir
+            env = self._terragrunt_env(evaluator, reasons)
+            if env:
+                info["env"] = env
         self._terragrunt_triggers(evaluator, info, reasons)
         if evaluator.unit_flag("skip") == "true":
             info["skip"] = True
@@ -14720,6 +14730,43 @@ class CodeParser:
             info["dynamic_reason"] = "depth_limit"
         if info:
             file_extra["terragrunt_inputs"] = info
+
+    @staticmethod
+    def _terragrunt_env(
+        evaluator: TerragruntEvaluator, reasons: set[str],
+    ) -> dict[str, Any]:
+        """The Lambda environment of a unit, reduced to what can name a resource.
+
+        ``env_variables = { Variables = { NAME = "value" } }`` gives ``{"literal": {NAME:
+        value}, "derived": {NAME: value}, "other": [NAME]}``: ``literal`` holds the entries
+        written as one quoted string, ``derived`` those whose string came from an interpolation
+        the evaluator could reduce (``"x-${local.environment}"``), and ``other`` only the
+        names of the variables that were set but not kept (a value that is not a plain
+        resource name, a secret-looking key, an expression that cannot be reduced). Values are
+        reduced by :func:`reduce_env_literal`; nothing else of the object is stored.
+        """
+        entries, found, reason = evaluator.input_nested_entries(ENV_INPUT_KEY, ENV_INPUT_INNER)
+        reasons.add(reason or "")
+        if not found:
+            return {}
+        literal: dict[str, str] = {}
+        derived: dict[str, str] = {}
+        other: list[str] = []
+        for name, value, plain in entries:
+            kept = reduce_env_literal(name, value)
+            if kept is None:
+                if len(other) < MAX_ENV_ENTRIES * 4:
+                    other.append(name[:64])
+            elif len(literal) + len(derived) < MAX_ENV_ENTRIES:
+                (literal if plain else derived)[name] = kept
+        env: dict[str, Any] = {"defined": True}
+        if literal:
+            env["literal"] = literal
+        if derived:
+            env["derived"] = derived
+        if other:
+            env["other"] = sorted(set(other))
+        return env
 
     @staticmethod
     def _terragrunt_triggers(

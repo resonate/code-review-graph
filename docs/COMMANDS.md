@@ -1355,6 +1355,39 @@ account id inside an ARN is not used. A Terragrunt unit or declaration deploys a
 (`acme-look-a-like` does not deploy `acme-lookalike`); a Terraform resource label is matched ignoring case, `-` and
 `_`. A unit whose own file says `skip = true` deploys nothing, so it is not counted as a deployer (it still holds the definition); a graph built before the parser recorded `skip` reads as not skipped, until it is rebuilt.
 
+A Lambda that reads a name from an environment variable (`os.environ["X"]`, `os.environ.get("X", "d")`, `os.getenv`,
+directly or through a constant or a local assigned once) leaves a row with `env_key`. After the build, the Terragrunt
+unit that deploys the file (its `source_dir` is the file's directory or above it) is read: each profile (`nonprod`,
+`prod`, `dev`: the unit's directory name) that sets the variable in `env_variables.Variables` to a plain resource name
+gives one entry of `names`, so a nonprod and a prod value that differ are both listed (`matched_profiles` says which
+were found) and none is picked. The row has `target_source: terragrunt_env`, `env_key`, `env_forms` (`literal`, or
+`template` for a value built from an interpolation, which is lower confidence), `env_units` (the unit file per profile)
+and `confidence` 0.6 (0.5 for a template). A profile whose unit does not set the variable gets the code's default; when
+no unit deploys the file, the default is the only entry (`default`); both say `target_source: env_default`,
+`override_possible: true` and `confidence` 0.4, because the real value may be overridden. A value that only exists at
+run time stays unresolved: a unit that sets the variable to anything but a plain name gives `unresolved_reason:
+env_not_literal`, and units that do not set it, with no default in the code, give `env_unset_in_unit`. Secret-looking
+variables (`..._PASSWORD`, `..._TOKEN`) are never kept, except a key that ends in a locator word (`..._PARAMETER`,
+`..._SECRET_ID`, `..._NAME`) which names a parameter or secret and is not one.
+
+A Java wrapper method that passes its own `bucket` parameter to the SDK (`S3Client.readText(String bucket, ...)`) is
+`unresolved` with `parameter`, `parameter_function` and `unresolved_reason: name_is_parameter`, not `name_not_literal`.
+
+`aws s3` and `aws s3api` commands in `.sh`/`.bash` files follow shell variables inside the same script: `BUCKET="x${ENV}"`
+with `ENV` assigned a literal in every branch of an `if`/`elif` chain gives one row per alternative, with
+`target_source: shell_variable`, `variable`, `arg_form` (`variable` or `alternatives`), `target_alternatives` (when there
+are several, at most eight), `override_possible` (a branch assigns nothing, so the caller's environment could supply a
+value) and `confidence` 0.4 (0.3 with alternatives). A value from an argument (`$1`), a command substitution, a default
+expansion, `read`, a loop variable, a `case` or a function body is not followed and keeps its `placeholder`.
+
+A call whose resource is a parameter is also named from its callers after the build: when the graph has call edges to the
+function and every one is at the line of a caller row that passes a static value, the call gets `names` with one entry
+per call site (`<caller>:<line>`), `target_source: parameter_callers`, `call_sites` and the confidence of the weakest caller
+row. Callers are read by keyword or by position (an ARN-looking keyword still gives an `argument_not_static` row when it
+cannot be reduced; any other call gives a row only when static); a parameter handed on from the caller's own parameter is
+followed one more hop (`hops: 2`, `via_parameter`), never further, and only through callers in the same file. One caller
+that passes a variable, or a call edge no caller row covers, leaves the row `name_is_parameter`.
+
 Reasons on `origin="awssdk"` rows (status is never changed by them; `status=<reason>` filters and the reply has
 `counts_by_reason` and a summary clause). A `not_found` row has `not_found_reason`: `no_owner_lookup` (the service has
 no owner lookup: secretsmanager, cloudwatch; an SSM parameter or IAM role is looked up by its Terraform
@@ -1369,7 +1402,8 @@ repos. A literal that no registered declaration names and no unreadable declarat
 `custom_endpoint`, `proxy_endpoint`, `serverless_cache`, `internal_prefix` (connection hosts), `no_resource_param`
 (the call names no resource parameter), `name_is_parameter` (the resource argument is a parameter of the calling
 function; its callers get their own rows), `argument_not_static` (a caller's argument for such a parameter cannot be
-reduced to a name), and, when none of those applies, one derived from the row: `env_placeholder`
+reduced to a name), `env_not_literal` and `env_unset_in_unit` (an environment variable that the deploying Terragrunt unit
+does not set to a plain name), and, when none of those applies, one derived from the row: `env_placeholder`
 (an environment variable stands for the name), `config_key_not_resolved` (a configuration key does and no value could
 be read), `constant_not_resolved` (a constant or field does), `host_not_literal` (a connection whose host is not
 spelled out) or `name_not_literal` (a variable, parameter, call result or concatenation). `origin="stepfunction"`
