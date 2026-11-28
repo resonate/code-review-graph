@@ -92,12 +92,12 @@ def stamp(
 
 
 def cost_of(work_seconds: float, caches: dict[str, tuple[int, int, int]]) -> dict[str, Any]:
-    """``{"work_ms": int, "cache": "warm" | "cold"}``: how long the body ran and whether it was
-    answered from a registered cache.
+    """``{"work_ms": int, "cache": "warm" | "cold" | "none"}``: how long the body ran and
+    whether it was answered from a registered cache.
 
     ``cache`` is ``warm`` when the caches were asked and every ask was a hit, ``cold`` when any
-    ask missed, and absent when no cache was asked. Each value in *caches* is
-    ``(hits, misses, size)``.
+    ask missed, and ``none`` when no cache was asked (the tool has none, or did not use one).
+    Each value in *caches* is ``(hits, misses, size)``.
     """
     cost: dict[str, Any] = {"work_ms": max(0, int(work_seconds * 1000))}
     hits = sum(h for h, _m, _s in caches.values())
@@ -106,4 +106,6 @@ def cost_of(work_seconds: float, caches: dict[str, tuple[int, int, int]]) -> dic
         cost["cache"] = "cold"
     elif hits:
         cost["cache"] = "warm"
+    else:
+        cost["cache"] = "none"
     return cost

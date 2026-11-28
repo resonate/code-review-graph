@@ -493,7 +493,7 @@ async def _offload(
             while it runs; the reply then carries ``deprecated_params_used``.
 
     A reply also carries ``_cost``: ``work_ms`` (the body's run time) and ``cache`` (``warm``
-    when every registered cache ask hit, ``cold`` when one missed; absent when none was asked).
+    when every registered cache ask hit, ``cold`` when one missed, ``none`` when none was asked).
     """
     started = time.perf_counter()
     call_args = _caller_args()  # before the first await, while the tool's frame is still live
@@ -937,6 +937,9 @@ async def query_graph_tool(
     through a bare name one symbol has, or ``shared_name`` through one several
     share. ``weakest_hop`` names the hop to check first.
 
+    Paths: result rows carry absolute ``file_path`` values, while ``resolved_to`` and
+    ``alternatives`` use repo-relative paths (relative to ``repo_root``).
+
     Args:
         pattern: Query pattern name (see above).
         target: Node name, qualified name, or file path to query. A full name
@@ -972,7 +975,8 @@ async def query_graph_tool(
             answer is "ambiguous" as usual. ``tests_for`` replies carry ``tests_direct`` and
             ``tests_inferred`` counts.
         direction: For endpoints only: "inbound", "outbound" or "simulator". Default: all.
-        strict: For handlers_of and references_to. By default a name that matches several nodes
+        strict: For callers_of, handlers_of and references_to (the patterns that answer with
+            a best match; other patterns ignore it). By default a name that matches several nodes
             answers with the best match (exact name, file_hint file, kind, in-degree) plus
             ``ambiguous: true``, ``resolved_to`` and ``alternatives`` with a reason each. Set
             true to get the "ambiguous" candidates list and no rows instead.
@@ -2268,27 +2272,30 @@ def list_repos_tool(
     Stays synchronous: one small JSON read, no graph database and no Git.
 
     Args:
-        detail_level: "standard" (default) or "minimal": alias and path per repo only.
+        detail_level: "standard" (default), "minimal" (alias and path per repo only) or "full"
+            (adds ``data_dir``, the external graph directory, when a repo has one).
         limit: Deprecated alias of max_results. Maximum repositories in one reply. Default: 50.
         max_results: Maximum repositories in one reply. Default: 50. Values above 100 are
             clamped to 100. ``total`` always counts every registered repository.
         cursor: The ``next_cursor`` of a previous reply, to read the next page.
             Omit it for the first page.
 
-    Returns the repos; ``next_cursor`` is present when more remain.
+    Returns the repos (``path`` is absolute); ``next_cursor`` is present when more remain.
     """
-    from .tools.arg_aliases import stamp
+    from .tools.arg_aliases import cost_of, stamp
 
+    started = time.perf_counter()
     used: list[str] = []
     impl = _resolve_attr("list_repos_func")
     result = impl(
         limit=_pick(max_results, limit, "limit", used, alias_default=50), cursor=cursor,
-        # Forwarded only for "minimal" and only to a function that takes it.
-        **({"detail_level": "minimal"}
-           if detail_level == "minimal"
+        # Forwarded only for "minimal" and "full" and only to a function that takes it.
+        **({"detail_level": detail_level}
+           if detail_level in ("minimal", "full")
            and "detail_level" in inspect.signature(impl).parameters else {}),
     )
-    return stamp(result, used)
+    # The registry read has no query cache, so ``_cost.cache`` is "none", as on every reply.
+    return stamp(result, used, cost_of(time.perf_counter() - started, {}))
 
 
 @mcp.tool(annotations={"readOnlyHint": True})
