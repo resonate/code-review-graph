@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
+from collections import namedtuple
 from typing import Any
 
 from ..analysis import (
+    _NAME_BOUND_KEY,
+    _RECEIVER_CLASS_KEY,
     HUB_RANK_BY,
     find_bridge_nodes,
     find_hub_nodes,
@@ -52,6 +56,44 @@ _PATH_FIELDS = (
 _MINIMAL_GAP_FIELDS = (
     "name", "qualified_name", "community_id", "size", "degree", "load_time",
 )
+
+
+_HubEdge = namedtuple(
+    "_HubEdge", "kind source_qualified target_qualified target_resolution extra",
+)
+
+# ``instr`` is a cheap prefilter; ``json_type`` then confirms the key is a real key of the
+# JSON object (not text inside a value), so the flags equal ``key in json.loads(extra)``.
+_HUB_EDGE_SQL = (
+    "SELECT kind, source_qualified, target_qualified, target_resolution, "
+    "CASE WHEN kind = 'CALLS' AND instr(extra, '\"{b}\"') "
+    "THEN json_type(extra, '$.{b}') IS NOT NULL ELSE 0 END, "
+    "CASE WHEN kind = 'CALLS' AND instr(extra, '\"{r}\"') "
+    "THEN json_type(extra, '$.{r}') IS NOT NULL ELSE 0 END "
+    "FROM edges"
+).format(b=_NAME_BOUND_KEY, r=_RECEIVER_CLASS_KEY)
+
+
+def _load_hub_edges(store: Any) -> list[Any]:
+    """The edge columns the hub ranking reads, without building a ``GraphEdge`` per row.
+
+    ``find_hub_nodes`` looks at the kind, both ends, the resolution verdict and whether
+    ``extra`` holds the two name-match keys; it never reads the rest of an edge. Falls back
+    to the full load if the lean query cannot run on this graph.
+    """
+    try:
+        rows = store._conn.execute(_HUB_EDGE_SQL).fetchall()
+    except sqlite3.Error:
+        return store.get_all_edges()
+    edges = []
+    for kind, source, target, resolution, bound, receiver in rows:
+        extra: dict[str, int] = {}
+        if bound:
+            extra[_NAME_BOUND_KEY] = 1
+        if receiver:
+            extra[_RECEIVER_CLASS_KEY] = 1
+        edges.append(_HubEdge(kind, source, target, resolution, extra))
+    return edges
 
 
 def _generated_note(include_generated: bool, stats: dict[str, int]) -> str:
@@ -171,8 +213,11 @@ def get_hub_nodes_func(
     try:
         def compute() -> tuple[list[dict[str, Any]], bool, dict[str, int]]:
             found_stats: dict[str, int] = {}
+            nodes = store.get_all_nodes(exclude_files=True)
+            edges = _load_hub_edges(store)
             found = find_hub_nodes(
                 store, top_n=_FETCH_ALL, include_tests=include_tests,
+                nodes=nodes, edges=edges,
                 exclude_leaf_primitives=exclude_leaf_primitives,
                 include_config=include_config, include_generated=include_generated,
                 stats=found_stats, exclude_data_types=exclude_data_types, rank_by=rank_by,
@@ -183,6 +228,7 @@ def get_hub_nodes_func(
             if not include_config and not found:
                 with_config = find_hub_nodes(
                     store, top_n=_FETCH_ALL, include_tests=include_tests,
+                    nodes=nodes, edges=edges,
                     exclude_leaf_primitives=exclude_leaf_primitives, include_config=True,
                     include_generated=include_generated, stats=found_stats,
                     exclude_data_types=exclude_data_types, rank_by=rank_by,
@@ -191,14 +237,17 @@ def get_hub_nodes_func(
                     found, only_config = with_config, True
             return found, only_config, found_stats
 
-        # The ranking reads every node and edge (random page reads on the file), so it runs on
-        # an in-memory copy, and every cursor page reads the same untruncated ranking.
-        ranked, config_only, stats = cached_on_snapshot(
-            store, "hub_nodes",
-            (include_tests, exclude_leaf_primitives, include_config, include_generated,
-             exclude_data_types, rank_by),
-            compute,
+        # The ranking reads only the edge columns and nodes it needs, in one scan each, so no
+        # whole-file in-memory copy is made; every cursor page reads the same untruncated
+        # ranking, kept per graph state (same key shape as ``cached_on_snapshot``).
+        state = file_state(store.db_path)
+        flags = (include_tests, exclude_leaf_primitives, include_config, include_generated,
+                 exclude_data_types, rank_by)
+        key = None if state is None else (
+            "hub_nodes", str(store.db_path), state,
+            *(("none",) if a is None else ("value", a) for a in flags),
         )
+        (ranked, config_only, stats), _ = RESULTS.get_or_compute(key, compute)
         page = paginate(
             ranked, top_n, _MAX_HUB_NODES, cursor,
             scope=make_scope(
