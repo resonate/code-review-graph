@@ -249,3 +249,19 @@ def test_the_unit_stores_names_only_never_a_secret_value(tmp_path: Path) -> None
         assert "DB_PASSWORD" in env["other"] and "DB_PASSWORD" not in env.get("literal", {})
     finally:
         store.close()
+
+
+def test_a_function_with_thousands_of_calls_is_read_once(tmp_path: Path) -> None:
+    import time
+
+    calls = "\n".join(f"    ssm.get_parameter(Name=PARAM_{i % 7})" for i in range(3000))
+    consts = "\n".join(f'PARAM_{i} = os.environ["PARAM_{i}"]' for i in range(7))
+    code = f"import os\nimport boto3\nssm = boto3.client('ssm')\n{consts}\n\n" \
+           f"def handler(event, context):\n    local = os.environ['LOCAL_ONE']\n{calls}\n"
+    root = tmp_path.resolve()
+    (root / ".git").mkdir(parents=True, exist_ok=True)
+    (root / "big.py").write_text(code, encoding="utf-8")
+    started = time.perf_counter()
+    _nodes, edges = CodeParser(root).parse_file(root / "big.py")
+    assert time.perf_counter() - started < 1.0
+    assert sum(1 for e in edges if (e.extra or {}).get("env_key")) >= 7

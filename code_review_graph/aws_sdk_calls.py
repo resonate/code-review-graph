@@ -661,6 +661,7 @@ class _Python:
                         pairs.append((_text(left, src), value.template))
         self.consts = _unique_consts(pairs)
         self._module_env: Optional[dict[str, tuple[str, Optional[str]]]] = None
+        self._function_cache: dict[tuple[int, int], Any] = {}
         self.class_consts: dict[tuple[str, str], str] = {}
         self.tables: dict[str, dict[str, str]] = {}
         self._collect_literals()
@@ -1157,6 +1158,54 @@ class _Python:
             p = p.parent
         return False
 
+    def _function_facts(self, func: Any) -> tuple[
+        frozenset[str], frozenset[str], dict[str, list[Any]], frozenset[str],
+    ]:
+        """``(parameters, global names, plain assignments by name, blocked names)`` of a function.
+
+        Read once per function: a function with thousands of SDK calls is not walked per call.
+        A name is blocked when the body rebinds it other than by one plain ``name = ...``
+        (augmented assignment, loop, ``with``, walrus, import, ``del``, ``nonlocal``, a
+        destructuring target).
+        """
+        key = (func.start_byte, func.end_byte)
+        found = self._function_cache.get(key)
+        if found is not None:
+            return found
+        src = self.src
+        globals_: set[str] = set()
+        plain: dict[str, list[Any]] = {}
+        blocked: set[str] = set()
+        for cur in self._own_nodes(func):
+            target: Optional[Any] = None
+            if cur.type == "global_statement":
+                globals_.update(_text(c, src) for c in cur.named_children)
+                continue
+            if cur.type in ("assignment", "augmented_assignment"):
+                target = cur.child_by_field_name("left")
+            elif cur.type in ("named_expression", "for_in_clause", "for_statement"):
+                target = cur.child_by_field_name("name") or cur.child_by_field_name("left")
+            elif cur.type == "as_pattern_target":
+                target = cur
+            elif cur.type in ("import_statement", "import_from_statement", "delete_statement",
+                              "nonlocal_statement"):
+                blocked.update(re.findall(r"[A-Za-z_]\w*", _text(cur, src)))
+                continue
+            if target is None:
+                continue
+            if cur.type == "assignment" and target.type == "identifier":
+                plain.setdefault(_text(target, src), []).append(cur)
+            else:
+                blocked.update(
+                    _text(n, src) for n in _walk(target) if n.type == "identifier"
+                )
+        facts = (
+            frozenset(function_parameters(func, src)), frozenset(globals_), plain,
+            frozenset(blocked),
+        )
+        self._function_cache[key] = facts
+        return facts
+
     def _local_assignment(self, node: Any) -> tuple[str, Optional[Any]]:
         """``("local", expression)`` for a name its function assigns exactly once before *node*.
 
@@ -1176,39 +1225,13 @@ class _Python:
         if not funcs:
             return "none", None
         for outer in funcs[1:]:
-            if name in function_parameters(outer, self.src) or any(
-                n.type == "assignment" and (n.child_by_field_name("left") is not None)
-                and name in {
-                    _text(x, self.src) for x in _walk(n.child_by_field_name("left"))
-                    if x.type == "identifier"
-                }
-                for n in self._own_nodes(outer)
-            ):
+            params, _globals, plain, blocked = self._function_facts(outer)
+            if name in params or name in plain or name in blocked:
                 return "blocked", None
-        func = funcs[0]
-        if name in function_parameters(func, self.src) or self._declares_global(func, name):
+        params, globals_, plain, blocked = self._function_facts(funcs[0])
+        if name in params or name in globals_ or name in blocked:
             return "blocked", None
-        assigned: list[Any] = []
-        for cur in self._own_nodes(func):
-            target: Optional[Any] = None
-            if cur.type in ("assignment", "augmented_assignment"):
-                target = cur.child_by_field_name("left")
-            elif cur.type in ("named_expression", "for_in_clause", "for_statement"):
-                target = cur.child_by_field_name("name") or cur.child_by_field_name("left")
-            elif cur.type == "as_pattern_target":
-                target = cur
-            elif cur.type in ("import_statement", "import_from_statement", "delete_statement",
-                              "nonlocal_statement"):
-                if name in _text(cur, self.src):
-                    return "blocked", None
-                continue
-            if target is None or not any(
-                n.type == "identifier" and _text(n, self.src) == name for n in _walk(target)
-            ):
-                continue
-            if cur.type != "assignment" or target.type != "identifier":
-                return "blocked", None
-            assigned.append(cur)
+        assigned = plain.get(name, [])
         if not assigned:
             return "none", None
         if len(assigned) != 1:
