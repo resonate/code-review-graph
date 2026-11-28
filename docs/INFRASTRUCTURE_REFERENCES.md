@@ -95,6 +95,7 @@ key is skipped without its value being visited, in the unit and in the files it 
 | `handler` | A `module.function` string (`pkg/module.function` and `pkg.module.function` too) | The code a Lambda unit runs |
 | `function_name` | A plain function name | The name the Lambda is deployed under |
 | `git_repo_sub_dir` | The directory it evaluates to, when that directory is in the repository | Where the handler's module is |
+| `env_variables` (`Variables`) | Only entries whose value reduces to a plain resource name: one line of at most 128 characters of `A-Z a-z 0-9 _ . - / :`, no space, no `@`, no `//`, no ARN, not an account id or token-shaped run. A secret-looking key is skipped unless it ends in a locator word (`..._PARAMETER`, `..._SECRET_ID`, `..._NAME`, `..._ID`, `..._PATH`, `..._ARN`). `literal` holds values written as one quoted string, `derived` those reduced from an interpolation, `other` only the names of the variables set but not kept | Lets `aws_env_names` say what a Lambda's `os.environ["X"]` holds per environment |
 
 No raw value is stored. A value that is not of the shape above leaves nothing behind: a subnet
 or security group id, an e-mail address, a bucket name, a URL (with or without credentials), a
@@ -107,7 +108,7 @@ anyway); the partition, the service and the name must be literal.
 
 The reduced data is on the unit's `File` node as `extra.terragrunt_inputs`
 (`state_machine_file`, `replacement_vars` as `{key, service, kind, name}`, `handler`,
-`function_name`, `source_dir`, and `skip: true` when the unit file itself sets the top-level
+`function_name`, `source_dir`, `env` (`defined: true` plus `literal`, `derived` and `other` as above) and `skip: true` when the unit file itself sets the top-level
 `skip = true`; written only when true, so a missing key means not skipped). `handler`, `function_name` and `source_dir` are recorded for a
 unit that can be deployed (it has an `include` or a `terraform` block), not for a base file that
 other units include. A unit is looked at only when it, or a file it includes, defines
