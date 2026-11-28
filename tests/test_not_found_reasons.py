@@ -209,3 +209,65 @@ class TestAwsSdkReasons:
         status = {r["target_name"]: r["status"] for r in reply["results"]}
         assert status["/app/setting"] == "matched"
         assert status["CopyDevAssumeRole"] == "matched"
+
+
+class TestDynamicNameIsDecidedPerName:
+    """``declared_name_dynamic`` needs a declaration whose literal name prefix fits the row."""
+
+    APP = (
+        "import boto3\n"
+        's3 = boto3.client("s3")\n'
+        's3.get_object(Bucket="acme-staging-dev", Key="k")\n'
+        's3.get_object(Bucket="unrelated-bucket", Key="k")\n'
+        's3.get_object(Bucket="alpha-data-bucket", Key="k")\n'
+    )
+    TF = (
+        'resource "aws_s3_bucket" "x" {\n'
+        '  bucket = "acme-staging${local.region_naming}"\n'
+        "}\n"
+        'resource "aws_s3_bucket" "y" {\n'
+        '  bucket = var.env == "prod" ? "alpha-data" : "beta${var.env}"\n'
+        "}\n"
+    )
+
+    def build(self, tmp_path, registry):
+        make_repo(tmp_path, registry, "app", {"app.py": self.APP})
+        make_repo(tmp_path, registry, "infra", {"b.tf": self.TF})
+
+    def test_unrelated_name_is_not_declared_prefix_name_links(self, tmp_path, registry):
+        self.build(tmp_path, registry)
+        reply = cross_repo_requests_func(origin="awssdk", repos=["app"], max_results=100)
+        rows = {r["target_name"]: r for r in reply["results"]}
+        assert rows["unrelated-bucket"]["not_found_reason"] == "not_declared_in_registry"
+        linked = rows["acme-staging-dev"]
+        assert linked["status"] == "matched"
+        assert linked["matched_via"] == "name_template"
+        assert linked["confidence"] == "low"
+        assert linked["target_repo"] == "infra"
+        assert "not_found_reason" not in linked
+        assert reply["counts"] == {"matched": 1, "not_found": 2}
+
+    def test_exact_branch_does_not_extend(self, tmp_path, registry):
+        self.build(tmp_path, registry)
+        reply = cross_repo_requests_func(origin="awssdk", repos=["app"], max_results=100)
+        row = {r["target_name"]: r for r in reply["results"]}["alpha-data-bucket"]
+        assert row["not_found_reason"] == "not_declared_in_registry"
+
+    def test_prefix_compatible_name_keeps_the_dynamic_label(self, tmp_path, registry):
+        make_repo(tmp_path, registry, "app", {"app.py": (
+            'import boto3\nboto3.client("s3").get_object(Bucket="beta-qa", Key="k")\n'
+        )})
+        make_repo(tmp_path, registry, "infra", {"b.tf": self.TF})
+        (row,) = cross_repo_requests_func(origin="awssdk", repos=["app"])["results"]
+        # prefix "beta" is too short to link, but it still could produce the name
+        assert row["not_found_reason"] == "declared_name_dynamic"
+        assert row["dynamic_declared_in"] == ["infra"]
+
+    def test_unreadable_template_keeps_the_old_label(self, tmp_path, registry):
+        make_repo(tmp_path, registry, "app", {"app.py": self.APP})
+        make_repo(tmp_path, registry, "infra", {
+            "b.tf": 'resource "aws_s3_bucket" "x" {\n  bucket = var.name\n}\n',
+        })
+        reply = cross_repo_requests_func(origin="awssdk", repos=["app"], max_results=100)
+        assert {r["not_found_reason"] for r in reply["results"]} == {"declared_name_dynamic"}
+        assert reply["counts_by_reason"] == {"declared_name_dynamic": 3}
