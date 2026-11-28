@@ -14655,6 +14655,8 @@ class CodeParser:
           string, the deployed name, and the in-repository directory ``git_repo_sub_dir``
           evaluates to. They are recorded for a unit that can be deployed (it includes a
           file or has a ``terraform`` block), not for a base file other units include.
+        * ``skip``: ``True`` when the unit file sets ``skip = true`` (Terragrunt then deploys
+          nothing). Written only when true; a missing key means not skipped.
         * ``dynamic_reason``: ``depth_limit`` when the unit includes more files than may be
           read, so nothing was taken from them.
 
@@ -14712,6 +14714,8 @@ class CodeParser:
             if source_dir:
                 info["source_dir"] = source_dir
         self._terragrunt_triggers(evaluator, info, reasons)
+        if evaluator.unit_flag("skip") == "true":
+            info["skip"] = True
         if "depth_limit" in reasons:
             info["dynamic_reason"] = "depth_limit"
         if info:

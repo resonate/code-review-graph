@@ -186,16 +186,20 @@ class Definitions:
             )
         # The deployed name of a Step Functions Terragrunt unit (its ``name`` input), which
         # need not be the definition file's name (``flash-1-train-cmd-prep`` deploys
-        # ``train_cmd_prep.asl.json``).
+        # ``train_cmd_prep.asl.json``). A unit with ``skip = true`` still holds the definition
+        # but deploys nothing, so it is not marked as a deployer (a graph built before the key
+        # existed has none, which reads as not skipped).
         for row in store._conn.execute(
-            "SELECT json_extract(extra, '$.terragrunt_inputs.state_machine_name') FROM nodes "
+            "SELECT json_extract(extra, '$.terragrunt_inputs.state_machine_name'), "
+            "json_extract(extra, '$.terragrunt_inputs.skip') FROM nodes "
             "WHERE kind = 'File' AND language = 'hcl' AND json_valid(extra) "
             "AND json_extract(extra, '$.terragrunt_inputs.state_machine_name') IS NOT NULL"
         ):
             if isinstance(row[0], str) and row[0]:
                 unit_key = ("states", "state-machine", "~" + _fold(row[0]))
                 found.setdefault(unit_key, "terragrunt_unit")
-                _mark_deployed(found, row[0], "terragrunt_unit")
+                if not row[1]:
+                    _mark_deployed(found, row[0], "terragrunt_unit")
         for unit in lambda_units(store):
             found[("lambda", "function", unit["name"])] = "lambda_unit"
         # A resource whose name the Terraform evaluator read (``aws_terraform_wiring``: a literal,

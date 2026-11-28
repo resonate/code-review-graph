@@ -275,6 +275,17 @@ class TerragruntEvaluator:
         text = _text(expr).strip()
         return text if text in ("true", "false") else None
 
+    def unit_flag(self, name: str) -> Optional[str]:
+        """``"true"``/``"false"`` when the unit file itself sets top-level attribute *name* to
+        exactly that literal (``skip = true``), else ``None``.
+
+        Only the unit file is read, not the files it includes, and no expression is evaluated:
+        a ``skip`` that is anything but the literal stays unknown.
+        """
+        body = next((c for c in self._entry.root.children if c.type == "body"), None)
+        expr = _attribute_expression(body, name) if body is not None else None
+        return self._flag(expr) if expr is not None else None
+
     def input_flag(self, key: str) -> Optional[str]:
         """``"true"``/``"false"`` when ``inputs.<key>`` is exactly that literal, else ``None``."""
         for frame in self._input_frames():
