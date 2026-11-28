@@ -217,7 +217,12 @@ class TestMinimalHonoursMaxResults:
             pattern="callees_of", target=wide["qn"], repo_root=wide["root"],
             resolution="all",
         )
-        assert len(result["results"]) == 40
+        # The default page is capped by rows (100) and by reply size. How many of the 40
+        # rows fit the size budget depends on the length of the temp path in each row, so
+        # assert the contract instead of a row count: every row is either returned or
+        # reported as cut.
+        assert result["results_total"] == 40
+        assert len(result["results"]) == 40 or result["results_truncated"]
 
     def test_zero_is_still_rejected(self, wide):
         with pytest.raises(ValueError):
