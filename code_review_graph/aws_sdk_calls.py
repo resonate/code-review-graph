@@ -47,6 +47,7 @@ from . import terraform_names as _tfnames
 from .config_keys import normalize_spring_config_key
 from .infra_references import aws_external_target, reduce_arn, reduce_env_literal
 from .java_config_hops import follow, getter_chain
+from .shell_variables import ShellVars
 
 __all__ = [
     "aws_sdk_edges", "RESOLUTION", "UNRESOLVED_NAME", "NO_RESOURCE_PARAM", "classify_access",
@@ -2306,7 +2307,44 @@ def _aws_s3_commands(line: str) -> Iterator[tuple[bool, str, str]]:
             yield words[i] == "s3api", words[i + 1], " ".join(words[i + 2:])
 
 
-def _scan_shell(text: str, out: _Out) -> None:
+#: Most names one shell word may stand for before it is left unresolved.
+_MAX_SHELL_NAMES = 8
+
+
+def _followed_names(
+    variables: Optional[ShellVars], raw: str, number: int,
+) -> Optional[tuple[list[str], dict[str, Any]]]:
+    """The bucket names a word with ``$VAR`` parts stands for, and the fields that say how.
+
+    ``None`` unless the script assigns every variable of the word a literal on every path and
+    each alternative is a valid bucket name (see :class:`~code_review_graph.shell_variables.
+    ShellVars`). One row is written per alternative: the script runs once with one of them.
+    """
+    if variables is None:
+        return None
+    found = variables.expand(raw.strip("'\""), number)
+    if found is None or not found.values or len(found.values) > _MAX_SHELL_NAMES:
+        return None
+    names: list[str] = []
+    for value in found.values:
+        name, _placeholder = resolve_name("bucket", Val(value))
+        if name is None:
+            return None
+        names.append(name)
+    extra: dict[str, Any] = {
+        "target_source": "shell_variable", "variable": found.variables[0][:80],
+        "arg_form": "variable" if found.exact else "alternatives",
+        "confidence": 0.4 if len(names) == 1 else 0.3, "confidence_tier": "INFERRED",
+    }
+    if len(names) > 1:
+        extra["target_alternatives"] = len(names)
+    if found.maybe_unset:
+        extra["override_possible"] = True
+    return names, extra
+
+
+def _scan_shell(text: str, out: _Out, follow: bool = False) -> None:
+    variables = ShellVars(text[:_MAX_TEXT]) if follow and "=" in text else None
     joined: list[tuple[int, str]] = []
     buffer, start = "", 0
     for number, raw in enumerate(text[:_MAX_TEXT].splitlines(), 1):
@@ -2332,14 +2370,22 @@ def _scan_shell(text: str, out: _Out) -> None:
                 flag = _BUCKET_FLAG.search(rest)
                 if flag:
                     op = sub.replace("-", "_")
+                    followed = _followed_names(variables, flag.group("v"), number)
+                    if followed is not None:
+                        for name in followed[0]:
+                            out.add("s3", op, Val(name), number, "aws-cli", kind="bucket",
+                                    extra=dict(followed[1]))
+                        continue
                     out.add("s3", op, _shell_value(flag.group("v")), number, "aws-cli",
                             kind="bucket")
                 continue
             uris = list(_S3_ARG_URI.finditer(rest))
             for idx, m in enumerate(uris):
+                followed = None
                 if m.group("b"):
                     value = Val(m.group("b"))
                 else:
+                    followed = _followed_names(variables, m.group("d"), number)
                     value = _shell_value(m.group("d"))
                 dest = (
                     idx == 1 if len(uris) > 1 else bool(_words_before(rest[: m.start()]))
@@ -2349,6 +2395,11 @@ def _scan_shell(text: str, out: _Out) -> None:
                     continue
                 prefix = (m.group("k") or "").strip("/")
                 extra = {"key_prefix": prefix.rsplit("/", 1)[0][:128]} if "/" in prefix else {}
+                if followed is not None:
+                    for name in followed[0]:
+                        out.add("s3", sub, Val(name), number, "aws-cli", kind="bucket",
+                                access=access, extra={**extra, **followed[1]})
+                    continue
                 out.add("s3", sub, value, number, "aws-cli", kind="bucket", access=access,
                         extra=extra)
 
@@ -2535,7 +2586,7 @@ def aws_sdk_edges(
             )
     if wants_uri:
         if suffix in (".sh", ".bash") or is_workflow:
-            _scan_shell(text, out)
+            _scan_shell(text, out, follow=suffix in (".sh", ".bash"))
         if suffix not in (".sh", ".bash") and not is_workflow:
             _scan_uris(text, out)
     if store_text or store_config:
