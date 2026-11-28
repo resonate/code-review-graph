@@ -306,15 +306,24 @@ def _link_by_template(row: dict[str, Any], decl: dict[str, Any]) -> None:
     row["target_repo"] = decl["repo"]
     row["matched_via"] = "name_template"
     row["confidence"] = "low"
+    from .graph import _sanitize_name
+
+    prefixes = [_sanitize_name(p, _MAX_TEMPLATE_TEXT) for p, _exact in decl["templates"]]
     row["declared_by"] = {
-        "repo": decl["repo"], "file": file, "line": line, "name": decl["expression"],
+        "repo": _sanitize_name(str(decl["repo"]), _MAX_TEMPLATE_TEXT),
+        "file": _sanitize_name(file, _MAX_TEMPLATE_TEXT), "line": line,
+        # The parsed literal prefix(es) of the name template, never the raw expression.
+        "name": _sanitize_name(" | ".join(prefixes) + "*", _MAX_TEMPLATE_TEXT),
         "terraform_type": decl["type"],
     }
+    row["name_template_prefixes"] = prefixes
     row.pop("not_found_reason", None)
 
 
 #: A template prefix shorter than this fits too many names to be a join.
 _MIN_TEMPLATE_PREFIX = 8
+#: Longest repo-sourced string put in a ``name_template`` row.
+_MAX_TEMPLATE_TEXT = 200
 _MAX_DYNAMIC_REPOS = 5
 
 

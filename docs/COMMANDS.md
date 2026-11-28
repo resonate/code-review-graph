@@ -650,7 +650,7 @@ and `paging_hint` says how to read the rest (`next_cursor`, or a larger `max_res
 mode `edges` are capped with the rows, and for `callees_of` only the first edge of each target
 keeps its `ambiguous_targets` / `unresolved_targets` list, as its row does (the `*_target_count`
 fields stay on every edge). A default (no `max_results`) standard `callees_of` page is also cut at
-about 30 000 characters of rows and edges: `size_capped` is `true`, `results_total` and
+about 40 000 characters of rows and edges: `size_capped` is `true`, `results_total` and
 `edges_total` hold the full counts, `results_truncated` and `edges_truncated` say rows remain, and
 `next_cursor` reads them. An explicit `max_results` is never size-capped.
 
@@ -1284,7 +1284,14 @@ selected repository to the infrastructure declared for it in any registered repo
 services and task-definition families, Terragrunt stack and Terraform module directories whose name equals the
 repository's name or alias, and declared queues, buckets, topics and tables its code names (written out or
 resolved from Spring configuration). Items carry the declaring repo, file, line and `matched_via`. `awssdk` rows
-matched to a Terraform declaration carry `declared_by`. See [SERVICE_ALIASES.md](SERVICE_ALIASES.md).
+matched to a Terraform declaration carry `declared_by`. Each list holds at most 10 items; `counts` is the full number and `omitted` (present only when a list was cut) says how many items each list left out. See [SERVICE_ALIASES.md](SERVICE_ALIASES.md).
+
+For `origin="awssdk"`, `declared_name_dynamic` is decided per name: a `not_found` row keeps it only when a
+registered dynamic declaration of that kind could produce the row's name (the literal prefix of the Terraform name
+template, read from the file at query time; an unreadable template or wrapper module keeps the old label for every
+row of that kind). A row no declaration can produce is `not_declared_in_registry`. When exactly one declaration whose
+literal name prefix is at least 8 characters fits the name, the row is `matched` at low confidence with
+`matched_via: "name_template"` and `declared_by` (never an exact match).
 
 `origin="awssdk"` names a call whose target is a Spring configuration key from the value on the repo's
 `ConfigProperty` nodes (`${KEY:default}` and `${ENV_VAR}` placeholders that refer to another property of the same

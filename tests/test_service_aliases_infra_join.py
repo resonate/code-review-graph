@@ -399,6 +399,8 @@ def test_infrastructure_summary_is_capped_and_sanitised(tmp_path, registry):
         del os.environ[sa.ALIASES_FILE_ENV]
     assert len(info["ecr_repositories"]) == 10
     assert info["counts"]["ecr_repositories"] == 25
+    # the count is the full number; ``omitted`` says how many the list left out
+    assert info["omitted"] == {"ecr_repositories": 15}
 
 
 def test_awssdk_rows_point_at_the_declaration(infra_world):

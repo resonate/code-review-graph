@@ -271,3 +271,56 @@ class TestDynamicNameIsDecidedPerName:
         reply = cross_repo_requests_func(origin="awssdk", repos=["app"], max_results=100)
         assert {r["not_found_reason"] for r in reply["results"]} == {"declared_name_dynamic"}
         assert reply["counts_by_reason"] == {"declared_name_dynamic": 3}
+
+
+class TestNameTemplateScanner:
+    def test_deep_nesting_is_unreadable_not_a_crash(self):
+        from code_review_graph import name_templates as nt
+
+        expr = '"a' + '${f("' * 1500 + 'x' + '")}' * 1500 + '"'
+        assert nt.templates_of(expr) is None  # no RecursionError
+        assert nt.compatible("anything", nt.templates_of(expr))
+
+    def test_templates(self):
+        from code_review_graph import name_templates as nt
+
+        assert nt.templates_of('"p-${var.e}-x"') == [("p-", False)]
+        assert nt.templates_of('"p"') == [("p", True)]
+        assert nt.templates_of('var.e == "prod" ? "a" : "b${x}"') == [("a", True), ("b", False)]
+        assert nt.templates_of("var.name") is None
+
+    def test_large_file_with_many_blocks_is_read_fast(self, tmp_path):
+        import time
+
+        from code_review_graph import name_templates as nt
+
+        block = 'resource "aws_s3_bucket" "b%d" {\n  bucket = "pre${x}"\n  tags = {\n  a = 1\n  }\n}\n'
+        text = "".join(block % i for i in range(9000))
+        assert len(text) < 1_048_576
+        path = tmp_path / "big.tf"
+        path.write_text(text)
+        start = time.monotonic()
+        assert nt.name_expression(str(path), "aws_s3_bucket", "b8999") == '"pre${x}"'
+        assert time.monotonic() - start < 1.0
+
+
+def test_template_row_text_is_clean_and_bounded(tmp_path):
+    from code_review_graph import name_templates as nt
+    from code_review_graph.not_found_reasons import _link_by_template
+
+    hostile = "evil-prefix-\x1b[31m\x07" + "A" * 1500
+    tf = tmp_path / "b.tf"
+    tf.write_text(f'resource "aws_s3_bucket" "x" {{\n  bucket = "{hostile}${{local.n}}"\n}}\n')
+    expr = nt.name_expression(str(tf), "aws_s3_bucket", "x")
+    decl = {
+        "repo": "infra\x1b[0m", "templates": nt.templates_of(expr), "type": "aws_s3_bucket",
+        "expression": expr, "where": (str(tf), 2, tmp_path),
+    }
+    row = {"status": "not_found", "not_found_reason": "declared_name_dynamic"}
+    _link_by_template(row, decl)
+    text = str(row["declared_by"]) + str(row["name_template_prefixes"]) + row["target_repo"]
+    assert "\x07" not in str(row["declared_by"]) + str(row["name_template_prefixes"])
+    assert "\x1b" not in str(row["declared_by"]) + str(row["name_template_prefixes"])
+    assert len(row["declared_by"]["name"]) <= 200
+    assert all(len(p) <= 200 for p in row["name_template_prefixes"])
+    assert len(text) < 1000

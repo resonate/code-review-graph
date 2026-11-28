@@ -34,36 +34,60 @@ _ATTR = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 _FILES: dict[str, tuple[int, int, dict[tuple[str, str], Optional[str]]]] = {}
 
 
+#: Deepest nesting of strings inside interpolations that is read; deeper is unreadable.
+_MAX_NESTING = 20
+_MAX_LINE = 2_000
+_MAX_BLOCK_LINES = 400
+
+
 def _scan_string(text: str, start: int) -> Optional[tuple[int, str, bool]]:
-    """Read the quoted string at *start* (a ``"``): ``(end index, literal prefix, plain)``."""
-    i, prefix, plain, depth = start + 1, [], True, 0
-    seen_dynamic = False
-    while i < len(text):
+    """Read the quoted string at *start* (a ``"``): ``(end index, literal prefix, plain)``.
+
+    Iterative, with an explicit stack of open strings (``"s"``) and interpolations (a brace
+    count), so nesting cannot exhaust the interpreter stack; deeper than ``_MAX_NESTING`` or an
+    unclosed string gives ``None``.
+    """
+    prefix: list[str] = []
+    plain = True
+    stack: list[Any] = ["s"]
+    i, size = start + 1, len(text)
+    while i < size:
+        top = stack[-1]
         ch = text[i]
-        if depth == 0:
-            if ch == "\\" and i + 1 < len(text):
-                if not seen_dynamic:
+        if top == "s":
+            if ch == "\\" and i + 1 < size:
+                if len(stack) == 1 and plain:
                     prefix.append(text[i:i + 2])
                 i += 2
                 continue
             if ch == '"':
-                return i + 1, "".join(prefix), plain
-            if ch in "$%" and text[i + 1:i + 2] == "{":
-                seen_dynamic, plain, depth, i = True, False, 1, i + 2
+                stack.pop()
+                i += 1
+                if not stack:
+                    return i, "".join(prefix), plain
                 continue
-            if not seen_dynamic:
+            if ch in "$%" and text[i + 1:i + 2] == "{":
+                if len(stack) == 1:
+                    plain = False
+                stack.append(1)
+                if len(stack) > _MAX_NESTING:
+                    return None
+                i += 2
+                continue
+            if len(stack) == 1 and plain:
                 prefix.append(ch)
         else:
             if ch == "{":
-                depth += 1
+                stack[-1] = top + 1
             elif ch == "}":
-                depth -= 1
+                if top == 1:
+                    stack.pop()
+                else:
+                    stack[-1] = top - 1
             elif ch == '"':
-                inner = _scan_string(text, i)
-                if inner is None:
+                stack.append("s")
+                if len(stack) > _MAX_NESTING:
                     return None
-                i = inner[0]
-                continue
         i += 1
     return None
 
@@ -143,16 +167,19 @@ def _read_file(path: str) -> dict[tuple[str, str], Optional[str]]:
         nameable = NAMEABLE.get(rtype)
         if nameable is None:
             continue
-        depth, value = 1, None
-        for line in text[match.end():].splitlines():
+        depth, value, pos = 1, None, match.end()
+        for _ in range(_MAX_BLOCK_LINES):
+            end = text.find("\n", pos)
+            stop = len(text) if end < 0 else end
+            line = text[pos:min(stop, pos + _MAX_LINE)]
             attr = _ATTR.match(line) if depth == 1 else None
             if attr and attr.group(1) == nameable[2]:
                 value = attr.group(2)
                 break
-            opened = line.count("{") - line.count("}")
-            depth += opened
-            if depth <= 0:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 or end < 0:
                 break
+            pos = end + 1
         found[(rtype, label)] = value
     if len(_FILES) > 2048:
         _FILES.clear()

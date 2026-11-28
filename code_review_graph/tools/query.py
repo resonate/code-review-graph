@@ -144,7 +144,7 @@ _MAX_DOTTED_TARGET_CANDIDATES = 100
 #: Characters of ``results`` plus ``edges`` a default ``callees_of`` page may hold. A row with
 #: its edge is about 600 characters, so the 100-row page cap alone allowed ~65 000; rows past
 #: the budget are left for ``next_cursor``. An explicit ``max_results`` is never size-capped.
-_MAX_CALLEES_PAGE_CHARS = 30_000
+_MAX_CALLEES_PAGE_CHARS = 40_000
 _MAX_BARE_TARGET_CANDIDATES = 20
 
 #: Patterns whose rows describe one edge, so a call site can be attached and
@@ -1605,7 +1605,7 @@ def query_graph(
         ``next_cursor`` is present when more rows remain, and a page after the
         first adds ``offset``.
         A default (no ``max_results``) standard ``callees_of`` page also stops at about
-        30 000 characters of rows and edges, whichever comes first with the 100-row cap:
+        40 000 characters of rows and edges, whichever comes first with the 100-row cap:
         ``size_capped`` is then true, ``results_total``/``edges_total`` are the full counts,
         ``results_truncated``/``edges_truncated`` say rows remain, and ``next_cursor`` reads
         them. An explicit ``max_results`` is not size-capped.
