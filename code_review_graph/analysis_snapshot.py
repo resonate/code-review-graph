@@ -14,7 +14,9 @@ fingerprint does not move):
 * :func:`in_memory_snapshot` swaps the store's connection for a memory copy for the length of
   a ``with`` block. It skips graphs over ``CRG_SNAPSHOT_MAX_MB`` (default 1024), and holds at
   most ``CRG_SNAPSHOT_SLOTS`` copies at once (default 2) so concurrent calls cannot add up to
-  more memory than the task has; a call that cannot get a slot runs on the file as before.
+  more memory than the task has. A call that finds both slots taken waits up to
+  ``CRG_SNAPSHOT_SLOT_WAIT_SECONDS`` (default 90, at most 120, 0 for the old no-wait
+  behaviour) and then runs on the file as before; both outcomes are logged at info.
 * :class:`ResultCache` keeps the finished, untruncated result of an analysis per graph state,
   so each cursor page of the same query reads it instead of computing it again. It holds at
   most ``CRG_ANALYSIS_CACHE_ENTRIES`` results (default 64) and at most
@@ -41,7 +43,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .constants import env_int
+from .constants import env_float, env_int
 from .query_cache import note as note_cache
 from .query_cache import register as register_cache
 
@@ -54,7 +56,20 @@ __all__ = [
 
 _MAX_MB = env_int("CRG_SNAPSHOT_MAX_MB", 1024)
 _SLOTS = max(1, env_int("CRG_SNAPSHOT_SLOTS", 2))
-_SLOT_WAIT_SECONDS = 0.0
+#: Longest a call waits for a free slot before it runs on the file instead. Round 15 measured on
+#: one machine (local disk, 9 concurrent dead-code calls over 6 graphs of 25 to 279 MB, 2
+#: slots): with no wait 7 of 9 calls ran on the file and the batch took 23.8 s; with a wait
+#: all 9 used a copy and it took 4.2 s. A cap, because a copy that never frees must not hold a
+#: worker for ever; never above 120 s, so the wait stays inside the shortest tool timeout.
+_MAX_SLOT_WAIT_SECONDS = 120.0
+
+
+def _slot_wait_seconds() -> float:
+    """``CRG_SNAPSHOT_SLOT_WAIT_SECONDS`` clamped to 0 .. 120 (default 90; 0 means never wait)."""
+    return min(_MAX_SLOT_WAIT_SECONDS, max(0.0, env_float("CRG_SNAPSHOT_SLOT_WAIT_SECONDS", 90.0)))
+
+
+_SLOT_WAIT_SECONDS = _slot_wait_seconds()
 _slots = threading.BoundedSemaphore(_SLOTS)
 
 
@@ -102,9 +117,18 @@ def in_memory_snapshot(store: Any) -> Iterator[bool]:
     if _MAX_MB <= 0 or size_mb > _MAX_MB:
         yield False
         return
-    if not _slots.acquire(timeout=_SLOT_WAIT_SECONDS):
-        yield False
-        return
+    if not _slots.acquire(blocking=False):
+        waited_from = time.monotonic()
+        if _SLOT_WAIT_SECONDS <= 0 or not _slots.acquire(timeout=_SLOT_WAIT_SECONDS):
+            logger.info(
+                "analysis snapshot: no free slot after %.1f s, running on the file",
+                time.monotonic() - waited_from,
+            )
+            yield False
+            return
+        logger.info(
+            "analysis snapshot: waited %.2f s for a free slot", time.monotonic() - waited_from,
+        )
     file_conn = store._conn
     mem: sqlite3.Connection | None = None
     swapped = False
