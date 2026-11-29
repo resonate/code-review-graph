@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, cast
@@ -1228,7 +1229,23 @@ def get_impact_radius(
     if (pr is not None or head) and changed_files is not None:
         raise ValueError("give changed_files or a pull request (pr/head), not both")
 
+    stage_ms: dict[str, int] = {}
+    t_call = t_lap = time.perf_counter()
+
+    def lap(stage: str) -> None:
+        nonlocal t_lap
+        now = time.perf_counter()
+        stage_ms[stage] = stage_ms.get(stage, 0) + int((now - t_lap) * 1000)
+        t_lap = now
+
+    def with_stage_ms(reply: dict[str, Any]) -> dict[str, Any]:
+        lap("build_reply")
+        stage_ms["total"] = int((time.perf_counter() - t_call) * 1000)
+        reply["stage_ms"] = dict(stage_ms)
+        return reply
+
     store, root = _get_store(repo_root)
+    lap("store_open")
     try:
         if pr is not None or head:
             from .review import _pull_request_scope
@@ -1241,6 +1258,7 @@ def get_impact_radius(
         else:
             record_explicit_scope("changed_files", len(changed_files))
 
+        lap("scope")
         if cursor and not changed_files:
             raise CursorError(
                 "cursor was made for a different query (no changed files now); "
@@ -1272,6 +1290,7 @@ def get_impact_radius(
         abs_files, unmatched_files = resolve_graph_file_paths_with_unmatched(
             store, root, changed_files,
         )
+        lap("resolve_paths")
         shown_unmatched, unmatched_total, unmatched_cut = _bounded(
             unmatched_files, 5 if detail_level == "minimal" else max_results, _MAX_IMPACT_FILES,
         )
@@ -1295,14 +1314,21 @@ def get_impact_radius(
                 + min(max_results, _MAX_IMPACT_NODES_SHOWN),
             )
 
+        traverse_ms: dict[str, int] = {}
+
         def traverse() -> tuple[dict[str, Any], int]:
+            t0 = time.perf_counter()
             found = store.get_impact_radius(
                 abs_files, max_depth=max_depth, max_nodes=node_cap,
                 resolution=resolution,
             )
-            return found, store.count_unresolved_call_sites({
+            t1 = time.perf_counter()
+            unresolved = store.count_unresolved_call_sites({
                 n.name for n in found["changed_nodes"] if n.kind != "File"
             })
+            traverse_ms["traverse"] = int((t1 - t0) * 1000)
+            traverse_ms["unresolved_count"] = int((time.perf_counter() - t1) * 1000)
+            return found, unresolved
 
         # The traversal is the cost (graph reads only; the temp tables it fills belong to the
         # connection). Same seeds, depth, node budget and resolution give the same answer on
@@ -1311,6 +1337,10 @@ def get_impact_radius(
             store, "impact_radius",
             (tuple(abs_files), max_depth, node_cap, resolution), traverse,
         )
+        lap("snapshot_and_traverse")
+        # Parts of the call that computed the answer; empty on a repeat call served from
+        # the cache.
+        stage_ms.update(traverse_ms)
 
         if detail_level == "compact":
             compact_response = _compact_impact_response(
@@ -1333,7 +1363,7 @@ def get_impact_radius(
             attach_context_savings(
                 compact_response, original_tokens=original_tokens, call=history_call,
             )
-            return compact_response
+            return with_stage_ms(compact_response)
 
         impact_scores = result.get("impact_scores", {})
         changed_dicts = [node_to_dict(n) for n in result["changed_nodes"]]
@@ -1477,7 +1507,7 @@ def get_impact_radius(
             attach_context_savings(
                 minimal_response, original_tokens=original_tokens, call=history_call,
             )
-            return minimal_response
+            return with_stage_ms(minimal_response)
 
         response: dict[str, Any] = {
             "status": "ok",
@@ -1505,7 +1535,7 @@ def get_impact_radius(
             response["confidence"] = confidence
         _flag_pr_files_not_indexed(response, unmatched_files, pr is not None or bool(head))
         attach_context_savings(response, original_tokens=original_tokens, call=history_call)
-        return response
+        return with_stage_ms(response)
     except ChangeDiscoveryError as exc:
         # Distinct from the "no changed files" answer above, and deliberately
         # so: that one is an all-clear a client will act on. Git that could
