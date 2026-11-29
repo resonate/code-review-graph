@@ -346,6 +346,16 @@ def _run_ember_resolver(store: GraphStore) -> Optional[dict]:
         return None
 
 
+def _run_js_default_imports(store: GraphStore) -> Optional[dict]:
+    """Bind default imports called under a local name without failing a build."""
+    try:
+        from .js_default_imports import resolve_js_default_imports
+        return resolve_js_default_imports(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("JS default-import resolver failed: %s", exc)
+        return None
+
+
 def _run_jooq_resolver(store: GraphStore, repo_root: Optional[Path] = None) -> Optional[dict]:
     """Run the jOOQ generated-code resolver without failing a build."""
     try:
@@ -3303,6 +3313,7 @@ def full_build(
     temporal_stats = _run_temporal_resolver(store)
     hcl_stats = _run_hcl_resolver(store)
     ember_stats = _run_ember_resolver(store)
+    _run_js_default_imports(store)
     _run_asl_resolver(store)
     scoped_stats = _run_scoped_resolver(store, repo_root)
     _run_endpoint_index(store, repo_root)
@@ -3864,6 +3875,13 @@ def incremental_update(
         for path in candidate_paths
     )
     ember_stats = _run_ember_resolver(store) if ember_changed else None
+    # A default import binds to whatever the imported file exports by default,
+    # so a change to either file can move the call.
+    if has_graph_changes and any(
+        path.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"))
+        for path in candidate_paths
+    ):
+        _run_js_default_imports(store)
     # A handler link ends at a function of any language, so once a Lambda unit records a
     # handler every change reruns the pass (it is a few bounded reads).
     if has_graph_changes and (

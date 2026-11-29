@@ -599,6 +599,7 @@ _RESOLVER_BOUND_KEYS = (
     "cpp_scoped_target",
     "ember_resolved",
     "jooq_resolved",
+    "js_default_resolved",
     INHERITED_ENDPOINT_KEY,
     CHAIN_BOUND_KEY,
     OVERLOAD_BY_ARITY_KEY,
