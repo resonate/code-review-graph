@@ -730,6 +730,9 @@ def _flag_pr_files(
     the graph nor read stay under ``files_not_indexed``. The list is bounded by detail level
     (``_ADDED_ROWS_SHOWN``); a file with no callees and no unresolved or ambiguous call (a
     ``.yml`` or ``.gradle`` file) is counted in ``added_files_without_symbols`` instead.
+    ``files_not_indexed_read`` counts the unmatched added files that were read (at most
+    ``MAX_ADDED_FILES_RESOLVED``), so ``unmatched_files_total`` is ``files_not_indexed`` plus
+    ``files_not_indexed_read``; it is absent when no added file was read.
     """
     if pull_request and added and added["rows"]:
         max_rows, max_callees = _ADDED_ROWS_SHOWN.get(detail_level, _ADDED_ROWS_SHOWN["standard"])
@@ -749,6 +752,10 @@ def _flag_pr_files(
             response["added_files_without_symbols"] = without
         if added["skipped"]:
             response["added_files_skipped"] = added["skipped"]
+        read = sum(1 for f in unmatched_files if f in added["paths"])
+        if read:
+            # ``unmatched_files_total`` = ``files_not_indexed`` + ``files_not_indexed_read``.
+            response["files_not_indexed_read"] = read
         unmatched_files = [f for f in unmatched_files if f not in added["paths"]]
     _flag_pr_files_not_indexed(response, unmatched_files, pull_request)
 
@@ -759,8 +766,10 @@ def _flag_pr_files_not_indexed(
     """Say, machine-readably, that a pull-request radius skipped files the graph lacks.
 
     The graph holds the base tree, so a file the pull request adds has no nodes and the
-    radius silently covers less than the diff. ``pr_blast_radius_tool`` parses the changed
-    files in memory, so added files count there. No change when every file is indexed.
+    radius silently covers less than the diff. ``pr_blast_radius_tool`` parses every changed
+    file in memory, so added files count there; this radius reads only the first
+    ``MAX_ADDED_FILES_RESOLVED`` added files (``added_files_total``, ``added_files_skipped``),
+    so added files beyond that are not counted. No change when every file is indexed.
     """
     if not pull_request or not unmatched_files:
         return
@@ -773,8 +782,10 @@ def _flag_pr_files_not_indexed(
         f"part of this radius (first {len(sample)}: {shown})"
     )
     response["hint"] = (
-        "Use pr_blast_radius_tool for this pull request: it parses the changed files in "
-        "memory, so files the pull request adds are counted."
+        "Use pr_blast_radius_tool for this pull request: it parses every changed file in "
+        f"memory. This radius read only the first {MAX_ADDED_FILES_RESOLVED} added files (see "
+        "added_files_total and added_files_skipped), so added files beyond that are not "
+        "counted."
     )
 
 
@@ -1905,7 +1916,8 @@ def query_graph(
         40 000 characters of rows and edges, whichever comes first with the 100-row cap:
         ``size_capped`` is then true, ``results_total``/``edges_total`` are the full counts,
         ``results_truncated``/``edges_truncated`` say rows remain, and ``next_cursor`` reads
-        them. An explicit ``max_results`` is not size-capped.
+        them. An explicit ``max_results`` is not size-capped, and ``detail_level="minimal"``
+        never sets ``size_capped`` (it has no size budget, only its row cap).
 
         For callers_of, callees_of and references_to each row also carries the
         ``call_site`` it was found at, one row per call site rather than one
@@ -3116,8 +3128,8 @@ def query_graph(
                 # must say so without making the caller compare counts.
                 minimal_response["results_total"] = total_results
                 minimal_response["results_truncated"] = results_omitted > 0
-                if size_state["cut"]:
-                    minimal_response["size_capped"] = True
+                # No ``size_capped`` here by design: ``size_budget`` is None at "minimal"
+                # (the page is already 5 rows), so ``size_state["cut"]`` can never be set.
             if pattern in ("next_states_of", "previous_states_of"):
                 # The names alone say which states, not how they are reached: keep the
                 # branch's kind, test and line, without the ids, confidence and long paths.

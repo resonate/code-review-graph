@@ -349,6 +349,16 @@ def _scratch_fetch(repo_root: str, refspec: str, what: str) -> None:
     if session is None:
         raise PullRequestError("internal error: a fetch needs a scratch session")
     session.ensure(repo_root)
+    url = _validated_origin_url(repo_root, what)
+    _git(repo_root, "fetch", "--no-tags", "--quiet", "origin", refspec,
+         config={"remote.origin.url": url})
+
+
+def _validated_origin_url(repo_root: str, what: str) -> str:
+    """The checkout's ``origin`` URL, refused when it could be read as an option or a helper.
+
+    Shared by the fetch and :func:`remote_ref_sha`, so both apply one rule.
+    """
     url = _git(repo_root, "config", "--get", "remote.origin.url", limit=4096, real=True).strip()
     if not url:
         raise PullRequestError(
@@ -358,8 +368,34 @@ def _scratch_fetch(repo_root: str, refspec: str, what: str) -> None:
         raise PullRequestError(
             f"{what} cannot be fetched: the checkout's origin is not a usable URL"
         )
-    _git(repo_root, "fetch", "--no-tags", "--quiet", "origin", refspec,
-         config={"remote.origin.url": url})
+    return url
+
+
+def remote_ref_sha(repo_root: str, ref: str) -> Optional[str]:
+    """The commit ``origin`` has at *ref* (``refs/pull/7/head``, ``refs/heads/main``), or None.
+
+    One ``git ls-remote``: it reads a ref name and a SHA and fetches no object, so a caller
+    can ask whether a pull request moved before paying for a fetch. None on any failure (no
+    origin, an unusable URL, no network, the ref absent, odd output): the caller then falls
+    back to the path that fetches. Run it outside a scratch session.
+    """
+    if not _SAFE_GIT_REF.fullmatch(ref) or ref.startswith("-"):
+        return None
+    try:
+        url = _validated_origin_url(repo_root, "ref")
+        out = _git(
+            repo_root, "ls-remote", "origin", ref, limit=4096, real=True,
+            config={"remote.origin.url": url},
+        )
+    except PullRequestError:
+        return None
+    lines = [line for line in out.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return None
+    sha, _, name = lines[0].partition("\t")
+    if name.strip() != ref or not _COMMIT_RE.fullmatch(sha.strip()):
+        return None
+    return sha.strip()
 
 
 def ensure_commit(repo_root: str, ref: str, what: str) -> str:

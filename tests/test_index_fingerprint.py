@@ -24,7 +24,8 @@ QUERY_ONLY = {
     "analysis", "analysis_snapshot", "graph_counts", "change_details", "changes", "graph_diff",
     "hints",
     "neighbourhood",
-    "new_code", "pr_blast_radius", "prompts", "refactor", "uncertainty", "exports",
+    "new_code", "pr_blast_radius", "pr_scope_cache", "prompts", "refactor", "uncertainty",
+    "exports",
     "visualization", "memory", "http_access_log", "http_origin_guard",
     # cross-repo link passes, run at query time over finished graphs
     "aws_sdk_links", "stepfunction_links", "not_found_reasons", "name_templates",

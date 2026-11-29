@@ -537,6 +537,12 @@ own `file_path`) and `call_site_count` when there is more than one.
 never bound to it, so an empty radius is not read as proof of absence.
 Changed files the graph has no nodes for are listed in `unmatched_files`, and
 when none of the changed files is in the graph, `risk` is `"unknown"`.
+With `pr` or `head`, the first 50 files the pull request adds are read in memory
+(`added_files_total`, `added_files_skipped`). `unmatched_files_total` is `files_not_indexed`
+(not in the graph and not read) plus `files_not_indexed_read` (added files that were read; absent
+when none was). `pr_blast_radius_tool` parses every changed file. The pull request's scope is
+cached per head and base commit and graph state, so a repeat skips the fetch and parse
+(`stage_ms.scope_fetch` is 0, `_cost.cache` is `warm`).
 Responses may include estimated `context_savings` metadata.
 
 Use `detail_level="compact"` when the next step is opening affected files rather
@@ -652,7 +658,8 @@ keeps its `ambiguous_targets` / `unresolved_targets` list, as its row does (the 
 fields stay on every edge). A default (no `max_results`) standard `callees_of` page is also cut at
 about 40 000 characters of rows and edges: `size_capped` is `true`, `results_total` and
 `edges_total` hold the full counts, `results_truncated` and `edges_truncated` say rows remain, and
-`next_cursor` reads them. An explicit `max_results` is never size-capped.
+`next_cursor` reads them. An explicit `max_results` is never size-capped, and `detail_level="minimal"`
+never sets `size_capped` (it has no size budget, only its row cap: `results_truncated` is the signal there).
 
 `callers_of`, `callees_of` and `references_to` return one row per call site, not
 one per node. Each row carries `call_site` (`line`, plus `file` only when the

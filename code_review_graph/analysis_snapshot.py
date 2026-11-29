@@ -16,7 +16,14 @@ fingerprint does not move):
   most ``CRG_SNAPSHOT_SLOTS`` copies at once (default 2) so concurrent calls cannot add up to
   more memory than the task has; a call that cannot get a slot runs on the file as before.
 * :class:`ResultCache` keeps the finished, untruncated result of an analysis per graph state,
-  so each cursor page of the same query reads it instead of computing it again.
+  so each cursor page of the same query reads it instead of computing it again. It holds at
+  most ``CRG_ANALYSIS_CACHE_ENTRIES`` results (default 64) and at most
+  ``CRG_ANALYSIS_CACHE_MAX_MB`` megabytes of them (default 256, estimated with
+  :func:`deep_size`). Round 14 measured the stored values on three real graphs: the largest
+  (hub nodes on a 340 MB Java graph) was 3.7 MB, the architecture overview 3.6 MB and the
+  rest under 3 MB. 64 entries of 3.7 MB is 238 MB, so the size bound is what keeps a
+  future, larger result from filling the task, and the default is about a quarter of the
+  1 GB ceiling.
 """
 
 from __future__ import annotations
@@ -25,9 +32,10 @@ import copy
 import logging
 import os
 import sqlite3
+import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -39,7 +47,10 @@ from .query_cache import register as register_cache
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["RESULTS", "ResultCache", "cached_on_snapshot", "file_state", "in_memory_snapshot"]
+__all__ = [
+    "RESULTS", "ResultCache", "cached_on_snapshot", "deep_size", "file_state",
+    "in_memory_snapshot",
+]
 
 _MAX_MB = env_int("CRG_SNAPSHOT_MAX_MB", 1024)
 _SLOTS = max(1, env_int("CRG_SNAPSHOT_SLOTS", 2))
@@ -130,6 +141,30 @@ def in_memory_snapshot(store: Any) -> Iterator[bool]:
         _slots.release()
 
 
+def deep_size(value: Any) -> int:
+    """Estimated bytes *value* holds: ``sys.getsizeof`` summed over every object it reaches.
+
+    Shared objects count once. Containers are walked (dict keys and values, list, tuple, set
+    and deque items); anything else counts as its own ``getsizeof``. It is an estimate, close
+    enough to bound a cache, and it is not a measure of the process's memory.
+    """
+    seen: set[int] = set()
+    total = 0
+    pending: deque[Any] = deque([value])
+    while pending:
+        item = pending.popleft()
+        if id(item) in seen:
+            continue
+        seen.add(id(item))
+        total += sys.getsizeof(item)
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset, deque)):
+            pending.extend(item)
+    return total
+
+
 class CacheInfo(NamedTuple):
     hits: int
     misses: int
@@ -143,10 +178,18 @@ class ResultCache:
     the same time share one computation: the second waits and reads the first's result. A
     result is deep-copied on the way in and out, so a caller that edits what it got cannot
     change what the next caller reads.
+
+    Two bounds, both enforced by evicting the least recently used entry: *max_entries*, and
+    *max_bytes* (``deep_size`` of the stored copies; 0 or less means no size bound). A single
+    result larger than *max_bytes* is returned but not stored, so it cannot push everything
+    else out and then sit there alone.
     """
 
-    def __init__(self, max_entries: int = 8) -> None:
+    def __init__(self, max_entries: int = 8, max_bytes: int = 0) -> None:
         self._max = max(1, max_entries)
+        self._max_bytes = max(0, max_bytes)
+        self._bytes = 0
+        self._sizes: dict[Any, int] = {}
         self._lock = threading.Lock()
         self._data: OrderedDict[Any, Any] = OrderedDict()
         self._building: dict[Any, threading.Event] = {}
@@ -165,9 +208,55 @@ class ResultCache:
     def clear(self) -> None:
         with self._lock:
             self._data.clear()
+            self._sizes.clear()
+            self._bytes = 0
 
-    def get_or_compute(self, key: Any, compute: Callable[[], Any]) -> tuple[Any, bool]:
-        """``(result, was_cached)``. A key containing ``None`` is never cached."""
+    def size_bytes(self) -> int:
+        """Estimated bytes of the stored results (``deep_size``), for logs and tests."""
+        with self._lock:
+            return self._bytes
+
+    def _evict_one(self) -> None:
+        key, _ = self._data.popitem(last=False)
+        self._bytes -= self._sizes.pop(key, 0)
+
+    def _store(self, key: Any, value: Any) -> None:
+        """Keep a deep copy of *value* under *key* while both bounds hold (see the class)."""
+        stored = copy.deepcopy(value)
+        size = deep_size(stored) if self._max_bytes else 0
+        if self._max_bytes and size > self._max_bytes:
+            logger.info(
+                "analysis result not cached: about %.1f MB is over the %.1f MB bound",
+                size / 1048576, self._max_bytes / 1048576,
+            )
+            return
+        with self._lock:
+            if key in self._data:
+                self._bytes -= self._sizes.pop(key, 0)
+            self._data[key] = stored
+            self._sizes[key] = size
+            self._bytes += size
+            self._data.move_to_end(key)
+            while len(self._data) > self._max or (
+                self._max_bytes and self._bytes > self._max_bytes and len(self._data) > 1
+            ):
+                self._evict_one()
+
+    def put(self, key: Any, value: Any) -> None:
+        """Store *value* under *key* without a computation (no hit or miss is counted)."""
+        if key is None or (isinstance(key, tuple) and None in key):
+            return
+        self._store(key, value)
+
+    def get_or_compute(
+        self, key: Any, compute: Callable[[], Any],
+        store_if: Callable[[Any], bool] | None = None,
+    ) -> tuple[Any, bool]:
+        """``(result, was_cached)``. A key containing ``None`` is never cached.
+
+        *store_if*, when given, is asked about a fresh result and keeps it out of the cache
+        when it answers False (the caller then files it under the right key itself).
+        """
         if key is None or (isinstance(key, tuple) and None in key):
             return compute(), False
         while True:
@@ -186,18 +275,20 @@ class ResultCache:
             waiting.wait()
         try:
             value = compute()
-            with self._lock:
-                self._data[key] = copy.deepcopy(value)
-                self._data.move_to_end(key)
-                while len(self._data) > self._max:
-                    self._data.popitem(last=False)
+            if store_if is None or store_if(value):
+                self._store(key, value)
             return value, False
         finally:
             with self._lock:
                 self._building.pop(key).set()
 
 
-RESULTS = ResultCache(max_entries=env_int("CRG_ANALYSIS_CACHE_ENTRIES", 8))
+#: Round 14: the 8-entry LRU was shared by every tool, repo and argument set, and 206 other
+#: calls between two identical ones evicted the first. Entries measured 0.01 to 3.7 MB.
+RESULTS = ResultCache(
+    max_entries=env_int("CRG_ANALYSIS_CACHE_ENTRIES", 64),
+    max_bytes=env_int("CRG_ANALYSIS_CACHE_MAX_MB", 256) * 1048576,
+)
 
 # ``_cost.cache`` reads the registered caches; without this the analysis results (dead code,
 # suggested questions, impact radius, graph stats) answered from here reported "none".
