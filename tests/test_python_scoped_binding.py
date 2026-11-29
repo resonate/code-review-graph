@@ -313,3 +313,41 @@ class TestRelatedDirectoryRule:
     def test_names_never_bound(self, name):
         one = [(f"/r/a/b/state.py::Store.{name}", "/r/a/b/state.py")]
         assert _target(one, bare_name=name) is None
+
+
+class TestTestedByMirror:
+    """A test's bound call gives its callee a TESTED_BY edge (round 17)."""
+
+    @pytest.fixture(scope="class")
+    def tested_by(self, repo) -> dict[str, tuple[str, dict]]:
+        """Test function -> (stored TESTED_BY source, edge extra), for ``*.handler`` calls."""
+        store = GraphStore(repo / ".code-review-graph" / "graph.db")
+        try:
+            rows = store._conn.execute(
+                "SELECT source_qualified, target_qualified, extra FROM edges "
+                "WHERE kind = 'TESTED_BY' AND file_path LIKE '%test_alpha.py'"
+            ).fetchall()
+        finally:
+            store.close()
+        root = repo.resolve().as_posix() + "/"
+        found: dict[str, tuple[str, dict]] = {}
+        for row in rows:
+            extra = json.loads(row["extra"] or "{}")
+            name = extra.get("bare_tested_by_source") or row["source_qualified"]
+            if name.rpartition("::")[2].rpartition(".")[2] != "handler":
+                continue
+            test = row["target_qualified"].rpartition("::")[2]
+            assert test not in found, test
+            found[test] = (row["source_qualified"].replace(root, ""), extra)
+        return found
+
+    def test_mirror_of_a_call_bound_by_directory_is_bound_the_same_way(self, tested_by):
+        for test in ("test_handler", "test_named_after_the_module"):
+            source, extra = tested_by[test]
+            assert source == "lambdas/alpha/alpha.py::handler", test
+            assert extra[PYTHON_SCOPED_BINDING_KEY] == "related_directory"
+
+    def test_mirror_of_an_unbound_call_stays_bare(self, tested_by):
+        source, extra = tested_by["test_other_object"]
+        assert "::" not in source
+        assert PYTHON_SCOPED_BINDING_KEY not in extra

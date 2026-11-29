@@ -4328,8 +4328,12 @@ class GraphStore:
             "source_qualified" if endpoint == "target_qualified" else "target_qualified"
         )
 
-        # Python member calls with no usable receiver evidence (round 16).
-        python_scoped = kind == "CALLS" and endpoint == "target_qualified"
+        # Python member calls with no usable receiver evidence (round 16), and
+        # the TESTED_BY mirror of such a call made by a test (round 17): the
+        # same call, read from its other end, so the same rules name its callee.
+        python_scoped = (kind, endpoint) in (
+            ("CALLS", "target_qualified"), ("TESTED_BY", "source_qualified"),
+        )
         repo_root = self.get_repo_root() if python_scoped else None
         test_file_cache: dict[str, bool] = {}
 
