@@ -13,6 +13,7 @@ import functools
 import io
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -2300,6 +2301,130 @@ def _is_reexported(node: Any, reexported: dict[str, set[str]]) -> bool:
     return "*" in names and not node.name.startswith("_")
 
 
+class _SubtypeIndex:
+    """The classes that extend or implement a type, for the base-method rule.
+
+    An ``INHERITS`` target is either the base type's qualified name or, more often, the
+    bare name the source spelled. A bare name is followed only when exactly one type in
+    the graph carries it, so two unrelated ``Base`` classes never share inheritors.
+    """
+
+    #: How many inheritance levels below the declaring type are searched.
+    _MAX_DEPTH = 8
+
+    def __init__(self, conn: Any, base_targets: dict[str, set[str]]) -> None:
+        self._by_name: dict[str, set[str]] = {}
+        self._by_qualified: dict[str, set[str]] = {}
+        for source, targets in base_targets.items():
+            for target in targets:
+                if "::" in target:
+                    self._by_qualified.setdefault(target, set()).add(source)
+                else:
+                    # ``Base<T>`` and ``pkg.Base`` both name the type ``Base``.
+                    bare = target.split("<", 1)[0].split("[", 1)[0].rsplit(".", 1)[-1].strip()
+                    if bare:
+                        self._by_name.setdefault(bare, set()).add(source)
+        self._types: dict[str, list[str]] = {}
+        for name, qualified_name in conn.execute(
+            "SELECT name, qualified_name FROM nodes WHERE kind = 'Class'"
+        ):
+            self._types.setdefault(name, []).append(qualified_name)
+        self._memo: dict[str, tuple[str, ...]] = {}
+
+    def _direct(self, type_qn: str) -> set[str]:
+        found = set(self._by_qualified.get(type_qn, ()))
+        name = type_qn.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        if self._types.get(name) == [type_qn]:
+            found |= self._by_name.get(name, set())
+        return found
+
+    def subtypes_of(self, method: Any) -> tuple[str, ...]:
+        """Qualified names of every type below the type that declares *method*."""
+        suffix = "." + method.name
+        if not method.qualified_name.endswith(suffix):
+            return ()
+        type_qn = method.qualified_name[: -len(suffix)]
+        cached = self._memo.get(type_qn)
+        if cached is not None:
+            return cached
+        seen: set[str] = set()
+        frontier = {type_qn}
+        for _depth in range(self._MAX_DEPTH):
+            frontier = {
+                sub for one in frontier for sub in self._direct(one)
+                if sub not in seen and sub != type_qn
+            }
+            if not frontier:
+                break
+            seen |= frontier
+        result = self._memo[type_qn] = tuple(sorted(seen))
+        return result
+
+
+class _ServiceProviders:
+    """Java classes registered for ``ServiceLoader`` in a ``META-INF/services`` file.
+
+    The index does not hold those files, so they are read from the checkout: for a class
+    in ``<root>/java/<package path>/X.java`` the registry is ``<root>/resources/META-INF/
+    services`` (or ``<root>/java/META-INF/services``). Nothing is read when the checkout
+    is not on disk. ``reads`` lists every path looked at, for the source signature.
+    """
+
+    _MAX_FILES = 200
+    _MAX_BYTES = 64_000
+
+    def __init__(self) -> None:
+        self._registries: dict[str, dict[str, str]] = {}
+        self.reads: set[str] = set()
+
+    def _registry(self, directory: str) -> dict[str, str]:
+        known = self._registries.get(directory)
+        if known is not None:
+            return known
+        found: dict[str, str] = {}
+        self.reads.add(directory)
+        try:
+            entries = sorted(os.listdir(directory))[: self._MAX_FILES]
+        except OSError:
+            entries = []
+        for entry in entries:
+            path = os.path.join(directory, entry)
+            self.reads.add(path)
+            try:
+                if not os.path.isfile(path) or os.path.getsize(path) > self._MAX_BYTES:
+                    continue
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                provider = line.split("#", 1)[0].strip()
+                if provider:
+                    found.setdefault(provider, path)
+        self._registries[directory] = found
+        return found
+
+    def registered_in(self, node: Any) -> Optional[str]:
+        """The ``META-INF/services`` file that names the Java class *node*, or ``None``."""
+        package = node.extra.get("java_package")
+        if node.language != "java" or node.kind != "Class" or not isinstance(package, str):
+            return None
+        directory = node.file_path.replace("\\", "/").rpartition("/")[0]
+        package_path = package.replace(".", "/")
+        if not package or not directory.endswith("/" + package_path):
+            return None
+        source_root = directory[: -len(package_path) - 1]
+        owner = f"{node.parent_name.replace('.', '$')}$" if node.parent_name else ""
+        provider = f"{package}.{owner}{node.name}"
+        for services in (
+            source_root.rpartition("/")[0] + "/resources/META-INF/services",
+            source_root + "/META-INF/services",
+        ):
+            path = self._registry(services).get(provider)
+            if path:
+                return path
+        return None
+
+
 def _is_scala_entry_point(
     node: Any,
     base_targets: dict[str, set[str]],
@@ -2631,6 +2756,8 @@ def find_dead_code(
     base_targets: dict[str, set[str]] = {}
     importer_files: dict[str, set[str]] = {}
     csharp_member_scopes: dict[str, set[str]] | None = None
+    subtype_index: _SubtypeIndex | None = None
+    service_providers = _ServiceProviders()
     conn = store._conn
     reexported_names, inline_handler_names = _collect_use_evidence(conn)
     for row in conn.execute(
@@ -2899,6 +3026,12 @@ def find_dead_code(
         if _is_scala_entry_point(node, base_targets, class_methods):
             continue
 
+        # Scala: a ``case object`` that extends a type is one value of an enumeration,
+        # used by its bare name (``Strategy.PreferX``), which leaves no edge. One with
+        # no parent type stays a candidate.
+        if node.extra.get("scala_kind") == "case_object" and node.extra.get("scala_parents"):
+            continue
+
         # Re-exported from a package ``__init__.py`` or a ``export ... from``.
         if not node.parent_name and _is_reexported(node, reexported_names):
             continue
@@ -3130,6 +3263,17 @@ def find_dead_code(
                         if has_callers:
                             break
 
+            # The reverse: a method declared on a base class or interface is reached
+            # through an inheritor's override, so callers of ``Sub.method()`` keep
+            # ``Base.method()`` alive.
+            if node.kind == "Function" and node.parent_name and not has_callers:
+                if subtype_index is None:
+                    subtype_index = _SubtypeIndex(conn, base_targets)
+                has_callers = any(
+                    "CALLS" in incoming_kinds.get(f"{subtype_qn}.{node.name}", ())
+                    for subtype_qn in subtype_index.subtypes_of(node)
+                )
+
             if not has_callers:
                 if root:
                     try:
@@ -3138,7 +3282,7 @@ def find_dead_code(
                         rel = node.file_path
                 else:
                     rel = node.file_path
-                dead.append({
+                dead_row = {
                     "name": _sanitize_name(node.name),
                     "qualified_name": _sanitize_name(node.qualified_name),
                     "kind": node.kind,
@@ -3148,9 +3292,18 @@ def find_dead_code(
                     "line": node.line_start,
                     "language": node.language,
                     "test_support": is_test_support_path(rel),
-                })
+                }
+                # ``ServiceLoader`` reads the class name from a resource file, which
+                # leaves no edge: name the file so the row says where it is registered.
+                provider_file = service_providers.registered_in(node)
+                if provider_file:
+                    dead_row["service_provider_file"] = (
+                        _repo_relative(provider_file, test_root) or provider_file
+                    )
+                dead.append(dead_row)
 
     if source_reads is not None:
+        source_reads.update(service_providers.reads)
         source_reads.update(source_cache)
         source_reads.update(antlr_cache)
         if test_root is not None:
@@ -3545,7 +3698,13 @@ DEAD_CODE_REASONS = (
     "prototype_method_check_instance_dispatch",
     "bean_accessor_check_reflection",
     "subclass_method_check_base_dispatch",
+    "service_loader_provider_check_meta_inf",
+    "jpa_entity_check_query_strings",
+    "spring_data_impl_check_repository_interface",
 )
+
+#: The suffix Spring Data looks for to find a repository's hand-written implementation.
+_SPRING_DATA_IMPL_SUFFIX = "Impl"
 
 #: ``get``/``is``/``set`` followed by an upper-case letter: a JavaBean accessor name.
 _BEAN_ACCESSOR_RE = re.compile(r"^(?:get|is|set)[A-Z]\w*$")
@@ -3628,6 +3787,39 @@ def _dead_code_node_reason(
     return None
 
 
+def _dead_code_class_reason(store: GraphStore, row: dict[str, Any]) -> Optional[str]:
+    """Reason for a Java class row left at ``no_callers`` that a framework reaches by name."""
+    if row.get("kind") != "Class" or row.get("language") != "java":
+        return None
+    if row.get("service_provider_file"):
+        return "service_loader_provider_check_meta_inf"
+    node = store.get_node(str(row.get("qualified_name") or ""))
+    if node is None:
+        return None
+    decorators = node.extra.get("decorators")
+    if isinstance(decorators, (list, tuple)) and any(
+        isinstance(d, str) and d.split("(", 1)[0].rsplit(".", 1)[-1] == "Entity"
+        for d in decorators
+    ):
+        return "jpa_entity_check_query_strings"
+    name = node.name
+    if (
+        not node.parent_name
+        and name.endswith(_SPRING_DATA_IMPL_SUFFIX)
+        and len(name) > len(_SPRING_DATA_IMPL_SUFFIX)
+    ):
+        directory = node.file_path.rpartition("/")[0]
+        for other in store.get_nodes_by_name(name[: -len(_SPRING_DATA_IMPL_SUFFIX)]):
+            if (
+                other.kind == "Class"
+                and other.language == "java"
+                and other.extra.get("java_kind") == "interface"
+                and other.file_path.rpartition("/")[0] == directory
+            ):
+                return "spring_data_impl_check_repository_interface"
+    return None
+
+
 def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str]:
     """Return a short reason per dead-code row, from :data:`DEAD_CODE_REASONS`.
 
@@ -3643,6 +3835,12 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
     ``bean_accessor_check_reflection`` (a short Java getter or setter) and
     ``subclass_method_check_base_dispatch`` (a method of a class that extends or implements
     another type, so a call through the base type reaches it).
+    Three reasons mark a Java class that a framework finds by name:
+    ``service_loader_provider_check_meta_inf`` (named in a ``META-INF/services`` file, which
+    the row gives as ``service_provider_file``), ``jpa_entity_check_query_strings`` (an
+    ``@Entity``, which HQL/JPQL strings and mappings name; one no query names is unused) and
+    ``spring_data_impl_check_repository_interface`` (``XImpl`` beside an interface ``X``:
+    Spring Data wires it into the repository).
     ``no_callers`` is the general case. Best effort: any lookup failure falls back to
     ``no_callers``.
     """
@@ -3669,7 +3867,11 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
             if reason == "no_callers" and row.get("test_support"):
                 reason = "test_support_code"
             if reason == "no_callers":
-                reason = _dead_code_node_reason(store, row, spans, base_cache) or reason
+                reason = (
+                    _dead_code_node_reason(store, row, spans, base_cache)
+                    or _dead_code_class_reason(store, row)
+                    or reason
+                )
         except Exception:  # best effort only
             reason = "no_callers"
         reasons.append(reason)

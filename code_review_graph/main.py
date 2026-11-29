@@ -1806,7 +1806,10 @@ async def refactor_tool(
       general reason; ``decorated_function_check_registration``,
       ``nested_function_check_value_use``, ``prototype_method_check_instance_dispatch``,
       ``bean_accessor_check_reflection`` and ``subclass_method_check_base_dispatch`` mark
-      rows probably still in use. They stay in the list; ``counts_by_reason`` tallies them.
+      rows probably still in use, as do three for Java classes a framework finds by name:
+      ``service_loader_provider_check_meta_inf``, ``jpa_entity_check_query_strings`` and
+      ``spring_data_impl_check_repository_interface``. They stay in the list;
+      ``counts_by_reason`` tallies them.
     - suggest: Get community-driven refactoring suggestions (move misplaced
       functions, remove dead code).
 

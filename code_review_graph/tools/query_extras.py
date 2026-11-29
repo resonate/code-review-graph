@@ -305,6 +305,72 @@ def is_exact_match(node: GraphNode, target: str) -> bool:
     return _is_exact(node, target)
 
 
+#: The suffix the parser adds to the second declaration of one name in a file.
+_TWIN_SUFFIX = re.compile(r":S[0-9a-f]{12}$")
+
+
+def _is_companion_object(node: GraphNode) -> bool:
+    return (
+        node.kind == "Class"
+        and node.language == "scala"
+        and node.extra.get("scala_kind") == "object"
+    )
+
+
+def _is_companion_pair(primary: GraphNode, twin: GraphNode) -> bool:
+    """True when *twin* is the Scala companion ``object`` of the type *primary*.
+
+    Scala lets a class or trait and an ``object`` of the same name share a file; the index
+    keeps them as two ``Class`` nodes, the second under a ``:S<hash>`` qualified name.
+    """
+    return (
+        _is_companion_object(twin)
+        and primary.kind == "Class"
+        and primary.language == "scala"
+        and primary.extra.get("scala_kind") != "object"
+        and primary.file_path == twin.file_path
+        and primary.name == twin.name
+        and (primary.parent_name or "") == (twin.parent_name or "")
+        and _TWIN_SUFFIX.sub("", primary.qualified_name)
+        == _TWIN_SUFFIX.sub("", twin.qualified_name)
+    )
+
+
+def companion_twins(store: GraphStore, node: GraphNode | None) -> list[GraphNode]:
+    """The companion ``object`` node(s) of a Scala class or trait *node*, else ``[]``.
+
+    The pair is one target for a reader: a query on the type also reads the object's
+    edges and members. An ``object`` node itself has no twins, so its exact qualified
+    name still answers for the object alone.
+    """
+    if (
+        node is None or node.kind != "Class" or node.language != "scala"
+        or node.extra.get("scala_kind") == "object"
+    ):
+        return []
+    return [
+        other for other in store.get_nodes_by_name(node.name)
+        if other.qualified_name != node.qualified_name and _is_companion_pair(node, other)
+    ]
+
+
+def collapse_companion_twins(candidates: list[GraphNode]) -> list[GraphNode]:
+    """*candidates* without a Scala companion object whose class or trait is also listed.
+
+    The type stands for the pair, so the two never compete as rival matches of one name.
+    Order is kept; a lone ``object`` (no class of that name in its file) stays.
+    """
+    if len(candidates) < 2:
+        return candidates
+    return [
+        node for node in candidates
+        if not (
+            _is_companion_object(node)
+            and any(_is_companion_pair(other, node) for other in candidates)
+        )
+    ]
+
+
 def rank_candidates(
     store: GraphStore,
     candidates: list[GraphNode],
