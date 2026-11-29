@@ -75,6 +75,8 @@ from .path_resolve import resolve_graph_file_paths_with_unmatched
 from .query_extras import (
     AUTO_RESOLVE_PATTERNS,
     ENDPOINT_DIRECTIONS,
+    collapse_companion_twins,
+    companion_twins,
     endpoint_label,
     java_class_importers,
     match_route_endpoints,
@@ -2205,6 +2207,10 @@ def query_graph(
                     ]
                     if exact_type_candidates:
                         candidates = exact_type_candidates
+                # A Scala class or trait and its companion object are one target.
+                collapsed = collapse_companion_twins(candidates)
+                twins_collapsed = len(candidates) - len(collapsed)
+                candidates = collapsed
                 hint_narrowed = False
                 hint_matched = True
                 if file_hint and len(candidates) > 1:
@@ -2232,14 +2238,20 @@ def query_graph(
                     if java_candidates:
                         candidate_count = len(candidates)
                     elif qualified_tail_candidates:
-                        candidate_count = store.count_nodes_by_qualified_tail(target)
+                        candidate_count = max(
+                            store.count_nodes_by_qualified_tail(target) - twins_collapsed,
+                            len(candidates),
+                        )
                     elif java_candidates is not None:
                         candidate_count = len(candidates)
                     elif exact_candidates:
                         candidate_count = len(candidates)
                         candidates = candidates[:_MAX_BARE_TARGET_CANDIDATES]
                     else:
-                        candidate_count = store.count_search_nodes(target)
+                        candidate_count = max(
+                            store.count_search_nodes(target) - twins_collapsed,
+                            len(candidates),
+                        )
                     if hint_narrowed:
                         candidate_count = len(candidates)
                     if not strict and pattern in AUTO_RESOLVE_PATTERNS:
@@ -2355,6 +2367,10 @@ def query_graph(
             return unresolved
 
         qn = node.qualified_name if node else target
+        # A Scala class or trait answers together with its companion object: the pair is
+        # two nodes in the index and one type to the reader.
+        twins = companion_twins(store, node)
+        twin_qns = [qn, *(twin.qualified_name for twin in twins)]
         if routing_key is not None and not qn.startswith(EXCHANGE_PREFIX):
             raise ValueError(
                 "routing_key applies only to publishers_of and listeners_of on an AMQP "
@@ -2366,7 +2382,7 @@ def query_graph(
             # here is proven, so the bare-name fallback below must not also
             # claim it; repeated calls from one source stay separate rows.
             seen_sources: set[str] = set()
-            for e in store.iter_edges_by_target(qn):
+            for e in (e for one in twin_qns for e in store.iter_edges_by_target(one)):
                 if e.kind == "CALLS":
                     caller = lookup_node(e.source_qualified)
                     if caller:
@@ -2421,7 +2437,7 @@ def query_graph(
 
         elif pattern == "references_to":
             seen_reference_sources: set[str] = set()
-            for e in store.iter_edges_by_target(qn):
+            for e in (e for one in twin_qns for e in store.iter_edges_by_target(one)):
                 if e.kind != "REFERENCES":
                     continue
                 source = lookup_node(e.source_qualified)
@@ -2436,8 +2452,9 @@ def query_graph(
             # "<file>::<Symbol>". Without this pass those dependents are
             # dropped silently, which reads as proof of absence. Only merge
             # when the bare name identifies exactly one node, so a name shared
-            # by two symbols is never attributed to both.
-            if node and store.count_nodes_by_name(node.name) == 1:
+            # by two symbols is never attributed to both. A Scala companion pair is
+            # one symbol.
+            if node and store.count_nodes_by_name(node.name) == 1 + len(twins):
                 for e in store.iter_edges_by_target_name(
                     node.name,
                     kind="REFERENCES",
@@ -2460,7 +2477,7 @@ def query_graph(
             # The candidate list for an unresolved target is the same list at
             # every call site, so it is spelled out once per target.
             described_targets: set[str] = set()
-            for e in store.iter_edges_by_source(qn):
+            for e in (e for one in twin_qns for e in store.iter_edges_by_source(one)):
                 if e.kind != "CALLS":
                     continue
                 callee = lookup_node(e.target_qualified)
@@ -2619,7 +2636,7 @@ def query_graph(
 
         elif pattern == "children_of":
             machines: list[GraphNode] = []
-            for e in store.iter_edges_by_source(qn):
+            for e in (e for one in twin_qns for e in store.iter_edges_by_source(one)):
                 if e.kind == "CONTAINS":
                     child = store.get_node(e.target_qualified)
                     if child:
@@ -2654,7 +2671,7 @@ def query_graph(
             # Keep the normal sanitized node response while adding the
             # direct/indirect marker returned by the bounded store lookup.
             seen: set[str] = set()
-            for match in store.get_transitive_tests(qn):
+            for match in (m for one in twin_qns for m in store.get_transitive_tests(one)):
                 test_qn = match.get("qualified_name")
                 if not isinstance(test_qn, str) or test_qn in seen:
                     continue
@@ -2725,7 +2742,7 @@ def query_graph(
                     seen.add(t.qualified_name)
 
         elif pattern == "inheritors_of":
-            for e in store.iter_edges_by_target(qn):
+            for e in (e for one in twin_qns for e in store.iter_edges_by_target(one)):
                 if e.kind in ("INHERITS", "IMPLEMENTS"):
                     child = store.get_node(e.source_qualified)
                     if child:
@@ -2744,7 +2761,7 @@ def query_graph(
                 ambiguous_base = sum(
                     store.count_nodes_by_name(node.name, language=language, kinds=("Class", "Type"))
                     for language in languages
-                ) > 1
+                ) > 1 + len(twins)
                 for kind in ("INHERITS", "IMPLEMENTS"):
                     for e in store.iter_edges_by_target_name(
                         node.name, kind=kind, language=node.language or None,
@@ -3139,6 +3156,10 @@ def query_graph(
             if pattern == "tests_for":
                 minimal_response["tests_direct"] = tests_direct
                 minimal_response["tests_inferred"] = tests_inferred
+            if twins:
+                minimal_response["companion_objects"] = [
+                    _sanitize_name(twin.qualified_name) for twin in twins
+                ]
             if resolution_split is not None:
                 minimal_response["distinct_nodes"] = distinct_nodes
                 minimal_response["resolution_split"] = resolution_split
@@ -3177,6 +3198,11 @@ def query_graph(
         if pattern == "tests_for":
             response["tests_direct"] = tests_direct
             response["tests_inferred"] = tests_inferred
+        if twins:
+            # The Scala companion object(s) read together with the class or trait.
+            response["companion_objects"] = [
+                _sanitize_name(twin.qualified_name) for twin in twins
+            ]
         if resolution_split is not None:
             response["distinct_nodes"] = distinct_nodes
             response["resolution_split"] = resolution_split
