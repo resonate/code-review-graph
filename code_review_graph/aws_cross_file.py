@@ -418,6 +418,51 @@ class XFile:
                 if arg is not None:
                     self._bind(py, node, arg, facts, name, sink.extra, report=legacy and keyword)
 
+    def bind_at(
+        self, py: _Python, line: int, target: Path, function: str, sink: dict[str, Any],
+    ) -> Optional[list[tuple[str, dict[str, Any]]]]:
+        """What this file passes for the sink parameter of *function* in the call at *line*.
+
+        The late counterpart of :meth:`bind_callers` for one call that the build did not read
+        (this file has no AWS marker, so nothing bound it): ``aws_param_names`` asks about the
+        calls the graph knows of. Returns ``[(target, extra), ...]``, one row per name, as the
+        build would have written them, or ``None`` when the call cannot be found, resolves to
+        another function, splats its arguments or leaves the parameter out. A call that passes
+        something that is not static comes back as one row with ``unresolved_reason``.
+        """
+        want = target.resolve()
+        found: list[tuple[str, dict[str, Any]]] = []
+        for node in _walk(py.root):
+            if node.type != "call" or node.start_point[0] + 1 != line:
+                continue
+            fn = node.child_by_field_name("function")
+            resolved = self.resolve_function(fn) if fn is not None else None
+            if resolved is None:
+                continue
+            facts, name = resolved
+            if name != function or facts.path.resolve() != want:
+                continue
+            args = node.child_by_field_name("arguments")
+            if args is None or any(
+                c.type in ("list_splat", "dictionary_splat") for c in args.named_children
+            ):
+                return None
+            pos, kws, _splat = py._args(node)
+            param = str(sink["parameter"])
+            arg = kws.get(param.lower())
+            params = facts.parameters(name)
+            if arg is None and param in params and params.index(param) < len(pos):
+                arg = pos[params.index(param)]
+            if arg is None:
+                return None
+            before = len(py.out.edges)
+            self._bind(py, node, arg, facts, name, sink, report=True)
+            added = py.out.edges[before:]
+            if not added:
+                return None
+            found.extend((str(e.target), dict(e.extra)) for e in added)
+        return found or None
+
     def _bind(
         self, py: _Python, call: Any, arg: Any, facts: Facts, function: str, sink: dict[str, Any],
         report: bool = True,

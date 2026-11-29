@@ -146,7 +146,9 @@ def _resolve_param_names(
     from .aws_param_names import resolve_param_names
 
     try:
-        result["param_names"] = resolve_param_names(store._conn)
+        result["param_names"] = resolve_param_names(
+            store._conn, repo_root=store.get_repo_root(),
+        )
     except (sqlite3.Error, OSError, ValueError) as e:
         logger.warning("Parameter name resolution failed: %s", e)
         warnings.append(f"Parameter name resolution failed: {type(e).__name__}: {e}")
