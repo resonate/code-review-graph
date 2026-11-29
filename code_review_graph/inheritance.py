@@ -218,6 +218,21 @@ class InheritanceIndex:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
         candidates = self._by_name.get(name, [])
+        nested_only: list[str] = []
+        if language == "java" and candidates:
+            # ``Map.Entry`` is the ``Entry`` inside ``Map``, never a top-level
+            # ``Entry``; a package prefix (lower case) says nothing here.
+            chain = ".".join(part for part in text.split(".") if part[:1].isupper())
+            if "." in chain:
+                candidates = [
+                    c for c in candidates
+                    if f".{c.rpartition('::')[2]}".endswith(f".{chain}")
+                ]
+            else:
+                # A nested class is known by its bare name inside its own file
+                # or through an import that spells it; elsewhere ``List`` is
+                # not ``Outer.List``.
+                nested_only = [c for c in candidates if "." in c.rpartition("::")[2]]
         if not candidates:
             return None
         if namespace:
@@ -247,6 +262,20 @@ class InheritanceIndex:
             return self._java_fqcn.get(full_name)
         if full_name is not None and language == "php":
             return self._php_fqn.get(full_name.strip("\\"))
+        if nested_only:
+            # A member type is inherited: ``Builder`` inside a subclass of
+            # ``Mail`` is ``Mail.Builder``.
+            inherited_outers = {
+                _strip_type(raw).rpartition(".")[2]
+                for qualified, entry in self._classes.items()
+                if entry[1] == context_file
+                for raw, _ in self._raw_parents.get(qualified, ())
+            }
+            dropped = {
+                c for c in nested_only
+                if c.rpartition("::")[2].rsplit(".", 2)[-2] not in inherited_outers
+            }
+            candidates = [c for c in candidates if c not in dropped]
         imported_files = self._imports.get(context_file, set())
         imported = [c for c in candidates if self._classes[c][1] in imported_files]
         if imported:

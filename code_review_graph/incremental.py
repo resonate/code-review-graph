@@ -376,6 +376,16 @@ def _run_java_interface_resolver(store: GraphStore) -> Optional[dict]:
         return None
 
 
+def _run_java_builder_chain_resolver(store: GraphStore) -> Optional[dict]:
+    """Bind calls made on a Lombok builder chain without failing a build."""
+    try:
+        from .java_synthesized import resolve_builder_chains
+        return resolve_builder_chains(store)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Java builder chain resolver failed: %s", exc)
+        return None
+
+
 def _run_temporal_resolver(store: GraphStore) -> Optional[dict]:
     """Run the Temporal workflow/activity call resolver, swallowing any failure so
     build never fails because of it. Returns stats or None on error.
@@ -3288,6 +3298,7 @@ def full_build(
     aop_stats = _run_aop_resolver(store)
     spring_event_stats = _run_spring_event_resolver(store)
     _run_java_interface_resolver(store)
+    _run_java_builder_chain_resolver(store)
     jooq_stats = _run_jooq_resolver(store, repo_root)
     temporal_stats = _run_temporal_resolver(store)
     hcl_stats = _run_hcl_resolver(store)
@@ -3839,6 +3850,7 @@ def incremental_update(
     )
     if spring_changed:
         _run_java_interface_resolver(store)
+        _run_java_builder_chain_resolver(store)
     jooq_stats = _run_jooq_resolver(store, repo_root) if spring_changed else None
     temporal_stats = _run_temporal_resolver(store) if spring_changed else None
     hcl_changed = has_graph_changes and any(
