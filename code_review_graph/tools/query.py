@@ -2725,15 +2725,20 @@ def query_graph(
                     seen.add(t.qualified_name)
 
         elif pattern == "inheritors_of":
+            bound_children: set[str] = set()
             for e in store.iter_edges_by_target(qn):
                 if e.kind in ("INHERITS", "IMPLEMENTS"):
                     child = store.get_node(e.source_qualified)
                     if child:
+                        bound_children.add(child.qualified_name)
                         add_result(node_to_dict(child), e)
             # Fallback: INHERITS/IMPLEMENTS edges store unqualified base names
             # (e.g. "Animal") while qn is fully qualified
             # (e.g. "sample.dart::Animal"). Search by plain name too. See: #87
-            if total_results == 0 and node:
+            # Java and Scala edges name the class node where the file says
+            # which class is meant; the ones left bare beside those are
+            # subtypes nothing ties to this class, so they carry the caveat.
+            if node and (not bound_children or node.language in ("java", "scala")):
                 # Ambiguity is measured on the indexed name alone: several
                 # declarations answer to this bare base name. Which one it
                 # binds to is #943's work — file namespaces and imports cannot
@@ -2750,9 +2755,9 @@ def query_graph(
                         node.name, kind=kind, language=node.language or None,
                     ):
                         child = store.get_node(e.source_qualified)
-                        if child:
+                        if child and child.qualified_name not in bound_children:
                             child_result = node_to_dict(child)
-                            if ambiguous_base:
+                            if ambiguous_base or bound_children:
                                 child_result["inferred_by"] = "bare_name"
                             add_result(child_result, e)
 
