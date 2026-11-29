@@ -248,7 +248,10 @@ def test_hubs_after_an_edit_refuse_the_old_cursor(root):
 
 def _impact(root, **kw):
     kw.setdefault("changed_files", ["pkg0/m0.py"])
-    return get_impact_radius(repo_root=str(root), **kw)
+    reply = get_impact_radius(repo_root=str(root), **kw)
+    # stage_ms is timing metadata that differs on every call (round 10); the answer is the rest.
+    reply.pop("stage_ms", None)
+    return reply
 
 
 @pytest.mark.parametrize("detail", ["standard", "minimal", "compact"])

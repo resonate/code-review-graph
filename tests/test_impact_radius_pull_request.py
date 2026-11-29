@@ -61,4 +61,6 @@ def test_the_default_call_is_unchanged(pull_request):
     explicit = impact(pull_request, changed_files=["server.js"])
     again = impact(pull_request, changed_files=["server.js"], pr=None, head=None)
     assert explicit["status"] == "ok"
+    # stage_ms is timing metadata that differs on every call (round 10).
+    explicit.pop("stage_ms"), again.pop("stage_ms")
     assert explicit == again
