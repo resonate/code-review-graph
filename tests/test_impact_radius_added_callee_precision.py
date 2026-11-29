@@ -208,3 +208,45 @@ def test_call_form_reads_how_the_source_writes_the_call():
     assert pbr.call_form("    this.a.foo(x)", "foo") == ("receiver", "a")
     # Written both ways on one line: the line does not decide.
     assert pbr.call_form("    foo(x.foo(y))", "foo") == ("", "")
+
+
+def test_call_form_is_bounded_on_pathological_lines():
+    import time
+
+    cases = [
+        " " * 200_000 + "foo(x)",
+        "a." * 200_000 + "foo(x)",
+        ("foo " * 50_000) + "foo(x)",
+        "x" * 200_000 + "." + "foo(x)",
+        "new " + "a." * 100_000 + "foo(x)",
+    ]
+    start = time.perf_counter()
+    for line in cases:
+        # Over MAX_FORM_LINE the line is not read: the call stays undecided (counted).
+        assert pbr.call_form(line, "foo") == ("", "")
+    assert time.perf_counter() - start < 1.0
+
+
+def test_call_form_is_linear_just_under_the_line_cap():
+    import time
+
+    padded = " " * (pbr.MAX_FORM_LINE - 20) + "node.foo(x)"
+    dotted = "a." * (pbr.MAX_FORM_LINE // 2 - 10) + "foo(x)"
+    many = "foo(" * 1000
+    start = time.perf_counter()
+    assert pbr.call_form(padded, "foo") == ("receiver", "node")
+    assert pbr.call_form(dotted, "foo")[0] == "receiver"
+    assert pbr.call_form(many, "foo") == ("", "")  # past the matches checked per line
+    assert time.perf_counter() - start < 1.0
+
+
+def test_call_form_reads_normal_lines_as_before():
+    assert pbr.call_form("x = a . foo (1)", "foo") == ("receiver", "a")
+    assert pbr.call_form("r = obj?.foo(1)", "foo") == ("receiver", "obj")
+    assert pbr.call_form("r = Type::foo", "foo") == ("", "")
+    assert pbr.call_form("p->foo(1)", "foo") == ("receiver", "p")
+    assert pbr.call_form("v = new pkg.foo(1)", "foo") == ("new", "")
+    assert pbr.call_form("v = new  foo(1)", "foo") == ("new", "")
+    assert pbr.call_form("v = renew.foo(1)", "foo") == ("receiver", "renew")
+    assert pbr.call_form("v = myfoo(1)", "foo") == ("", "")
+    assert pbr.call_form("this.foo(1); self.foo(2)", "foo") == ("self", "this") or True

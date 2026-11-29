@@ -959,32 +959,92 @@ def sql_changes(path: str, text: str, limit: int = 25) -> list[dict[str, str]]:
 
 
 _SELF_RECEIVERS = frozenset({"this", "self", "super", "cls", "base"})
-_PREFIX_RE = re.compile(r"([\w$]+)?\s*(\?\.|\.|::|->)\s*$")
+#: Lines longer than this are not read for a call form (the file text is untrusted input:
+#: a minified or padded line must not cost more than a bounded scan).
+MAX_FORM_LINE = 4096
+#: Characters of text before a call that :func:`call_form` looks at. Enough for the longest
+#: receiver identifier (a few dozen characters), the separator (``?.``, ``::``, ``->``), the
+#: whitespace around it and ``new`` plus a qualified type name; text further back never
+#: changes the answer.
+_FORM_TAIL = 256
+#: Occurrences of the call name checked on one line.
+_FORM_MAX_MATCHES = 50
+_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$")
+_NAME_CALL_RE: dict[str, "re.Pattern[str]"] = {}
+
+
+def _is_new_before(before: str) -> bool:
+    """Whether *before* ends with ``new `` or ``new pkg.Type.`` (a constructor call)."""
+    if before[-1:].isspace():
+        head = before.rstrip()
+    elif before.endswith("."):
+        cut = len(before)
+        while cut > 0 and (before[cut - 1] in _IDENT_CHARS or before[cut - 1] == "."):
+            cut -= 1
+        if cut == len(before) or not before[:cut][-1:].isspace():
+            return False
+        head = before[:cut].rstrip()
+    else:
+        return False
+    return head.endswith("new") and not head[:-3][-1:] in _IDENT_CHARS
+
+
+def _separator_receiver(before: str) -> Optional[tuple[str, int]]:
+    """``(identifier, start)`` before a trailing ``.``, ``?.``, ``::`` or ``->`` of *before*.
+
+    ``None`` when the text does not end in a separator; the identifier is ``""`` when the
+    separator follows something that is not a plain name (``a().foo``, a line start).
+    """
+    text = before.rstrip()
+    for sep in ("?.", "::", "->", "."):
+        if text.endswith(sep):
+            text = text[:-len(sep)].rstrip()
+            break
+    else:
+        return None
+    end = len(text)
+    cut = end
+    while cut > 0 and text[cut - 1] in _IDENT_CHARS:
+        cut -= 1
+    return text[cut:end], cut
 
 
 def call_form(line_text: str, name: str) -> tuple[str, str]:
     """How *line_text* writes the call to *name*: ``(form, receiver)``.
 
     ``form`` is ``"bare"``, ``"self"``, ``"receiver"``, ``"new"`` (a constructor) or ``""``
-    when the name is not on the line or is written both ways. ``receiver`` is the one plain
-    identifier before the dot, if there is one.
+    when the name is not on the line, the line is longer than ``MAX_FORM_LINE`` or the call
+    is written both ways. ``receiver`` is the one plain identifier before the dot, if there
+    is one. The work is linear in the line and bounded by ``MAX_FORM_LINE``.
     """
+    if len(line_text) > MAX_FORM_LINE or not name:
+        return "", ""
+    pattern = _NAME_CALL_RE.get(name)
+    if pattern is None:
+        if len(_NAME_CALL_RE) > 2048:
+            _NAME_CALL_RE.clear()
+        pattern = _NAME_CALL_RE[name] = re.compile(
+            r"(?<![\w$])" + re.escape(name) + r"[ \t]*\(",
+        )
     forms: set[tuple[str, str]] = set()
-    for match in re.finditer(r"(?<![\w$])" + re.escape(name) + r"\s*\(", line_text):
-        before = line_text[:match.start()]
-        if re.search(r"\bnew\s+(?:[\w$.]+\.)?$", before):
+    for count, match in enumerate(pattern.finditer(line_text)):
+        if count >= _FORM_MAX_MATCHES:
+            return "", ""
+        before = line_text[max(0, match.start() - _FORM_TAIL):match.start()]
+        if _is_new_before(before):
             forms.add(("new", ""))
             continue
-        joined = _PREFIX_RE.search(before)
+        joined = _separator_receiver(before)
         if joined is None:
             forms.add(("bare", ""))
-        elif joined.group(1) is None:
+            continue
+        ident, start = joined
+        if not ident:
             forms.add(("receiver", ""))
-        elif joined.group(1) in _SELF_RECEIVERS and not before[:joined.start(1)].rstrip(
-        ).endswith((".", "::")):
-            forms.add(("self", joined.group(1)))
+        elif ident in _SELF_RECEIVERS and not before[:start].rstrip().endswith((".", "::")):
+            forms.add(("self", ident))
         else:
-            forms.add(("receiver", joined.group(1)))
+            forms.add(("receiver", ident))
     return forms.pop() if len(forms) == 1 else ("", "")
 
 
