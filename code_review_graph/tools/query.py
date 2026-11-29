@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import re
+import sqlite3
+import subprocess
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -18,6 +20,7 @@ from ..aws_sdk_links import merge_resolved_names
 from ..config_keys import normalize_spring_config_key
 from ..config_values import config_value_fields
 from ..constants import (
+    GIT_TIMEOUT,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_TYPE_ONLY,
     IMPORT_SCOPE_KEY,
@@ -28,7 +31,7 @@ from ..constants import (
 from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..embeddings import EmbeddingStore
-from ..errors import ChangeDiscoveryError
+from ..errors import ChangeDiscoveryError, GraphStoreError
 from ..graph import (
     IMPACT_RESOLUTIONS,
     QUERY_RESOLUTIONS,
@@ -53,7 +56,13 @@ from ..incremental import (
     path_within_repo,
 )
 from ..paging import CursorError, Page, make_scope, paginate, shown_range
-from ..parser import is_test_file, normalize_file_path, repo_relative_path
+from ..parser import (
+    EXTENSION_TO_LANGUAGE,
+    is_dockerfile_name,
+    is_test_file,
+    normalize_file_path,
+    repo_relative_path,
+)
 from ..search import hybrid_search
 from ..uncertainty import (
     empty_impact_confidence,
@@ -66,7 +75,9 @@ from ._common import (
     _bounded,
     _error_response,
     _get_store,
+    _graph_has_file_under_root,
     _resolve_graph_file_paths,
+    _resolve_root,
     _unmatched_file_warning,
     _validate_positive_int,
 )
@@ -76,6 +87,7 @@ from .query_extras import (
     AUTO_RESOLVE_PATTERNS,
     ENDPOINT_DIRECTIONS,
     endpoint_label,
+    is_exact_match,
     java_class_importers,
     match_route_endpoints,
     query_endpoints,
@@ -205,8 +217,31 @@ _NOT_FOUND_HINT = (
 )
 
 
+def _ambiguity_reason(
+    candidates: list[GraphNode], target: str, pattern: str, strict: bool,
+    file_hint: str | None,
+) -> str:
+    """Why no candidate was chosen, so "ambiguous" is never a bare verdict."""
+    name = _sanitize_name(target)
+    exact = sum(1 for candidate in candidates if is_exact_match(candidate, target))
+    if not exact:
+        return (
+            f"no node is named exactly '{name}'; the candidates only contain it, and a "
+            "partial match is never picked for you"
+        )
+    reason = f"{exact} node(s) are named exactly '{name}'"
+    if strict and pattern in AUTO_RESOLVE_PATTERNS:
+        reason += "; strict=true returns the candidates instead of the best match"
+    elif pattern not in AUTO_RESOLVE_PATTERNS:
+        reason += f"; {pattern} does not pick a best match"
+    if file_hint:
+        reason += f"; file_hint '{_sanitize_name(file_hint)}' did not leave exactly one"
+    return reason
+
+
 def _ambiguous_callers_summary(
     target: str, candidate_count: int, counts: dict[str, int], ranked: list[dict[str, Any]],
+    reason: str = "",
 ) -> str:
     """One sentence that cannot be read as "no callers" when the name is shared."""
     shown = ", ".join(
@@ -216,7 +251,8 @@ def _ambiguous_callers_summary(
     )
     return (
         f"AMBIGUOUS, not 'no callers': '{_sanitize_name(target)}' matches {candidate_count} "
-        f"node(s) and no rows are returned until one is chosen. Direct callers per candidate: "
+        f"node(s){f' ({reason})' if reason else ''} and no rows are returned until one is "
+        "chosen. Direct callers per candidate: "
         f"{shown}{' ...' if len(ranked) > 5 else ''}. Re-run with a qualified_name from "
         "candidates (or file_hint)."
     )
@@ -513,6 +549,40 @@ def _exact_name_candidates(
     if real:
         return real, len(exact) - len(real)
     return exact, 0
+
+
+def _names_target(node: GraphNode, target: str) -> bool:
+    """Whether a full-text hit for *target* is the thing *target* names.
+
+    True for the node's own name or qualified name, and for a path written by its tail
+    (``ship/main.tf`` names ``.../modules/ship/main.tf``). False for everything else the
+    full-text index returns: it stems words and also covers signatures and docstrings,
+    so a name the graph does not hold (``Serializable``) comes back as the one function
+    whose docstring mentions it, and ``Left`` as ``nullSafeLeftLookup``. That node is
+    another symbol; answering from it turns "not indexed" into "indexed, no inheritors".
+    """
+    if node.name == target or node.qualified_name == target:
+        return True
+    tail = normalize_file_path(target).lstrip("/")
+    for path in (node.qualified_name, node.file_path if node.kind == "File" else ""):
+        if tail and path.endswith(f"/{tail}"):
+            return True
+    return False
+
+
+def _sole_fuzzy_match(
+    store: GraphStore, target: str, limit: int,
+) -> tuple[list[GraphNode], list[GraphNode]]:
+    """Full-text candidates for a name no node has, and the near miss to offer instead.
+
+    Several partial matches are a list to choose from, as before. A single one used to
+    be taken as the target; it is now only answered from when it is what the target
+    names (:func:`_names_target`), and otherwise returned second, as a hint.
+    """
+    found = store.search_nodes(target, limit=limit)
+    if len(found) == 1 and not _names_target(found[0], target):
+        return [], found
+    return found, []
 
 
 def _selectable_qualified_name(node: GraphNode, root: Path) -> str:
@@ -1072,7 +1142,8 @@ def _route_endpoint_candidates(
         )
         if tail:
             return tail, store.count_nodes_by_qualified_tail(name)
-    return store.search_nodes(name, limit=20), store.count_search_nodes(name)
+    named, _closest = _sole_fuzzy_match(store, name, 20)
+    return named, store.count_search_nodes(name) if named else 0
 
 
 def _unresolved_route_endpoint(
@@ -1572,6 +1643,15 @@ def get_impact_radius(
                 unresolved_call_sites,
                 cursor=cursor, scope=scope, stamp=stamp,
             )
+            # The file projection used to drop the two facts a reader acts on first:
+            # the risk band and how many nodes the change itself touches.
+            compact_total = result["total_impacted"]
+            compact_response["risk"] = (
+                "unknown" if not abs_files else
+                "high" if compact_total > 20 else
+                "medium" if compact_total > 5 else "low"
+            )
+            compact_response["changed_node_count"] = len(result["changed_nodes"])
             if not result["impacted_nodes"]:
                 language = next(
                     (n.language for n in result["changed_nodes"] if n.language), None,
@@ -1894,7 +1974,8 @@ def query_graph(
             leaves none or several keeps the "ambiguous" answer.
         direction: For endpoints, ``inbound``, ``outbound`` or ``simulator`` (omit for all).
             The direction is derived at query time; the reply's ``direction_signal`` says how.
-        strict: For handlers_of and references_to, keep the "ambiguous" answer (candidates, no
+        strict: For callers_of, handlers_of and references_to (the patterns that answer with
+            a best match; the others ignore it), keep the "ambiguous" answer (candidates, no
             rows) when a name matches several nodes. By default the best match answers, with
             ``ambiguous: true``, ``resolved_to`` and one-line ``alternatives``.
         routing_key: For publishers_of and listeners_of on an AMQP exchange
@@ -2121,6 +2202,8 @@ def query_graph(
         same_name_tests = 0
         route_endpoints: list[GraphNode] = []
         ambiguity: dict[str, Any] = {}
+        # Nodes whose longer name contains an unmatched target: a hint, never the answer.
+        closest_nodes: list[GraphNode] = []
         java_importers: dict[str, Any] = {}
         raw_config_target = pattern == "consumers_of" and "::" not in target
         external_target = _is_external_target(pattern, target)
@@ -2187,9 +2270,11 @@ def query_graph(
                     exact_candidates, same_name_tests = _exact_name_candidates(
                         store, root, target,
                     )
-                    candidates = exact_candidates or store.search_nodes(
-                        target, limit=_MAX_BARE_TARGET_CANDIDATES,
-                    )
+                    candidates = exact_candidates
+                    if not candidates:
+                        candidates, closest_nodes = _sole_fuzzy_match(
+                            store, target, _MAX_BARE_TARGET_CANDIDATES,
+                        )
                 if (
                     pattern in ("inheritors_of", "publishers_of", "listeners_of")
                     and "::" not in target
@@ -2256,6 +2341,9 @@ def query_graph(
                     ranked = (
                         [] if node else _rank_disambiguation_candidates(candidates, target, root)
                     )
+                    why_ambiguous = "" if node else _ambiguity_reason(
+                        candidates, target, pattern, strict, file_hint,
+                    )
                     if node is None and minimal:
                         # Names only, once: the agent needs one of these to
                         # re-run the query, not a full row for each.
@@ -2273,10 +2361,11 @@ def query_graph(
                             counts = _direct_caller_counts(store, candidates)
                             caller_fields["total_direct_callers"] = sum(counts.values())
                             summary_text = _ambiguous_callers_summary(
-                                target, candidate_count, counts, ranked,
+                                target, candidate_count, counts, ranked, why_ambiguous,
                             )
                         return {
                             "status": "ambiguous",
+                            "ambiguous_because": why_ambiguous,
                             "summary": summary_text,
                             **caller_fields,
                             "candidates": shortlist,
@@ -2306,10 +2395,11 @@ def query_graph(
                                 )
                             caller_fields["total_direct_callers"] = sum(counts.values())
                             summary_text = _ambiguous_callers_summary(
-                                target, candidate_count, counts, ranked,
+                                target, candidate_count, counts, ranked, why_ambiguous,
                             )
                         return {
                             "status": "ambiguous",
+                            "ambiguous_because": why_ambiguous,
                             "summary": summary_text,
                             **caller_fields,
                             # Preserve the established key while adding the clearer
@@ -2349,6 +2439,14 @@ def query_graph(
                 "summary": f"No node found matching '{target}'.",
                 "hint": _NOT_FOUND_HINT,
             }
+            if closest_nodes:
+                unresolved["closest"] = [
+                    _sanitize_name(_selectable_qualified_name(close, root))
+                    for close in closest_nodes
+                ]
+                unresolved["summary"] += (
+                    " No node has that name; 'closest' is the one node whose text mentions it."
+                )
             unresolved_note = empty_query_confidence(store, root, pattern, target, None)
             if unresolved_note:
                 unresolved["confidence"] = unresolved_note
@@ -3194,6 +3292,57 @@ def query_graph(
         store.close()
 
 
+def _has_stored_embeddings(db_path: Path) -> bool:
+    """Whether the graph file holds at least one vector, asked without writing to it.
+
+    ``True`` also when the question cannot be answered (no file yet, an unreadable one),
+    so the caller keeps the writable open it always made.
+    """
+    try:
+        if not db_path.is_file():
+            return True
+        sidecar = any(
+            db_path.with_name(db_path.name + suffix).exists() for suffix in ("-wal", "-shm")
+        )
+        uri = f"{db_path.resolve().as_uri()}?mode=ro" + ("" if sidecar else "&immutable=1")
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        try:
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'embeddings'",
+            ).fetchone() is None:
+                return False
+            return conn.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return True
+
+
+def _open_search_store(repo_root: str | None) -> tuple[GraphStore, Path]:
+    """Open the graph for a search: read-only when it holds no vector to read.
+
+    The same checks as ``_get_store``. A graph a read-only open cannot serve (an older
+    schema, which needs a migration) is opened the usual, writable way.
+    """
+    from ..incremental import assert_graph_serves_root
+
+    root = _resolve_root(repo_root)
+    probe_path = get_db_path(root, read_only=True)
+    if _has_stored_embeddings(probe_path):
+        return _get_store(repo_root)
+    try:
+        store = GraphStore(probe_path, read_only=True)
+    except GraphStoreError:
+        return _get_store(repo_root)
+    try:
+        if not _graph_has_file_under_root(store, root):
+            assert_graph_serves_root(root, store)
+    except BaseException:
+        store.close()
+        raise
+    return store, root
+
+
 # ---------------------------------------------------------------------------
 # Tool 5: semantic_search_nodes
 # ---------------------------------------------------------------------------
@@ -3427,7 +3576,11 @@ def semantic_search_nodes(
     )
     window = shown_limit * _SEARCH_WINDOW_FACTOR
 
-    store, root = _get_store(repo_root)
+    # A writable open lets the vector side create its table, which moves the graph's
+    # file state and so drops every cache keyed on it. With no vector stored there is
+    # nothing for it to read: open read-only, and the search is the keyword one it
+    # would have been.
+    store, root = _open_search_store(repo_root)
     try:
         mode_out: list[str] = []
         ranked = hybrid_search(
@@ -3557,6 +3710,66 @@ def semantic_search_nodes(
 # ---------------------------------------------------------------------------
 
 
+_MAX_EXTENSIONS_SEEN = 10
+
+
+def _empty_graph_reason(root: Path, last_updated: str | None) -> dict[str, Any] | None:
+    """Why a graph holds 0 files, from the files Git tracks, or ``None`` when Git cannot say.
+
+    "0 files" reads as a broken index. Most often the repository simply holds no file of
+    a type the parser reads (data, documents, binaries): say so and list the extensions
+    seen. When it does hold such files, say how many, since then the graph is what is
+    missing. One ``git ls-files``; nothing is read or written.
+    """
+    try:
+        listed = subprocess.run(  # nosec B603 B607 - fixed argv, no shell
+            ["git", "ls-files", "-z", "--", "."], capture_output=True, cwd=str(root),
+            timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed.returncode != 0:
+        return None
+    files = [os.fsdecode(record) for record in listed.stdout.split(b"\0") if record]
+    seen: dict[str, int] = {}
+    parsed = 0
+    parsed_seen: dict[str, int] = {}
+    for name in files:
+        suffix = Path(name).suffix.lower() or "(no extension)"
+        seen[suffix] = seen.get(suffix, 0) + 1
+        if suffix in EXTENSION_TO_LANGUAGE or is_dockerfile_name(Path(name).name):
+            parsed += 1
+            parsed_seen[suffix] = parsed_seen.get(suffix, 0) + 1
+
+    def top(counts: dict[str, int]) -> dict[str, int]:
+        ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return {_sanitize_name(key): count for key, count in ranked[:_MAX_EXTENSIONS_SEEN]}
+
+    def spelled(counts: dict[str, int]) -> str:
+        shown = ", ".join(f"{key} {count}" for key, count in top(counts).items())
+        more = len(counts) - min(len(counts), _MAX_EXTENSIONS_SEEN)
+        return shown + (f" (+{more} more)" if more else "")
+
+    out: dict[str, Any] = {"tracked_files": len(files), "extensions_seen": top(seen)}
+    if not files:
+        out["empty_reason"] = "Git tracks no file under this root, so there is nothing to index"
+    elif not parsed:
+        out["empty_reason"] = (
+            f"none of the {len(files)} tracked file(s) is of a type the parser reads "
+            f"(extensions seen: {spelled(seen)}), so an empty graph is the correct result"
+        )
+    else:
+        state = (
+            "the graph has never been built" if not last_updated
+            else "the last build indexed none of them (ignore rules, or a failed build)"
+        )
+        out["empty_reason"] = (
+            f"{parsed} of {len(files)} tracked file(s) are of a parsed type "
+            f"({spelled(parsed_seen)}) but {state}; run `code-review-graph build`"
+        )
+    return out
+
+
 def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
     """Get aggregate statistics about the knowledge graph.
 
@@ -3610,8 +3823,13 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
         finally:
             emb_store.close()
 
+        empty = _empty_graph_reason(root, stats.last_updated) if not stats.files_count else None
+        if empty:
+            summary_parts.insert(2, f"  Why 0 files: {empty['empty_reason']}")
+
         return {
             "status": "ok",
+            **(empty or {}),
             "summary": "\n".join(summary_parts),
             "total_nodes": stats.total_nodes,
             "total_edges": stats.total_edges,

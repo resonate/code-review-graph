@@ -103,6 +103,8 @@ def _run_pr(root: Path) -> str:
     result = pr_blast_radius_func(
         repo_root=str(root), head="pr", base="main", include_external=False, files_limit=200,
     )
+    # Wall-clock timings differ between two runs of the same answer.
+    result.pop("stage_ms", None)
     return json.dumps(result, sort_keys=True, default=str)
 
 
