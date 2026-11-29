@@ -381,7 +381,9 @@ def test_two_overloads_of_one_arity_stay_ambiguous(tmp_path):
             "package p;\n\n"
             "public class Sender {\n"
             "    public void send(String a) {}\n"
-            "    public void send(int a) {}\n"
+            # Round 14: ``send(int)`` would now be ruled out by the String argument,
+            # so the second overload takes a supertype that fits it too.
+            "    public void send(Object a) {}\n"
             "}\n"
         ),
         "src/p/User.java": (
@@ -558,7 +560,8 @@ def test_adding_a_same_arity_overload_unbinds_the_call_as_a_rebuild_would(tmp_pa
         widened = OVERLOADED.replace(
             "    public void send(String a, int b, long c) {}\n",
             "    public void send(String a, int b, long c) {}\n"
-            "    public void send(Long a, int b) {}\n",
+            # Round 14: ``Long`` would be ruled out by a ``String`` argument.
+            "    public void send(Object a, int b) {}\n",
         )
         _write(root, {"src/p/Sender.java": widened})
         _parse_into(store, root, "src/p/Sender.java")

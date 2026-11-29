@@ -56,7 +56,7 @@ from .constants import (
 )
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
-from .java_calls import OverloadChooser
+from .java_calls import OverloadChooser, self_call_impossible
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -2164,11 +2164,17 @@ class GraphStore:
             ]
             if len(starting_targets) == 1:
                 target = starting_targets[0]
-        elif edge.source == edge.target and any(
-            source == qualified for _, _, qualified in target_candidates
+        elif (
+            edge.source == edge.target
+            and not edge.file_path.endswith(".java")
+            and any(source == qualified for _, _, qualified in target_candidates)
         ):
             # A recursive call inside a collided definition resolves to that
-            # definition, the one whose lines hold the call.
+            # definition, the one whose lines hold the call. Not in Java: the
+            # collided definitions there are overloads, and ``get(id)`` calling
+            # ``get(id, false)`` reads the same as recursion at parse time. Such
+            # a call falls through to the ambiguous branch below, and the settle
+            # pass picks the overload by argument count (round 14).
             target = source
         elif target_candidates and edge.kind in _COLLISION_CALL_KINDS:
             # Nothing at the call says which definition it means, and the
@@ -3295,11 +3301,16 @@ class GraphStore:
         call itself.
         """
         receiver = edge_extra.get("receiver")
+        # ``new Gson().fromJson(...)`` has no receiver name, only the marker
+        # that the receiver is an expression (round 14).
+        other_object = (
+            isinstance(receiver, str)
+            and receiver not in _SELF_RECEIVERS
+            and receiver not in _SUPER_RECEIVERS
+        ) or (not receiver and edge_extra.get("receiver_form") == "expression")
         if (
             not caller_class
-            or not isinstance(receiver, str)
-            or receiver in _SELF_RECEIVERS
-            or receiver in _SUPER_RECEIVERS
+            or not other_object
             or caller_language not in _TYPED_RECEIVER_LANGUAGES
             or "receiver_binding" in edge_extra
             or "receiver_type" in edge_extra
@@ -4376,6 +4387,17 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+            if (
+                kind == "CALLS"
+                and endpoint == "target_qualified"
+                and caller_language == "java"
+                and supported == [caller]
+                and self_call_impossible(conn, caller, edge_extra)
+            ):
+                # The call passes a different number of arguments than the
+                # caller takes (an inherited overload), or is a method
+                # reference: not a recursive call (round 14).
+                supported = []
             by_arity = False
             if len(supported) > 1 and kind == "CALLS" and endpoint == "target_qualified":
                 chosen_overload = overloads.choose(edge_extra, supported)

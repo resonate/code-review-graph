@@ -9009,7 +9009,7 @@ class CodeParser:
                         extra=edge.extra,
                     )
             resolved.append(edge)
-        return resolved
+        return _java_calls.unbind_impossible_self_calls(nodes, resolved, self._node_qualified)
 
     def _resolve_julia_call_targets(
         self,
@@ -9158,6 +9158,8 @@ class CodeParser:
         """
         if language not in self._TYPED_CALL_LANGUAGES:
             return {}
+        if language == "java":
+            _java_calls.reset_scope_cache()
 
         class_types = set(self._class_types.get(language, []))
         function_types = set(self._function_types.get(language, []))
@@ -19830,6 +19832,14 @@ class CodeParser:
                 ):
                     # The same, for a Java test, where a wrong match is a false
                     # claim of coverage. Production calls keep their old path.
+                    call_extra["receiver_form"] = "expression"
+                elif (
+                    method_name
+                    and language == "java"
+                    and _java_calls.foreign_receiver_same_name(child, enclosing_func)
+                ):
+                    # ``new Gson().fromJson(...)`` inside ``fromJson``: another
+                    # object's method, never the enclosing method (round 14).
                     call_extra["receiver_form"] = "expression"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"

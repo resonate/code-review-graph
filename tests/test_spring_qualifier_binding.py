@@ -317,6 +317,7 @@ def test_single_implementation_rule_is_unchanged(tmp_path: Path) -> None:
     assert extra == {
         "receiver": "orderMgr",
         "argc": 1,  # round 12: the call's argument count is now recorded
+        "arg_types": ["int"],  # round 14: a literal argument's declared type
         "receiver_resolution": "typed_receiver",
         "receiver_type": "OrderMgr",
         "spring_resolved": True,

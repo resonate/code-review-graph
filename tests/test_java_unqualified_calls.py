@@ -166,7 +166,8 @@ def test_overloaded_ancestor_method_is_ambiguous_not_bound(tmp_path):
             "package base;\n\n"
             "public abstract class Base {\n"
             "    protected void send(String a) {}\n"
-            "    protected void send(int a) {}\n"
+            # Round 14: an ``int`` overload is ruled out by the String argument.
+            "    protected void send(Object a) {}\n"
             "}\n"
         ),
         "src/web/Leaf.java": (
