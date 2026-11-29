@@ -55,6 +55,7 @@ from ..impact_units import (
     WORKFLOW_USERS_KEY,
     extend_with_module_units,
     extend_with_workflow_users,
+    module_link_files,
     module_unit_sentence,
     uses_path_of,
     workflow_users_in_registry,
@@ -80,6 +81,12 @@ from ..uncertainty import (
     empty_query_confidence,
     empty_search_confidence,
     guessed_calls_confidence,
+)
+from ..vector_read import (
+    ReadOnlyEmbeddingStore,
+    reading_vectors_only,
+    vector_table_ready,
+    vectors_readable_as_stored,
 )
 from ._common import (
     _BUILTIN_CALL_NAMES,
@@ -1619,6 +1626,57 @@ def _attach_impact_units(
         )[:300]
 
 
+def impact_unit_fields(
+    store: GraphStore, root: Path, abs_files: list[str], max_depth: int = 2,
+) -> tuple[dict[str, Any], str]:
+    """What ``get_impact_radius_tool`` adds for *abs_files* beyond the edge traversal.
+
+    For the tools that report a change without running that traversal
+    (``pr_blast_radius_tool``, ``detect_changes_tool``): a changed ``.tf`` file of a module
+    folder that is used through another of its files, and a changed GitHub Actions workflow
+    or action, have dependents their own walk never reaches. Returns the reply fields
+    (``terraform_module_units``, ``workflow_users``, and ``impact_risk``: the ``risk`` band
+    ``get_impact_radius_tool`` gives the same files at this depth) and the summary lines
+    that go with them; ``({}, "")`` when no changed file is of either kind, in which case
+    nothing is traversed.
+    """
+    workflow_targets = _workflow_targets(abs_files, root)
+    try:
+        module_links = module_link_files(store, abs_files)
+    except sqlite3.Error:
+        logger.debug("Could not read Terraform module folders", exc_info=True)
+        module_links = {}
+    if not workflow_targets and not module_links:
+        return {}, ""
+    found = store.get_impact_radius(abs_files, max_depth=max_depth, max_nodes=MAX_IMPACT_NODES)
+    found = extend_with_module_units(
+        store, found, abs_files, max_depth, MAX_IMPACT_NODES, RESOLUTION_ALL,
+    )
+    if workflow_targets:
+        found = extend_with_workflow_users(
+            store, found, workflow_targets, {root.name}, MAX_IMPACT_NODES,
+        )
+    workflow_users = _workflow_users(root, workflow_targets, found)
+    fields: dict[str, Any] = {"summary": ""}
+    _attach_impact_units(fields, found, root, workflow_users)
+    del fields["summary"]
+    if not fields:
+        return {}, ""
+    lines: list[str] = []
+    units = fields.get(MODULE_UNITS_KEY)
+    if units:
+        lines.append(
+            f"  - Terraform module users: {sum(u['dependents_added'] for u in units)} node(s) "
+            f"in {sum(u['files_added'] for u in units)} file(s) depend on the module folder "
+            "of a changed file through another file of that folder (terraform_module_units)"
+        )
+    note = (workflow_users or {}).get("note")
+    if note:
+        lines.append("  - Workflow users: " + note)
+    fields["impact_risk"] = _impact_risk(abs_files, found["total_impacted"], workflow_users)
+    return fields, "\n".join(lines)
+
+
 @scoped
 def get_impact_radius(
     changed_files: list[str] | None = None,
@@ -1847,11 +1905,7 @@ def get_impact_radius(
             # The file projection used to drop the two facts a reader acts on first:
             # the risk band and how many nodes the change itself touches.
             compact_total = result["total_impacted"]
-            compact_response["risk"] = (
-                "unknown" if not abs_files else
-                "high" if compact_total > 20 else
-                "medium" if compact_total > 5 else "low"
-            )
+            compact_response["risk"] = _impact_risk(abs_files, compact_total, workflow_users)
             compact_response["changed_node_count"] = len(result["changed_nodes"])
             if not result["impacted_nodes"]:
                 language = next(
@@ -3564,7 +3618,7 @@ def _has_stored_embeddings(db_path: Path) -> bool:
 
 
 def _open_search_store(repo_root: str | None) -> tuple[GraphStore, Path]:
-    """Open the graph for a search: read-only when it holds no vector to read.
+    """Open the graph for a search: read-only unless the vector table needs a write.
 
     The same checks as ``_get_store``. A graph a read-only open cannot serve (an older
     schema, which needs a migration) is opened the usual, writable way.
@@ -3573,7 +3627,10 @@ def _open_search_store(repo_root: str | None) -> tuple[GraphStore, Path]:
 
     root = _resolve_root(repo_root)
     probe_path = get_db_path(root, read_only=True)
-    if _has_stored_embeddings(probe_path):
+    # Stored vectors in the current table shape are read through a read-only connection
+    # (``vector_read``); only a table that still needs its migration, or a file that cannot
+    # be probed, keeps the writable open.
+    if _has_stored_embeddings(probe_path) and not vectors_readable_as_stored(probe_path):
         return _get_store(repo_root)
     try:
         store = GraphStore(probe_path, read_only=True)
@@ -3821,17 +3878,19 @@ def semantic_search_nodes(
     )
     window = shown_limit * _SEARCH_WINDOW_FACTOR
 
-    # A writable open lets the vector side create its table, which moves the graph's
-    # file state and so drops every cache keyed on it. With no vector stored there is
-    # nothing for it to read: open read-only, and the search is the keyword one it
-    # would have been.
+    # A writable open lets the vector side create its table, and its close checkpoints
+    # frames left in the WAL: either moves the graph's file state and so drops every
+    # cache keyed on it. A search writes nothing, so open read-only: with no vector
+    # stored it is the keyword search it would have been, and stored vectors are read
+    # through a read-only connection (the query is embedded in memory).
     store, root = _open_search_store(repo_root)
     try:
         mode_out: list[str] = []
-        ranked = hybrid_search(
-            store, query, kind=kind, limit=window, context_files=context_files,
-            model=model, provider=provider, _out_mode=mode_out, repo_root=root,
-        )
+        with reading_vectors_only():
+            ranked = hybrid_search(
+                store, query, kind=kind, limit=window, context_files=context_files,
+                model=model, provider=provider, _out_mode=mode_out, repo_root=root,
+            )
         # The window decides the ranking (boosts reorder what it holds), and the
         # vector side can change without the graph changing, so the cursor is
         # tied to the window size and to the ranked order itself.
@@ -4024,7 +4083,14 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
     Returns:
         Total nodes, edges, breakdown by kind, languages, and last update time.
     """
-    store, root = _get_store(repo_root)
+    # Counting is a read. A writable open checkpoints frames left in the WAL when it
+    # closes, which moves the file state every cache is keyed on, so the graph is opened
+    # read-only whenever the vector table is already there to count. Without the table
+    # the writable open stays: it creates the (empty) table, as it always has.
+    if vector_table_ready(get_db_path(_resolve_root(repo_root), read_only=True)):
+        store, root = _open_search_store(repo_root)
+    else:
+        store, root = _get_store(repo_root)
     try:
         def compute() -> tuple[Any, dict[str, int]]:
             return store.get_stats(), store.count_calls_by_classification()
@@ -4056,7 +4122,10 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
         )
 
         # Add embedding info if available
-        emb_store = EmbeddingStore(get_db_path(root))
+        emb_store = (
+            ReadOnlyEmbeddingStore(store.db_path) if store.read_only
+            else EmbeddingStore(get_db_path(root))
+        )
         try:
             emb_count = emb_store.count()
             summary_parts.append("")

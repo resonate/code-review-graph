@@ -344,6 +344,8 @@ def pr_blast_radius_func(
         )
         result.update(base_info)
         result.update(_not_indexed_counts(store, root, loaded["found"]["files"]))
+        if not cursor:
+            _attach_unit_dependents(store, root, loaded["changes"], result)
         stage_ms["build_reply"] = int((time.perf_counter() - t_build) * 1000)
         return with_stage_ms(result)
     except pbr.PullRequestError as exc:
@@ -352,6 +354,38 @@ def pr_blast_radius_func(
         return _error_response(str(exc))
     finally:
         store.close()
+
+
+def _attach_unit_dependents(
+    store: Any, root: Path, changes: list[pbr.FileChange], result: dict[str, Any],
+) -> None:
+    """Add the dependents the symbol walk cannot reach, as ``get_impact_radius_tool`` does.
+
+    The walk starts from changed symbols and follows edges. The users of a Terraform module
+    are linked to one file of its folder only, and a ``uses:`` reference to a workflow or
+    action is a string, so a pull request that changes a module's variables file or a
+    reusable workflow read as reaching nothing. ``terraform_module_units``,
+    ``workflow_users`` and ``impact_risk`` report those dependents (see
+    ``impact_unit_fields``); they are absent when no changed file is of either kind.
+    """
+    from ..parser import normalize_file_path
+    from .query import impact_unit_fields
+
+    paths = list(dict.fromkeys(
+        path for change in changes for path in (change.path, change.old_path) if path
+    ))
+    try:
+        fields, lines = impact_unit_fields(
+            store, root, [normalize_file_path(root / path) for path in paths],
+        )
+    except Exception as exc:  # noqa: BLE001 - an extra; the report is still useful
+        logger.warning("Module and workflow dependents could not be read: %s", exc)
+        return
+    if not fields:
+        return
+    result.update(fields)
+    if lines:
+        result["summary"] += "\n" + lines
 
 
 def _not_indexed_counts(

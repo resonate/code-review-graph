@@ -1691,6 +1691,22 @@ def detect_changes_func(
             }
         if symbols_assumed:
             result["changed_symbols_assumed"] = True
+        if not later_page:
+            # Dependents no changed symbol leads to: the users of a Terraform module whose
+            # folder is linked through another file, and the users of a changed workflow.
+            # ``risk_score`` scores changed symbols and keeps its meaning; ``impact_risk``
+            # is the band ``get_impact_radius_tool`` gives these files.
+            from .query import impact_unit_fields
+
+            try:
+                unit_fields, unit_lines = impact_unit_fields(store, root, abs_files)
+            except Exception as exc:  # noqa: BLE001 - an extra; the review still answers
+                logger.warning("Module and workflow dependents could not be read: %s", exc)
+                unit_fields, unit_lines = {}, ""
+            if unit_fields:
+                result.update(unit_fields)
+                if unit_lines:
+                    result["summary"] += "\n" + unit_lines
         if pr_info is not None:
             result["pull_request"] = _pull_request_section(
                 pr_info, detail_level, rows_page, new_page,
