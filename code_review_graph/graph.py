@@ -57,6 +57,7 @@ from .constants import (
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
 from .java_calls import OverloadChooser, drop_wrong_arity_candidates, self_call_impossible
+from .java_synthesized import EXPRESSION_RECEIVER_KEY, SYNTHESIZED_KEY
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -3373,6 +3374,10 @@ class GraphStore:
         ``foo(...)`` call with no receiver to consult. That is the case the
         fallback exists for, and it is admitted unchanged.
         """
+        if (node.extra or {}).get(SYNTHESIZED_KEY):
+            # No bare-name guess reaches a compiler-written member (see
+            # ``_resolve_bare_endpoints``).
+            return False
         return cls._receiver_evidence_admits_candidate(
             edge_extra, node.qualified_name, node.file_path, node.parent_name,
         )
@@ -4251,6 +4256,12 @@ class GraphStore:
         bare_edges = conn.execute(select_sql, (kind,))
         inheritance = InheritanceIndex(conn, import_targets, raw_imports)
         overloads = OverloadChooser(conn, lambda: inheritance)
+        synthesized = {
+            row[0] for row in conn.execute(
+                "SELECT qualified_name FROM nodes WHERE extra LIKE ?",
+                (f'%"{SYNTHESIZED_KEY}"%',),
+            )
+        }
         # The function making the call: the edge's source for CALLS, and its
         # target for TESTED_BY, whose source is the callee.
         caller_column = (
@@ -4320,6 +4331,13 @@ class GraphStore:
                 # The receiver names a class, so only that class or the
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
+                if synthesized and edge_extra.get(EXPRESSION_RECEIVER_KEY):
+                    # ``rows.get(0).name()`` inside a record with a ``name``
+                    # component is a call on another object.
+                    supported = [
+                        qualified for qualified in supported
+                        if qualified not in synthesized
+                    ]
                 candidates = [(qualified, "") for qualified in supported]
                 ambiguity_supported: list[str] = []
             else:
@@ -4363,6 +4381,14 @@ class GraphStore:
                     # candidate to it.
                     or receiver_constant
                 ]
+                if synthesized:
+                    # A compiler-written member (a Lombok accessor, an enum's
+                    # ``valueOf``) shares its name with library methods far too
+                    # often: only a receiver that names its class reaches it.
+                    supported = [
+                        qualified for qualified in supported
+                        if qualified not in synthesized
+                    ]
                 if self._receiver_is_untyped(edge_extra, caller_language):
                     # ``v.map(...)`` calls ``map`` on whatever ``v`` is, and
                     # nothing says what that is. Sharing a file, or an
