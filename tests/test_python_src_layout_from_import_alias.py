@@ -88,5 +88,6 @@ def test_import_without_alias_keeps_its_old_behaviour(tmp_path) -> None:
         **_PKG,
         "svc/tests/test_e.py": "from pkg import mod\n\ndef test_e():\n    mod.run()\n",
     })
-    # Deliberately untouched: only the ``as`` forms read the src copy.
-    assert "mod.py::run" not in _calls(store, "test_e")
+    # The parser still reads the src copy for the ``as`` forms only. Round 16
+    # binds this call after the build, from the package the file imports.
+    assert _calls(store, "test_e") == {"mod.py::run"}
