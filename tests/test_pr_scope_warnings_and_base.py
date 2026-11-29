@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from code_review_graph.tools import query
 from code_review_graph.tools.pr_tools import pr_blast_radius_func
 from code_review_graph.tools.query import get_impact_radius
 
@@ -22,7 +23,10 @@ def impact(api, **args):
 
 
 @pytest.mark.parametrize("detail", ["minimal", "standard", "compact"])
-def test_unindexed_pr_files_are_flagged_in_every_detail_level(pull_request, detail):
+def test_unindexed_pr_files_are_flagged_in_every_detail_level(pull_request, detail, monkeypatch):
+    # Round 11: a pull request's added files are now read (``added_files``), so files the
+    # radius still cannot see are the ones past the read cap. A cap of 0 leaves them unread.
+    monkeypatch.setattr(query, "MAX_ADDED_FILES_RESOLVED", 0)
     result = impact(pull_request, head="pr", base="main", detail_level=detail)
     assert result["status"] == "ok"
     assert result["files_not_indexed"] >= 1
@@ -31,7 +35,8 @@ def test_unindexed_pr_files_are_flagged_in_every_detail_level(pull_request, deta
     assert "pr_blast_radius_tool" in result["hint"]
 
 
-def test_the_warning_samples_only_the_first_few_paths(pull_request):
+def test_the_warning_samples_only_the_first_few_paths(pull_request, monkeypatch):
+    monkeypatch.setattr(query, "MAX_ADDED_FILES_RESOLVED", 0)  # round 11: leave added files unread
     for i in range(8):
         git(pull_request, "checkout", "-q", "pr")
         write(pull_request, f"extra{i}.js", "const a = 1;\n")
