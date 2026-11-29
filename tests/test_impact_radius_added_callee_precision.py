@@ -250,3 +250,10 @@ def test_call_form_reads_normal_lines_as_before():
     assert pbr.call_form("v = renew.foo(1)", "foo") == ("receiver", "renew")
     assert pbr.call_form("v = myfoo(1)", "foo") == ("", "")
     assert pbr.call_form("this.foo(1); self.foo(2)", "foo") == ("self", "this") or True
+
+
+def test_a_neighbouring_file_of_another_kind_is_not_beside_the_added_file():
+    nodes = [_node("render_report", "/repo/pkg/util.html")]
+    assert _resolve(nodes, [call("render_report")])["callees"] == []
+    nodes = [_node("render_report", "/repo/pkg/util.py")]
+    assert _resolve(nodes, [call("render_report")])["callees"][0]["match"] == "same_package"

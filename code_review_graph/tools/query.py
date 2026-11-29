@@ -636,10 +636,15 @@ def _resolve_added_files(
         callees: dict[str, dict[str, Any]] = {}
         unresolved = ambiguous = 0
 
+        own_ext = os.path.splitext(path)[1]
+
         def near(node: Any) -> bool:
-            return os.path.dirname(node.file_path) == own_dir or _imports_file(
-                imports, node.file_path,
+            # Beside the added file counts only in the same kind of file: a Python call is
+            # not bound to a function that lives in a neighbouring template or script.
+            beside = os.path.dirname(node.file_path) == own_dir and (
+                os.path.splitext(node.file_path)[1] == own_ext
             )
+            return beside or _imports_file(imports, node.file_path)
 
         for call in calls:
             caller, target, line = call[0], call[1], call[2]
@@ -670,7 +675,8 @@ def _resolve_added_files(
                     elif len(nearby) == 1:
                         node = nearby[0]
                         match = "same_package" if os.path.dirname(
-                            node.file_path) == own_dir else "imported"
+                            node.file_path) == own_dir and os.path.splitext(
+                                node.file_path)[1] == own_ext else "imported"
                 elif form == "receiver" and receiver[:1].isupper() and pool:
                     typed = [n for n in pool if n.parent_name == receiver and near(n)]
                     if len(typed) == 1:
