@@ -625,12 +625,29 @@ def get_review_context(
             detail_level=detail_level, files=len(changed_files), depth=max_depth,
         )
         impact = store.get_impact_radius(graph_files, max_depth=max_depth)
+        # Dependents no edge leads to: the users of a Terraform module folder that is linked
+        # through another of its files, and the users of a changed workflow or action. They
+        # join the impacted nodes and files, and the risk is the band
+        # ``get_impact_radius_tool`` gives these files (users in other repos count).
+        from .query import extend_impact_with_units
+
+        unit_fields: dict[str, Any] = {}
+        unit_lines = ""
+        try:
+            extended, unit_fields, unit_lines = extend_impact_with_units(
+                store, root, graph_files, impact, max_depth,
+            )
+            if extended is not None:
+                impact = extended
+        except Exception as exc:  # noqa: BLE001 - an extra; the review still answers
+            logger.warning("Module and workflow dependents could not be read: %s", exc)
         impacted_count = impact.get("total_impacted", len(impact["impacted_nodes"]))
-        risk = (
+        risk = unit_fields.get("impact_risk") or (
             "unknown" if not graph_files else
             "high" if impacted_count > 20 else
             "medium" if impacted_count > 5 else "low"
         )
+        unit_reply = {k: v for k, v in unit_fields.items() if k != "impact_risk"}
 
         if detail_level == "minimal":
             if cursor:
@@ -693,6 +710,7 @@ def get_review_context(
                     "get_impact_radius_tool",
                 ],
             }
+            _add_unit_dependents(result, unit_reply, unit_lines)
             attach_context_savings(result, original_tokens=original_tokens, call=history_call)
             return result
 
@@ -890,6 +908,7 @@ def get_review_context(
             "summary": "\n".join(summary_parts),
             "context": context,
         }
+        _add_unit_dependents(result, unit_reply, unit_lines)
         attach_context_savings(result, original_tokens=original_tokens, call=history_call)
         if context.get("next_cursor"):
             result["next_cursor"] = context["next_cursor"]
@@ -902,6 +921,15 @@ def get_review_context(
         return _error_response(str(exc))
     finally:
         store.close()
+
+
+def _add_unit_dependents(result: dict[str, Any], fields: dict[str, Any], lines: str) -> None:
+    """Put ``terraform_module_units`` and ``workflow_users`` and their lines in *result*."""
+    if not fields:
+        return
+    result.update(fields)
+    if lines:
+        result["summary"] += "\n" + lines
 
 
 def _generate_review_guidance(
