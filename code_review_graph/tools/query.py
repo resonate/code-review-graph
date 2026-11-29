@@ -81,6 +81,12 @@ from ..uncertainty import (
     empty_search_confidence,
     guessed_calls_confidence,
 )
+from ..vector_read import (
+    ReadOnlyEmbeddingStore,
+    reading_vectors_only,
+    vector_table_ready,
+    vectors_readable_as_stored,
+)
 from ._common import (
     _BUILTIN_CALL_NAMES,
     _bounded,
@@ -3564,7 +3570,7 @@ def _has_stored_embeddings(db_path: Path) -> bool:
 
 
 def _open_search_store(repo_root: str | None) -> tuple[GraphStore, Path]:
-    """Open the graph for a search: read-only when it holds no vector to read.
+    """Open the graph for a search: read-only unless the vector table needs a write.
 
     The same checks as ``_get_store``. A graph a read-only open cannot serve (an older
     schema, which needs a migration) is opened the usual, writable way.
@@ -3573,7 +3579,10 @@ def _open_search_store(repo_root: str | None) -> tuple[GraphStore, Path]:
 
     root = _resolve_root(repo_root)
     probe_path = get_db_path(root, read_only=True)
-    if _has_stored_embeddings(probe_path):
+    # Stored vectors in the current table shape are read through a read-only connection
+    # (``vector_read``); only a table that still needs its migration, or a file that cannot
+    # be probed, keeps the writable open.
+    if _has_stored_embeddings(probe_path) and not vectors_readable_as_stored(probe_path):
         return _get_store(repo_root)
     try:
         store = GraphStore(probe_path, read_only=True)
@@ -3821,17 +3830,19 @@ def semantic_search_nodes(
     )
     window = shown_limit * _SEARCH_WINDOW_FACTOR
 
-    # A writable open lets the vector side create its table, which moves the graph's
-    # file state and so drops every cache keyed on it. With no vector stored there is
-    # nothing for it to read: open read-only, and the search is the keyword one it
-    # would have been.
+    # A writable open lets the vector side create its table, and its close checkpoints
+    # frames left in the WAL: either moves the graph's file state and so drops every
+    # cache keyed on it. A search writes nothing, so open read-only: with no vector
+    # stored it is the keyword search it would have been, and stored vectors are read
+    # through a read-only connection (the query is embedded in memory).
     store, root = _open_search_store(repo_root)
     try:
         mode_out: list[str] = []
-        ranked = hybrid_search(
-            store, query, kind=kind, limit=window, context_files=context_files,
-            model=model, provider=provider, _out_mode=mode_out, repo_root=root,
-        )
+        with reading_vectors_only():
+            ranked = hybrid_search(
+                store, query, kind=kind, limit=window, context_files=context_files,
+                model=model, provider=provider, _out_mode=mode_out, repo_root=root,
+            )
         # The window decides the ranking (boosts reorder what it holds), and the
         # vector side can change without the graph changing, so the cursor is
         # tied to the window size and to the ranked order itself.
@@ -4024,7 +4035,14 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
     Returns:
         Total nodes, edges, breakdown by kind, languages, and last update time.
     """
-    store, root = _get_store(repo_root)
+    # Counting is a read. A writable open checkpoints frames left in the WAL when it
+    # closes, which moves the file state every cache is keyed on, so the graph is opened
+    # read-only whenever the vector table is already there to count. Without the table
+    # the writable open stays: it creates the (empty) table, as it always has.
+    if vector_table_ready(get_db_path(_resolve_root(repo_root), read_only=True)):
+        store, root = _open_search_store(repo_root)
+    else:
+        store, root = _get_store(repo_root)
     try:
         def compute() -> tuple[Any, dict[str, int]]:
             return store.get_stats(), store.count_calls_by_classification()
@@ -4056,7 +4074,10 @@ def list_graph_stats(repo_root: str | None = None) -> dict[str, Any]:
         )
 
         # Add embedding info if available
-        emb_store = EmbeddingStore(get_db_path(root))
+        emb_store = (
+            ReadOnlyEmbeddingStore(store.db_path) if store.read_only
+            else EmbeddingStore(get_db_path(root))
+        )
         try:
             emb_count = emb_store.count()
             summary_parts.append("")
