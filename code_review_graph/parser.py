@@ -42,6 +42,7 @@ from . import (
 )
 from . import dead_code_evidence as _dead_code_evidence
 from . import java_calls as _java_calls
+from . import java_synthesized as _java_synthesized
 from . import scala_parse as _scala_parse
 from . import shell_trap as _shell_trap
 from .aws_sdk_calls import aws_sdk_edges
@@ -8708,6 +8709,11 @@ class CodeParser:
         callable_symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         source_scopes: dict[str, Optional[str]] = {}
         for node in nodes:
+            if node.extra.get(_java_synthesized.SYNTHESIZED_KEY):
+                # A compiler-written member is reached through its class alone
+                # (a typed receiver, or the graph-wide own-class rule), never
+                # because a call in this file happens to share its name.
+                continue
             if node.kind in ("Function", "Class", "Type", "Test"):
                 bare = node.name
                 qualified = self._node_qualified(node)
@@ -9353,6 +9359,15 @@ class CodeParser:
                             # ``getName`` from any other ``getName``. A type
                             # parameter (``T``) or Java's ``var`` names no class.
                             base_type = self._base_type_name(type_name)
+                            if (
+                                base_type
+                                and language == "java"
+                                and _JAVA_NESTED_TYPE.fullmatch(type_name)
+                                and type_name.rsplit(".", 1)[-1] == base_type
+                            ):
+                                # ``Map.Entry`` stays whole: a class named
+                                # ``Entry`` in this repository is not it.
+                                base_type = type_name
                             if (
                                 base_type
                                 and base_type != "var"
@@ -19195,6 +19210,12 @@ class CodeParser:
                 self._java_const_index(),
             )
 
+        if language == "java":
+            self._emit_java_synthesized_members(
+                child, name, class_parent, file_path, extra.get("java_package"),
+                import_map, nodes, edges,
+            )
+
         # Recurse into class body. Descend with the full accumulated scope
         # chain (``Parent.Name``), not the bare leaf name: the class node is
         # keyed ``_qualify(name, file, class_parent)``, so passing the leaf
@@ -19224,6 +19245,63 @@ class CodeParser:
             _depth=_depth + 1,
         )
         return True
+
+    def _emit_java_synthesized_members(
+        self,
+        class_node,
+        name: str,
+        class_parent: Optional[str],
+        file_path: str,
+        package: Optional[str],
+        import_map: Optional[dict[str, str]],
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Nodes for the members the compiler writes (see ``java_synthesized``)."""
+        found = _java_synthesized.synthesized_members(
+            class_node, name, import_map, _JAVA_WILDCARD_PACKAGES_KEY,
+        )
+        if not found.members and found.builder_class is None:
+            return
+        scope = f"{class_parent}.{name}" if class_parent else name
+        class_qualified = self._qualify(scope, file_path, None)
+        if found.builder_class is not None:
+            builder_name, line = found.builder_class
+            builder_extra: dict = {
+                _java_synthesized.SYNTHESIZED_KEY: "lombok", "java_kind": "concrete",
+            }
+            if package:
+                builder_extra["java_package"] = package
+            nodes.append(NodeInfo(
+                kind="Class", name=builder_name, file_path=file_path,
+                line_start=line, line_end=line, language="java",
+                parent_name=scope, extra=builder_extra,
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS", source=class_qualified,
+                target=self._qualify(builder_name, file_path, scope),
+                file_path=file_path, line=line,
+            ))
+        for member in found.members:
+            owner = f"{scope}.{member.owner}" if member.owner else scope
+            member_extra: dict = {_java_synthesized.SYNTHESIZED_KEY: member.origin}
+            if member.static:
+                member_extra["java_static"] = True
+            if member.returns is not None:
+                member_extra[_java_synthesized.RETURNS_KEY] = (
+                    f"{scope}.{member.returns}" if member.returns else scope
+                )
+            nodes.append(NodeInfo(
+                kind="Function", name=member.name, file_path=file_path,
+                line_start=member.line, line_end=member.line, language="java",
+                parent_name=owner, params=member.params,
+                return_type=member.return_type, extra=member_extra,
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS", source=self._qualify(owner, file_path, None),
+                target=self._qualify(member.name, file_path, owner),
+                file_path=file_path, line=member.line,
+            ))
 
     def _index_ambiguous_method_scopes(self, root, language: str, import_map: dict) -> None:
         """Carry full method scopes only where legacy leaf scopes would collide.
@@ -19949,6 +20027,9 @@ class CodeParser:
                     call_extra["call_syntax"] = "method_reference"
                 if language == "java" and child.type == "method_invocation":
                     call_extra.update(_java_calls.call_extra(child, receiver))
+                    call_extra.update(_java_synthesized.chain_extra(child))
+                    if self._java_expression_receiver(child):
+                        call_extra[_java_synthesized.EXPRESSION_RECEIVER_KEY] = True
 
             if language == "scala":
                 call_extra.update(_scala_parse.call_extra(child, call_name))
@@ -21388,7 +21469,8 @@ class CodeParser:
         # Receiver is the first child if it's a plain identifier
         if method_name and children[0].type == "identifier":
             first_text = children[0].text.decode("utf-8", errors="replace")
-            if first_text != method_name:
+            # ``prompt.prompt()``: the receiver may share the method's name.
+            if first_text != method_name or children[0] == node.child_by_field_name("object"):
                 receiver_name = first_text
         elif method_name and children[0].type == "field_access":
             # ``this.field.save()``: the field's declared type answers the call.
