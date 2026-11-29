@@ -1748,6 +1748,9 @@ class GraphStore:
             extra = _load_collision_extra(row["extra"])
             base = extra.get(_COLLISION_ENDPOINT_KEY)
             column = next((c for k, c, _ in endpoints if k == row["kind"]), None)
+            if "ember_raw" in extra and extra.get("ember_resolved") is True:
+                # ``ember_resolver`` chose the member by its kind (see below).
+                continue
             if isinstance(base, str) and column is not None:
                 handled.add(row["id"])
                 settle(row, column, extra, base)
@@ -1766,6 +1769,14 @@ class GraphStore:
                         # ``scala_resolver`` bound this call from declarations
                         # and scopes: a ``new Foo`` reaches the class, never its
                         # companion object.
+                        continue
+                    if (
+                        "ember_raw" in collision_extra
+                        and collision_extra.get("ember_resolved") is True
+                    ):
+                        # ``ember_resolver`` bound this call from the file's own
+                        # evidence: ``this.x()`` runs the method ``x``, never the
+                        # action of the same name, and ``this.send('x')`` the action.
                         continue
                     settle(row, column, collision_extra, base)
 

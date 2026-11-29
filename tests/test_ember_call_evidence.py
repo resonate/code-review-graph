@@ -103,6 +103,7 @@ FILES = {
           toggle: function () {},
           actions: {
             toggle: function (value) { this.toggle(); },
+            flip: function () { this.send('toggle'); },
           },
         });
     """,
@@ -269,9 +270,30 @@ def test_this_args_call_is_not_a_self_call(shop) -> None:
     assert target == "onSave"
 
 
-def test_method_and_action_sharing_a_name_are_left_unbound(shop) -> None:
-    target = _target(shop, "app/components/toggle-box.js", "this.toggle();", "toggle")
-    assert not _is_node(shop, target)
+def _member_kind(shop, target: str) -> str:
+    root, conn = shop
+    row = conn.execute(
+        "SELECT extra FROM nodes WHERE qualified_name = ?", (f"{root}/{target}",)).fetchone()
+    assert row is not None, target
+    return json.loads(row["extra"] or "{}").get("ember_member")
+
+
+def test_method_and_action_sharing_a_name_bind_by_how_they_are_called(shop) -> None:
+    # Round 17: ``this.toggle()`` is a method call and runs the method;
+    # ``this.send('toggle')`` runs the action. Two nodes share the name.
+    box = "app/components/toggle-box.js"
+    called = _target(shop, box, "this.toggle();", "toggle")
+    sent = _target(shop, box, "this.send('toggle')", "send")
+    assert _member_kind(shop, called) == "method"
+    assert _member_kind(shop, sent) == "action"
+    assert called != sent
+    root, conn = shop
+    line = _line(box, "this.toggle();")
+    source = conn.execute(
+        "SELECT source_qualified FROM edges WHERE kind = 'CALLS' AND file_path = ? AND line = ? "
+        "AND target_qualified = ?", (f"{root}/{box}", line, f"{root}/{called}")).fetchone()[0]
+    # The caller is the action, the callee the method: not a self-call.
+    assert source.replace(f"{root}/", "") == sent
 
 
 def test_default_import_binds_under_another_local_name(shop) -> None:

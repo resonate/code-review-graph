@@ -1118,7 +1118,10 @@ def stamp_call_evidence(root, file_path: str, nodes: list, edges: list) -> None:
                 obj = callee.child_by_field_name("object")
                 if prop is not None and obj is not None:
                     pending.append((node, scope, obj, _text(prop)))
-        stack.extend((child, scope) for child in reversed(node.children))
+        # Nothing this walk reads is an anonymous token (punctuation, keywords),
+        # so only the named children are visited: about half the nodes.
+        if node.named_child_count:
+            stack.extend([(child, scope) for child in reversed(node.named_children)])
 
     primary = _primary_literal(root, literals)
     if primary is not None:
@@ -1158,9 +1161,11 @@ def stamp_call_evidence(root, file_path: str, nodes: list, edges: list) -> None:
             elif method in literal.methods and method not in literal.actions:
                 record(call, path, method, {"ember_this": "own"})
             elif method in literal.methods:
-                # A method and an action share the name, so two nodes do: the
-                # graph cannot say which one a bound edge means. Left unbound.
-                record(call, path, method, {"ember_this": "shared"})
+                # A method and an action share the name, so two nodes do.
+                # ``this.x()`` is a method call: it runs the method, never the
+                # action (``this.send('x')`` runs that). The resolver picks the
+                # node by its ``ember_member`` kind (round 17).
+                record(call, path, method, {"ember_this": "method"})
             else:
                 record(call, path, method, {"ember_this": "chain"})
             continue
@@ -1207,10 +1212,11 @@ def stamp_call_evidence(root, file_path: str, nodes: list, edges: list) -> None:
         if found_extra:
             for key, value in found_extra.items():
                 edge.extra.setdefault(key, value)
-            if found_extra.get("ember_this") in ("chain", "shared"):
-                # Not a member of this literal: a same-named function of this
-                # file, or of a file it imports, is not what ``this.x()`` runs.
-                # Only the extend chain (``ember_resolver``) can answer.
+            if found_extra.get("ember_this") in ("chain", "method"):
+                # Not a member of this literal (or one of two that share the
+                # name): a same-named function of this file, or of a file it
+                # imports, is not what ``this.x()`` runs. Only the resolver
+                # (``ember_resolver``: the extend chain, or the member kind) can answer.
                 edge.extra.setdefault("receiver_binding", "unknown")
 
     # Members and the extend chain, for the resolver.
