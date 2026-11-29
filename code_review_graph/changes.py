@@ -1686,6 +1686,7 @@ def analyze_changes(
         if not (node.is_test or is_test_file(node.file_path, gap_root))
         and not is_test_gap_exempt(node, gap_root)
         and not node.extra.get("typescript_kind")
+        and not node.extra.get("synthesized")
     ]
     # TESTED_BY edges are stored as source=production, target=test by the
     # parser, so a changed production function finds its tests by source.

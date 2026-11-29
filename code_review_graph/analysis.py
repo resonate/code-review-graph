@@ -340,7 +340,8 @@ def _class_members(nodes: list[GraphNode], raw_edges: list[GraphEdge]) -> tuple[
     """Method (name, params) pairs per (file, class scope) and INHERITS base names per class."""
     methods: dict[tuple[str, str], list[tuple[str, str | None]]] = defaultdict(list)
     for n in nodes:
-        if n.kind == "Function" and n.parent_name:
+        # A compiler-written member (``builder()``, a record accessor) is not behaviour.
+        if n.kind == "Function" and n.parent_name and not (n.extra or {}).get("synthesized"):
             methods[(n.file_path, n.parent_name)].append((n.name, n.params))
     bases: dict[str, set[str]] = defaultdict(set)
     for e in raw_edges:
@@ -965,6 +966,9 @@ def find_knowledge_gaps(
 
     def expected(n: GraphNode) -> bool:
         """Never a gap: non-code, or a constructor its class contains (wired by a framework)."""
+        if (n.extra or {}).get("synthesized"):
+            # Written by the compiler (Lombok, a record, an enum): no source to test or use.
+            return True
         if include_non_code:
             return False
         return _is_non_code(n) or (_is_constructor(n) and n.qualified_name in contained)

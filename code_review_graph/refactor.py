@@ -2159,6 +2159,9 @@ class _JavaWiring:
         """
         if node.language != "java":
             return False
+        if (node.extra or {}).get("synthesized"):
+            # Written by the compiler (Lombok, a record, an enum): nothing to delete.
+            return True
         if node.kind == "Class":
             return node.qualified_name in self.wired or bool(
                 _FLYWAY_MIGRATION_NAME.match(node.name)
