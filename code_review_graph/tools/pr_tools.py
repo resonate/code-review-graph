@@ -25,6 +25,7 @@ from .change_scope import (
     resolve_last_commit,
     scoped,
 )
+from .path_resolve import resolve_graph_file_paths_with_unmatched
 
 logger = logging.getLogger(__name__)
 
@@ -250,7 +251,16 @@ def pr_blast_radius_func(
         "pr_blast_radius_tool", pr=pr, head=head, base=base, depth=depth,
         include_external=include_external,
     )
+    t_call = time.perf_counter()
     store, root = _get_store(repo_root)
+    stage_ms: dict[str, int] = {"store_open": int((time.perf_counter() - t_call) * 1000)}
+
+    def with_stage_ms(reply: dict[str, Any]) -> dict[str, Any]:
+        """The same timing field ``get_impact_radius_tool`` returns (milliseconds)."""
+        stage_ms["total"] = int((time.perf_counter() - t_call) * 1000)
+        reply["stage_ms"] = dict(stage_ms)
+        return reply
+
     head_given = bool(head)
     try:
         if pr is None and not head:
@@ -270,7 +280,7 @@ def pr_blast_radius_func(
                     reason=LAST_COMMIT_REASON + "; reviewing the last commit",
                     analysed=False,
                 ))
-                return {
+                return with_stage_ms({
                     "status": "ok",
                     "summary": (
                         f"Nothing to compare: {scope_notes[0]} A blast radius needs a parent "
@@ -280,13 +290,19 @@ def pr_blast_radius_func(
                     "notes": scope_notes,
                     "base_sha": None, "base_ref": None,
                     "base_ref_reason": "there is no parent commit to compare with",
-                }
+                })
             last_commit = base is None
             base = base or parent
         else:
             last_commit = False
         base_given = base is not None and not last_commit
+        t_scope = time.perf_counter()
         loaded = load_pull_request(store, str(root), pr, head, base, depth)
+        stage_ms["scope"] = int((time.perf_counter() - t_scope) * 1000)
+        # Parts of the load: fetch, diff, parse; a repeat served from the cache reports
+        # them as 0 with ``ls_remote`` and ``cached``.
+        for key, value in (loaded.get("timings") or {}).items():
+            stage_ms[f"scope_{key}"] = value
         base_info = _base_fields(loaded, base_given, last_commit)
         if last_commit:
             # The parent commit is not a branch the caller named, so the "stacked pull
@@ -312,7 +328,7 @@ def pr_blast_radius_func(
                     "cursor was made for a different query (no files differ now); "
                     "call again without a cursor to start over"
                 )
-            return {
+            return with_stage_ms({
                 "status": "ok",
                 "summary": no_change_summary(
                     loaded, "No files differ between the base and the head.",
@@ -320,19 +336,50 @@ def pr_blast_radius_func(
                 "already_merged": loaded["already_merged"],
                 "files": [], "total_files": 0, "notes": loaded["notes"],
                 **base_info,
-            }
+            })
+        t_build = time.perf_counter()
         result = _build_result(
             root, loaded["found"], loaded["changes"], loaded["notes"], include_external, depth,
             files_limit=files_limit, cursor=cursor, scope=scope,
         )
         result.update(base_info)
-        return result
+        result.update(_not_indexed_counts(store, root, loaded["found"]["files"]))
+        stage_ms["build_reply"] = int((time.perf_counter() - t_build) * 1000)
+        return with_stage_ms(result)
     except pbr.PullRequestError as exc:
         return {"status": "error", "error": _sanitize_name(str(exc))}
     except ChangeDiscoveryError as exc:
         return _error_response(str(exc))
     finally:
         store.close()
+
+
+def _not_indexed_counts(
+    store: Any, root: Path, reports: list[pbr.FileReport],
+) -> dict[str, int]:
+    """How many changed files the graph has no nodes for, as ``get_impact_radius_tool`` says it.
+
+    ``files_not_indexed_read`` counts the ones this call read and parsed from Git (they are
+    part of the answer although the graph lacks them); ``files_not_indexed`` the ones it
+    could not parse, so nothing of theirs is in the answer. Both are absent at zero, and a
+    deleted file is in neither: it has nothing to read.
+    """
+    live = [r for r in reports if r.status != "deleted"]
+    # The same path matching ``get_impact_radius_tool`` uses, so the two tools agree. It
+    # returns the unmatched paths made safe to print, so compare them in that form.
+    _matched, unmatched = resolve_graph_file_paths_with_unmatched(
+        store, root, [r.path for r in live],
+    )
+    missing = set(unmatched)
+    absent = [r for r in live if _sanitize_name(r.path).replace("\n", " ") in missing]
+    read = sum(1 for r in absent if r.parsed)
+    unread = len(absent) - read
+    out: dict[str, int] = {}
+    if read:
+        out["files_not_indexed_read"] = read
+    if unread:
+        out["files_not_indexed"] = unread
+    return out
 
 
 def no_change_summary(loaded: dict[str, Any], default: str) -> str:

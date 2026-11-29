@@ -818,7 +818,8 @@ async def get_impact_radius_tool(
             multi-repo server; otherwise auto-detected.
         base: Git ref for auto-detecting changes. Default: HEAD~1.
         detail_level: "standard" for graph records, "minimal" for a summary,
-            "compact" for ranked repo-relative file paths without node/edge records.
+            "compact" for ranked repo-relative file paths without node/edge records
+            (it keeps ``risk`` and ``changed_node_count``).
         max_files: File display limit in compact mode (default 25). Values above 200 are
             clamped to 200. Does not reduce the traversal budget set by max_results.
         resolution: "all" (default) or "direct" to traverse only calls bound to an indexed node.
@@ -956,7 +957,9 @@ async def query_graph_tool(
         target: Node name, qualified name, or file path to query. A full name
             that one non-test symbol has resolves to it; otherwise the answer
             is "ambiguous" and lists qualified names to choose from (for callers_of the summary
-            starts "AMBIGUOUS, not 'no callers'" and gives each candidate's direct callers).
+            starts "AMBIGUOUS, not 'no callers'" and gives each candidate's direct callers);
+            ``ambiguous_because`` says why none was chosen. A name no node has is
+            ``not_found``; ``closest`` then names the one node whose text mentions it.
             ``path/File.java::name`` also works: when no node has that exact qualified name,
             the path before ``::`` is used as ``file_hint``.
         repo_root: Repository root path. Auto-detected if omitted. For handlers_of with a route
@@ -1276,7 +1279,9 @@ async def list_graph_stats_tool(
     """Get aggregate statistics about the code knowledge graph.
 
     Shows total nodes, edges, languages, files, and last update time.
-    Useful for checking if the graph is built and up to date.
+    Useful for checking if the graph is built and up to date. With 0 files,
+    ``empty_reason`` says why (for example no tracked file of a parsed type, with
+    ``extensions_seen``).
 
     Args:
         repo_root: Absolute path of a registered repo (list_repos_tool). Required on the
@@ -2584,6 +2589,9 @@ async def pr_blast_radius_tool(
             says whether more remain.
 
     Returns the blast radius; ``next_cursor`` is present while any list has more rows.
+    ``stage_ms`` times the call (``scope_fetch``, ``scope_diff``, ``scope_parse``; a cached
+    repeat reports them 0). ``files_not_indexed_read`` counts changed files the graph lacks
+    that were read from Git, ``files_not_indexed`` those that could not be parsed.
     """
     root = _resolve_repo_root(repo_root)
     used: list[str] = []

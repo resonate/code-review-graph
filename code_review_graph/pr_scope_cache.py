@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -53,6 +54,49 @@ def _checkout_head(repo: str) -> str | None:
         return None
 
 
+#: How long a pull request's head SHA read from ``origin`` is reused (seconds). The probe
+#: is one ``git ls-remote`` (1.0 to 1.6 s live on a warm call): a burst of calls about one
+#: pull request pays it once. A push inside the window is seen at most this much later.
+REMOTE_SHA_TTL = 20.0
+_REMOTE_SHA_MAX = 256
+_remote_sha_lock = threading.Lock()
+_remote_sha_memo: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _remote_ref_sha(repo: str, ref: str) -> str | None:
+    """:func:`pbr.remote_ref_sha`, remembered per origin URL and ref for a short time.
+
+    Only an answer is kept: a failure (``None``) is asked again on the next call. The key
+    is the origin URL, not the checkout path, so two checkouts of one repository share it
+    and a changed remote never reads another's answer.
+    """
+    try:
+        origin = pbr._validated_origin_url(repo, "ref")
+    except pbr.PullRequestError:
+        return pbr.remote_ref_sha(repo, ref)
+    key = (origin, ref)
+    now = time.monotonic()
+    with _remote_sha_lock:
+        known = _remote_sha_memo.get(key)
+        if known is not None and now - known[0] < REMOTE_SHA_TTL:
+            return known[1]
+    sha = pbr.remote_ref_sha(repo, ref)
+    with _remote_sha_lock:
+        if sha is None:
+            _remote_sha_memo.pop(key, None)
+        else:
+            if len(_remote_sha_memo) >= _REMOTE_SHA_MAX:
+                _remote_sha_memo.clear()
+            _remote_sha_memo[key] = (time.monotonic(), sha)
+    return sha
+
+
+def clear_remote_sha_memo() -> None:
+    """Forget every remembered remote SHA (tests)."""
+    with _remote_sha_lock:
+        _remote_sha_memo.clear()
+
+
 def _probe(
     repo: str, pr: int | None, head: str | None, base: str | None,
 ) -> tuple[str, str] | None:
@@ -64,7 +108,7 @@ def _probe(
     if pr is not None:
         if not isinstance(pr, int) or pr <= 0:
             return None
-        head_sha = pbr.remote_ref_sha(repo, f"refs/pull/{pr}/head")
+        head_sha = _remote_ref_sha(repo, f"refs/pull/{pr}/head")
     elif head and _FULL_SHA.fullmatch(head):
         head_sha = head
     else:

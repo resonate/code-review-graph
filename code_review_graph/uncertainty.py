@@ -359,6 +359,126 @@ def _route_note(pattern: str, target: str, node: Any, store: Any = None) -> str 
     )
 
 
+# ---------------------------------------------------------------------------
+# Zeros that are about what a pattern reads, not about the code
+# ---------------------------------------------------------------------------
+
+# The in-edge kind each "who uses X" pattern reads, and the pattern that reads a kind.
+# ``inheritors_of`` is not a reader here: "no subclasses" is a fact about a called
+# function whatever calls it, so its zero keeps the confirmed wording.
+_PATTERN_IN_KINDS: dict[str, frozenset[str]] = {
+    "callers_of": frozenset({"CALLS"}),
+    "references_to": frozenset({"REFERENCES"}),
+    "importers_of": frozenset({"IMPORTS_FROM"}),
+}
+_KIND_PATTERN = {
+    "CALLS": "callers_of",
+    "REFERENCES": "references_to",
+    "IMPORTS_FROM": "importers_of",
+    "INHERITS": "inheritors_of",
+    "IMPLEMENTS": "inheritors_of",
+}
+# Patterns whose zero for an SQL node says nothing: no edge of theirs ends at SQL.
+_SQL_UNLINKED_PATTERNS = frozenset({
+    "callers_of", "references_to", "importers_of", "inheritors_of", "tests_for", "callees_of",
+})
+_LINK_KINDS = ("CALLS", "REFERENCES", "IMPORTS_FROM", "INHERITS", "IMPLEMENTS", "TESTED_BY")
+_WORKFLOW_DIR = re.compile(r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$")
+_ACTIONS_PREFIX = "external:github-actions:"
+
+
+def _other_in_edges_note(store: Any, pattern: str, target: str, node: Any) -> str | None:
+    """Say which in-edges the target does have when the pattern reads another kind.
+
+    ``references_to`` reads REFERENCES only, so a method with 128 bound CALLS answers 0.
+    That 0 is true of REFERENCES and says nothing about use: name the kinds and the
+    pattern that reads them.
+    """
+    read = _PATTERN_IN_KINDS.get(pattern)
+    if read is None:
+        return None
+    rows = store._conn.execute(
+        "SELECT kind, COUNT(*) FROM edges WHERE target_qualified = ? GROUP BY kind",
+        (node.qualified_name,),
+    ).fetchall()
+    others = sorted(
+        (str(kind), int(count)) for kind, count in rows
+        if kind in _KIND_PATTERN and kind not in read and count
+    )
+    if not others:
+        return None
+    counts = ", ".join(f"{count} {kind}" for kind, count in others)
+    use = ", ".join(dict.fromkeys(_KIND_PATTERN[kind] for kind, _count in others))
+    return _interpolated_target(
+        "'", target,
+        f"' has {counts} in-edge(s), which {pattern} does not read: use {use}",
+    )
+
+
+def _language_links_exist(store: Any, language: str) -> bool:
+    """Whether any link edge ends at a node of *language* (one indexed probe per kind)."""
+    marks = ",".join("?" for _ in _LINK_KINDS)
+    row = store._conn.execute(
+        "SELECT 1 FROM nodes n WHERE n.language = ? AND EXISTS ("  # nosec B608
+        f"SELECT 1 FROM edges e WHERE e.target_qualified = n.qualified_name "
+        f"AND e.kind IN ({marks})) LIMIT 1",
+        (language, *_LINK_KINDS),
+    ).fetchone()
+    return row is not None
+
+
+def _unlinked_kind_note(store: Any, pattern: str, target: str, node: Any) -> str | None:
+    """Say a zero is about a node kind the graph does not link, not about the code.
+
+    Three cases, each checked against the graph so the sentence stops being said the day
+    an indexer starts writing those links: SQL tables and routines (nodes only), HCL
+    blocks asked for callees (their links are REFERENCES, never CALLS), and GitHub
+    Actions workflow files (a ``uses:`` is stored as ``external:github-actions:...``).
+    """
+    language = str(getattr(node, "language", "") or "").lower()
+    file_path = normalize_file_path(str(getattr(node, "file_path", "") or ""))
+    if language == "sql" and pattern in _SQL_UNLINKED_PATTERNS:
+        if _language_links_exist(store, "sql"):
+            return None
+        return _interpolated_target(
+            "'", target,
+            "' is SQL: tables and routines are indexed but not linked to their users, "
+            "so this 0 is not evidence; search the code",
+        )
+    if language == "hcl" and pattern == "callees_of":
+        # A file is asked about through its blocks: the edges carry the file they are in.
+        column = "file_path" if getattr(node, "kind", "") == "File" else "source_qualified"
+        row = store._conn.execute(
+            f"SELECT COUNT(*) FROM edges WHERE {column} = ? AND kind = 'REFERENCES'",  # nosec B608
+            (node.file_path if column == "file_path" else node.qualified_name,),
+        ).fetchone()
+        count = int(row[0])
+        if not count:
+            return None
+        return _interpolated_target(
+            "'", target,
+            f"' is HCL: its {count} outgoing link(s) are REFERENCES, which callees_of "
+            "does not read",
+        )
+    if (
+        language == "yaml"
+        and pattern in ("importers_of", "references_to", "callers_of")
+        and _WORKFLOW_DIR.search(file_path)
+    ):
+        tail = "/.github/workflows/" + file_path.rsplit("/", 1)[-1]
+        like = tail.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        row = store._conn.execute(
+            "SELECT COUNT(*) FROM edges WHERE kind = 'IMPORTS_FROM' "
+            "AND (target_qualified LIKE ? ESCAPE '\\' OR target_qualified LIKE ? ESCAPE '\\')",
+            (f"{_ACTIONS_PREFIX}%{like}", f"{_ACTIONS_PREFIX}%{like}@%"),
+        ).fetchone()
+        return (
+            "GitHub Actions `uses:` links are not file edges "
+            f"({int(row[0])} here name this file); ask cross_repo_requests_tool origin=workflow"
+        )
+    return None
+
+
 def _live_git_head(root: Path) -> str | None:
     """Read the checked-out commit.
 
@@ -610,6 +730,13 @@ def empty_query_confidence(
         stale, current = _staleness(store, root, getattr(node, "file_path", None))
         if stale:
             return _bounded(stale)
+
+        # What the pattern does not read comes before the language caveats: it is a
+        # fact about this target with a next step, where a caveat is only a maybe.
+        for unread in (_other_in_edges_note, _unlinked_kind_note):
+            unread_note = unread(store, pattern, target, node)
+            if unread_note:
+                return _bounded(unread_note)
 
         gap = gap_note(getattr(node, "language", None), pattern)
         if gap:

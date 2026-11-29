@@ -300,6 +300,11 @@ def _is_exact(node: GraphNode, target: str) -> bool:
     )
 
 
+def is_exact_match(node: GraphNode, target: str) -> bool:
+    """Whether *target* is the node's name or qualified name (not a partial text match)."""
+    return _is_exact(node, target)
+
+
 def rank_candidates(
     store: GraphStore,
     candidates: list[GraphNode],
