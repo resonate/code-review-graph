@@ -672,6 +672,10 @@ def _extract_routes(map_call, file_path: str, nodes: list["NodeInfo"],
                 extra["path_dynamic"] = True
             if reset and parent_name:
                 extra["reset_namespace"] = True
+            if parent_name:
+                # The route this one is nested in: ``resetNamespace`` drops it
+                # from the name, and an action still bubbles to it.
+                extra["route_parent"] = parent_name
             nodes.append(node_info_cls(
                 kind="Endpoint",
                 name=node_name,
@@ -702,7 +706,9 @@ def _extract_routes(map_call, file_path: str, nodes: list["NodeInfo"],
 # * ``x = this.owner.lookup('service:n')`` (or ``factoryFor('component:n').create()``)
 #   and then ``x.m()`` calls ``m`` of that module (``ember_lookup``);
 # * ``const s = this.get('svc'); s.m()`` goes through the injected property
-#   ``svc`` (``ember_receiver``, the key the resolver already binds).
+#   ``svc`` (``ember_receiver``, the key the resolver already binds);
+# * ``this.sendAction('onSave')`` runs what the invoking template passed as
+#   ``onSave`` (``ember_send_action``, round 17; ``ember_actions`` follows it).
 #
 # Nothing is bound by a bare method name: each stamp names the member, the
 # module or the injected property, and ``ember_resolver`` binds it only when
@@ -782,12 +788,17 @@ class _Literal:
     #: members whose value is another name (``load,`` / ``load: fetchAll``): callable,
     #: but defined wherever that name is.
     aliases: set[str] = field(default_factory=set)
+    #: every other member -> its value when that is an identifier-shaped string
+    #: (``save: 'saveModel'``, the default of an action argument), else None.
+    props: dict[str, Optional[str]] = field(default_factory=dict)
 
 
 def _scan_literal(obj, literal: _Literal, in_actions: bool) -> None:
     for member in obj.children:
         if member.type == "shorthand_property_identifier":
             literal.aliases.add(_text(member))
+            if not in_actions:
+                literal.props[_text(member)] = None
         elif member.type == "method_definition":
             name = _member_key(member.child_by_field_name("name"))
             if name is None or any(c.type in ("get", "set") for c in member.children):
@@ -802,16 +813,21 @@ def _scan_literal(obj, literal: _Literal, in_actions: bool) -> None:
                 continue
             if not in_actions and name == "actions" and value.type == "object":
                 _scan_literal(value, literal, True)
-            elif value.type == "identifier":
+                continue
+            if value.type == "identifier":
                 literal.aliases.add(name)
             elif value.type in _PLAIN_FUNCTIONS or value.type == "arrow_function":
                 (literal.actions if in_actions else literal.methods).setdefault(
                     name, member.start_point[0] + 1)
                 if value.type != "arrow_function":
                     literal.this_roots[value.id] = (name, in_actions)
+                continue
             elif value.type == "call_expression":
                 for callback in _instance_callbacks(value):
                     literal.this_roots[callback.id] = (name, in_actions)
+            if not in_actions:
+                text = string_value(value) if value.type == "string" else None
+                literal.props[name] = text if text and _IDENT_RE.match(text) else None
 
 
 def _instance_callbacks(value, depth: int = 0) -> list:
@@ -1007,6 +1023,74 @@ def _default_imports(root) -> dict[str, int]:
     return out
 
 
+def _named_imports(root) -> dict[str, int]:
+    """Local name of each named or namespace import -> line of its statement."""
+    out: dict[str, int] = {}
+    for node in root.children:
+        if node.type != "import_statement":
+            continue
+        clause = next((c for c in node.children if c.type == "import_clause"), None)
+        if clause is None:
+            continue
+        line = node.start_point[0] + 1
+        for part in clause.children:
+            if part.type == "namespace_import":
+                out.update((_text(c), line) for c in part.children if c.type == "identifier")
+            elif part.type == "named_imports":
+                for spec in part.children:
+                    if spec.type != "import_specifier":
+                        continue
+                    local = spec.child_by_field_name("alias") or spec.child_by_field_name("name")
+                    if local is not None:
+                        out[_text(local)] = line
+    return out
+
+
+def _bare_extend_call(root):
+    """The ``X.extend(…)`` a module exports by default when it passes no literal.
+
+    ``export default Base.extend();`` and ``export default Base.extend(Mixin);``
+    add no member, but the module still has the parent's and the mixins'.
+    """
+    for child in root.children:
+        if child.type != "export_statement" or not any(
+                c.type == "default" for c in child.children):
+            continue
+        value = child.child_by_field_name("value")
+        if value is None or value.type != "call_expression":
+            return None
+        fn = value.child_by_field_name("function")
+        prop = fn.child_by_field_name("property") if (
+            fn is not None and fn.type == "member_expression") else None
+        if prop is None or _text(prop) != "extend":
+            return None
+        return value
+    return None
+
+
+def extends_default_import(root) -> bool:
+    """Is the module's default export ``X.extend(…)`` with ``X`` a default import?"""
+    for child in root.children:
+        if child.type != "export_statement" or not any(
+                c.type == "default" for c in child.children):
+            continue
+        value = child.child_by_field_name("value")
+        if value is None or value.type != "call_expression":
+            return False
+        fn = value.child_by_field_name("function")
+        if fn is None or fn.type != "member_expression":
+            return False
+        prop = fn.child_by_field_name("property")
+        base = fn.child_by_field_name("object")
+        return (prop is not None and _text(prop) == "extend" and base is not None
+                and base.type == "identifier" and _text(base) in _default_imports(root))
+    return False
+
+
+#: Most members of a literal whose values are recorded (``ember_props``).
+MAX_LITERAL_PROPS = 120
+
+
 def _primary_literal(root, literals: list):
     """The literal that is the module's class: the only one, or the default export."""
     if len(literals) <= 1:
@@ -1149,6 +1233,17 @@ def stamp_call_evidence(root, file_path: str, nodes: list, edges: list) -> None:
                 action = _first_string_arg(call)[0]
                 if action and _IDENT_RE.match(action):
                     record(call, path, method, {"ember_send": action})
+            elif (method == "sendAction" and method not in literal.methods
+                    and method not in literal.aliases):
+                # ``sendAction('onSave')`` runs what the invoking template passed
+                # as ``onSave``; with no argument, what it passed as ``action``.
+                args = call.child_by_field_name("arguments")
+                first = next((c for c in args.children if c.is_named), None) if args else None
+                action = "action" if first is None else string_value(first)
+                extra = {"ember_this": "chain"}
+                if action and _IDENT_RE.match(action):
+                    extra["ember_send_action"] = action
+                record(call, path, method, extra)
             elif method == "_super":
                 record(call, path, method, {
                     "ember_super": member,
@@ -1231,21 +1326,176 @@ def stamp_call_evidence(root, file_path: str, nodes: list, edges: list) -> None:
             kind = member_kinds.get((item.name, item.line_start))
             if kind:
                 item.extra["ember_member"] = kind
-    if primary is not None:
-        obj = primary[0]
-        call = _literal_call(obj)
-        # A parent or mixin is a module's default export; a named import says
-        # nothing about which class of that module it is.
-        import_lines = _default_imports(root)
-        chain: list[int] = []
+    call = _literal_call(primary[0]) if primary is not None else (
+        _bare_extend_call(root) if not literals else None)
+    file_node = next((n for n in nodes if n.kind == "File"), None)
+    if file_node is None:
+        return
+    if call is not None:
+        parents = _Parents(root)
         args = call.child_by_field_name("arguments")
         for arg in reversed(args.children if args is not None else []):
-            if arg.type == "identifier" and _text(arg) in import_lines:
-                chain.append(import_lines[_text(arg)])
+            if arg.is_named and arg.type not in ("object", "comment"):
+                parents.add(arg)
         base = call.child_by_field_name("function").child_by_field_name("object")
-        if base is not None and base.type == "identifier" and _text(base) in import_lines:
-            chain.append(import_lines[_text(base)])
-        if chain:
-            file_node = next((n for n in nodes if n.kind == "File"), None)
-            if file_node is not None:
-                file_node.extra["ember_extends"] = chain
+        if base is not None:
+            parents.add(base)
+        parents.stamp(file_node, "extend")
+        if primary is not None:
+            props = primary[1].props
+            if len(props) > MAX_LITERAL_PROPS:
+                file_node.extra["ember_shape"] = "open"
+            elif props:
+                file_node.extra["ember_props"] = props
+    elif not literals:
+        _stamp_class_shape(root, file_node)
+
+
+class _Parents:
+    """Where the members of a module's class can come from besides its own body.
+
+    A parent or mixin that is a default import is followed by the resolver
+    (``ember_extends``, nearest first: a named import says nothing about which
+    class of that module it is). ``ember_shape`` says the module was read
+    (``extend`` or ``class``), or ``open`` when a parent is neither a literal
+    nor an import: a class or a mixin the file builds itself, whose members are
+    not recorded. Only a module that is not ``open`` can be said to have NO
+    action of some name (``ember_actions``).
+    """
+
+    def __init__(self, root) -> None:
+        self.default_lines = _default_imports(root)
+        self.named_lines = _named_imports(root)
+        self.chain: list[int] = []
+        self.named: list[int] = []
+        self.is_open = False
+
+    def add(self, node) -> None:
+        if node.type == "member_expression":
+            # ``Ember.Route.extend``: what the root name is decides.
+            while node is not None and node.type == "member_expression":
+                node = node.child_by_field_name("object")
+            name = _text(node) if node is not None and node.type == "identifier" else None
+            line = self.default_lines.get(name) or self.named_lines.get(name) if name else None
+            if line is None:
+                self.is_open = True
+            elif line not in self.named:
+                self.named.append(line)
+        elif node.type != "identifier":
+            self.is_open = True
+        elif _text(node) in self.default_lines:
+            self.chain.append(self.default_lines[_text(node)])
+        elif _text(node) in self.named_lines:
+            if self.named_lines[_text(node)] not in self.named:
+                self.named.append(self.named_lines[_text(node)])
+        else:
+            self.is_open = True
+
+    def stamp(self, file_node, shape: str) -> None:
+        if self.chain:
+            file_node.extra["ember_extends"] = self.chain
+        file_node.extra["ember_shape"] = "open" if self.is_open else shape
+        if self.named:
+            file_node.extra["ember_extends_named"] = self.named
+
+
+_CLASS_TYPES = ("class_declaration", "class", "abstract_class_declaration")
+
+
+def _default_class(root):
+    """The class declaration a module exports by default, or None."""
+    name = None
+    for child in root.children:
+        if child.type != "export_statement" or not any(
+                c.type == "default" for c in child.children):
+            continue
+        for part in child.children:
+            if part.type in _CLASS_TYPES:
+                return part
+            if part.type == "identifier":
+                name = _text(part)
+    if name is None:
+        return None
+    for child in root.children:
+        if child.type in _CLASS_TYPES:
+            ident = child.child_by_field_name("name")
+            if ident is not None and _text(ident) == name:
+                return child
+    return None
+
+
+def _decorator_names(member) -> set[str]:
+    out: set[str] = set()
+    for child in member.children:
+        if child.type != "decorator":
+            continue
+        inner = next((c for c in child.children if c.is_named), None)
+        if inner is not None and inner.type == "call_expression":
+            inner = inner.child_by_field_name("function")
+        if inner is not None:
+            out.add(_text(inner))
+    return out
+
+
+def _stamp_class_shape(root, file_node) -> None:
+    """Record a native class's parent and its ``@action`` members on the File node.
+
+    ``class X extends Route { @action save() {} }``: ``save`` is an action of
+    the class (``ember_class_actions``) and stays an ordinary method node.
+    """
+    cls = _default_class(root)
+    if cls is None:
+        return
+    name_node = cls.child_by_field_name("name")
+    body = cls.child_by_field_name("body")
+    if name_node is None or body is None:
+        return
+    parents = _Parents(root)
+    heritage = next((c for c in cls.children if c.type == "class_heritage"), None)
+    if heritage is not None:
+        value = next((c for c in heritage.children if c.is_named), None)
+        if value is not None and value.type == "extends_clause":
+            value = value.child_by_field_name("value") or next(
+                (c for c in value.children if c.is_named), None)
+        if value is None:
+            parents.is_open = True
+        else:
+            parents.add(value)
+    actions: list[str] = []
+    props: dict[str, Optional[str]] = {}
+    pending: set[str] = set()
+    for member in body.children:
+        if member.type == "decorator":
+            # Some grammars keep a member's decorators as its preceding siblings.
+            inner = next((c for c in member.children if c.is_named), None)
+            if inner is not None and inner.type == "call_expression":
+                inner = inner.child_by_field_name("function")
+            if inner is not None:
+                pending.add(_text(inner))
+            continue
+        if not member.is_named or member.type == "comment":
+            continue
+        decorators = _decorator_names(member) | pending
+        pending = set()
+        key = member.child_by_field_name("name") or member.child_by_field_name("property")
+        name = _member_key(key) if key is not None else None
+        if name is None:
+            if member.type not in ("class_static_block",):
+                parents.is_open = True
+            continue
+        if "action" in decorators:
+            actions.append(name)
+        elif member.type != "method_definition":
+            if name == "actions":
+                parents.is_open = True
+            value = member.child_by_field_name("value")
+            text = string_value(value) if value is not None and value.type == "string" else None
+            props[name] = text if text and _IDENT_RE.match(text) else None
+    parents.stamp(file_node, "class")
+    file_node.extra["ember_class"] = _text(name_node)
+    if actions:
+        file_node.extra["ember_class_actions"] = sorted(set(actions))
+    if len(props) > MAX_LITERAL_PROPS:
+        file_node.extra["ember_shape"] = "open"
+    elif props:
+        file_node.extra["ember_props"] = props

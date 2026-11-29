@@ -20,6 +20,13 @@ What counts as an invocation:
   literal that *is* the name. Dynamic forms (``{{component this.which}}``) are
   skipped.
 
+Since round 17 :func:`scan_calls` also returns, for each component invocation,
+the arguments it passes by name and, for an argument that hands over an action,
+which one: ``save="name"`` (a name ``sendAction`` sends to the template's
+owner), ``onSave=(action "name")`` / ``@onSave={{action "name"}}``,
+``(route-action "name")`` and a plain path (``onSave=onSave``, an argument
+passed on). Only identifier-shaped names are kept, never another value.
+
 Skipped on purpose: built-in keywords and helpers (``if``, ``each``, ``on``,
 ``fn``, ``yield``, ...), dotted or ``@``/``this`` paths, block parameters
 (``as |foo|``) declared anywhere in the file, comments, and raw blocks.
@@ -37,6 +44,13 @@ from .ember_extract import dasherize
 
 MAX_TEMPLATE_BYTES = 1_000_000
 MAX_INVOCATIONS = 2_000
+#: Most component invocations (with their arguments) kept per file.
+MAX_CALLS = 2_000
+#: Most arguments kept for one invocation.
+MAX_CALL_ARGS = 60
+#: Key present in an invocation's arguments when it passes more than were kept:
+#: an argument that is not listed may still have been passed.
+ARGS_TRUNCATED = "*"
 #: Most characters one mustache or one tag may span before it is abandoned.
 _MAX_SPAN = 20_000
 #: ``_skip_mustache`` result for a mustache that never closes within the span.
@@ -61,6 +75,140 @@ BUILTIN_COMPONENTS = frozenset({
 _NAME_RE = re.compile(r"[a-z][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*")
 _TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_:.-]*")
 _BLOCK_PARAMS_RE = re.compile(r"\bas\s*\|([^|]*)\|")
+
+
+_IDENT = r"[A-Za-z_$][\w$]*"
+_PAIR_KEY_RE = re.compile(r"(@?[A-Za-z_][\w-]*)=")
+_IDENT_RE = re.compile(_IDENT)
+#: ``foo``, ``this.foo``, ``attrs.foo`` or ``@foo``: one property of the owner.
+_PATH_RE = re.compile(r"(?:this\.|attrs\.|@)?(" + _IDENT + r")")
+_HEAD_RE = re.compile(r"\s*([a-z][A-Za-z0-9_-]*)(?=[\s)]|$)")
+_QUOTED_RE = re.compile(r"\s*(['\"])(" + _IDENT + r")\1")
+_TOKEN_END_RE = re.compile(r"[\s)]|$")
+_ATTR_NAME_RE = re.compile(r"(@?[A-Za-z_][\w:.-]*)$")
+_NOT_PATHS = frozenset({"true", "false", "null", "undefined", "this"})
+
+
+def _action_code(expr: str) -> str:
+    """What ``action "x"`` / ``route-action "x"`` / ``action path`` hands over.
+
+    ``a:x`` (the owner's action ``x``), ``r:x`` (a route's action ``x``),
+    ``p:x`` (the owner's property ``x``), ``g:x`` (the owner's argument ``x``,
+    passed on), ``this`` (the owner itself) or ``""``.
+    """
+    head = _HEAD_RE.match(expr)
+    if head is None or head.group(1) not in ("action", "route-action"):
+        return ""
+    rest = expr[head.end():]
+    if "target=" in rest:
+        return ""
+    quoted = _QUOTED_RE.match(rest)
+    if quoted is not None:
+        return ("a:" if head.group(1) == "action" else "r:") + quoted.group(2)
+    if head.group(1) != "action":
+        return ""
+    token = rest.lstrip()
+    token = token[:_TOKEN_END_RE.search(token).start()]
+    return _path_code(token)
+
+
+def _path_code(token: str) -> str:
+    if token == "this":
+        # ``target=this``: the owner itself, which is where a name goes anyway.
+        return "this"
+    match = _PATH_RE.fullmatch(token)
+    if match is None or token in _NOT_PATHS:
+        return ""
+    # ``@x`` / ``attrs.x`` can only be an argument; ``x`` / ``this.x`` may also
+    # be a member of the owner.
+    return ("g:" if token[0] == "@" or token.startswith("attrs.") else "p:") + match.group(1)
+
+
+def _hash_pairs(body: str) -> dict[str, str]:
+    """``{argument: code}`` of the ``key=value`` pairs of one curly invocation.
+
+    The code is ``s:name`` for a quoted identifier, the :func:`_action_code` of
+    a ``(action …)`` / ``(route-action …)`` value, ``p:name`` / ``g:name`` for a
+    plain path and ``""`` for any other value (the argument is passed, its value not kept).
+    """
+    out: dict[str, str] = {}
+    i, n = 0, len(body)
+    boundary = True
+    while i < n:
+        ch = body[i]
+        if ch in "'\"":
+            close = _close_quote(body, i)
+            i = close + 1
+            boundary = False
+            continue
+        if ch == "(":
+            i = _close_paren(body, i) + 1
+            boundary = False
+            continue
+        if boundary:
+            key = _PAIR_KEY_RE.match(body, i)
+            if key is not None:
+                name = key.group(1).lstrip("@")
+                j = key.end()
+                code = ""
+                if j < n and body[j] in "'\"":
+                    close = _close_quote(body, j)
+                    inner = body[j + 1:close]
+                    if _IDENT_RE.fullmatch(inner):
+                        code = "s:" + inner
+                    i = close + 1
+                elif j < n and body[j] == "(":
+                    close = _close_paren(body, j)
+                    code = _action_code(body[j + 1:close])
+                    i = close + 1
+                else:
+                    end = j
+                    while end < n and not body[end].isspace():
+                        end += 1
+                    code = _path_code(body[j:end])
+                    i = end
+                if len(out) < MAX_CALL_ARGS:
+                    out.setdefault(name, code)
+                else:
+                    out[ARGS_TRUNCATED] = ""
+                boundary = False
+                continue
+        boundary = ch.isspace()
+        i += 1
+    return out
+
+
+def _close_quote(text: str, start: int) -> int:
+    """Index of the quote closing the one at *start* (the last index if none)."""
+    quote = text[start]
+    i = start + 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quote:
+            return i
+        i += 1
+    return len(text) - 1
+
+
+def _close_paren(text: str, start: int) -> int:
+    """Index of the ``)`` closing the ``(`` at *start* (the last index if none)."""
+    depth = 0
+    i = start
+    while i < len(text):
+        ch = text[i]
+        if ch in "'\"":
+            i = _close_quote(text, i) + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(text) - 1
 
 
 class _BudgetExceededError(Exception):
@@ -117,10 +265,32 @@ def _first_literal(text: str, pos: int = 0) -> str:
     return match.group(2) if match else ""
 
 
+@dataclass(frozen=True)
+class TemplateCall:
+    """One component invocation and the arguments it passes by name."""
+
+    ref: str  # component | invocable
+    name: str  # slash-separated, dasherized
+    line: int
+    #: argument -> ``s:x`` | ``a:x`` | ``r:x`` | ``p:x`` | ``g:x`` | ``""`` (``_hash_pairs``).
+    args: dict
+
+
 def scan(text: str) -> list[Invocation]:
     """Return the distinct component, helper and modifier names in *text*."""
+    return scan_calls(text)[0]
+
+
+def scan_calls(text: str) -> tuple[list[Invocation], list[TemplateCall]]:
+    """The distinct names *text* invokes, and each component invocation's arguments."""
     if len(text) > MAX_TEMPLATE_BYTES:
-        return []
+        return [], []
+    calls: list[TemplateCall] = []
+
+    def call(ref: str, name: str, offset: int, args: dict) -> None:
+        if name and len(calls) < MAX_CALLS:
+            calls.append(TemplateCall(ref, name, text.count("\n", 0, offset) + 1, args))
+
     locals_: set[str] = set()
     for match in _BLOCK_PARAMS_RE.finditer(text):
         locals_.update(match.group(1).split())
@@ -208,6 +378,8 @@ def scan(text: str) -> list[Invocation]:
             if literal:
                 ref = {"component": "component", "helper": "helper", "modifier": "modifier"}[name]
                 add(ref, dasherize(literal), offset, "literal")
+                if name == "component" and not in_tag:
+                    call("component", dasherize(literal), offset, _hash_pairs(rest))
             return
         if name in BUILTINS or name == "else":
             return
@@ -217,8 +389,10 @@ def scan(text: str) -> list[Invocation]:
         has_args = bool(rest.strip())
         if block:
             add("component", name, offset, "block")
+            call("component", name, offset, _hash_pairs(rest))
         elif has_args or "-" in name or "/" in name:
             add("invocable", name, offset, "curly")
+            call("invocable", name, offset, _hash_pairs(rest))
 
     def scan_tag(start: int) -> int:
         """Handle the tag opening at *start*; return the index after it."""
@@ -226,11 +400,23 @@ def scan(text: str) -> list[Invocation]:
         if not match:
             return start + 1
         name = match.group(0)
-        if name[0].isupper() and name not in BUILTIN_COMPONENTS and "." not in name:
+        tag_args: dict[str, str] = {}
+        is_component = name[0].isupper() and name not in BUILTIN_COMPONENTS and "." not in name
+        if is_component:
             add("component", _normalise_angle(name), start, "angle")
+            call("component", _normalise_angle(name), start, tag_args)
         i = match.end()
         limit = min(len(text), start + _MAX_SPAN)
         after_equals = False
+        attr = ""
+
+        def tag_arg(code: str) -> None:
+            # Only ``@name=`` is an argument; a plain attribute goes to the element.
+            if is_component and attr.startswith("@"):
+                if len(tag_args) < MAX_CALL_ARGS:
+                    tag_args.setdefault(attr[1:], code)
+                else:
+                    tag_args[ARGS_TRUNCATED] = ""
         while i < limit:
             charge(1)
             ch = text[i]
@@ -243,6 +429,9 @@ def scan(text: str) -> list[Invocation]:
                     continue
                 if not text.startswith("{{!", i):
                     mustache(text[i + 2:end - 2], i, in_tag=not after_equals)
+                    if after_equals:
+                        value = text[i + 2:end - 2].strip()
+                        tag_arg(_action_code(value) or _path_code(value))
                 after_equals = False
                 i = end
                 continue
@@ -260,10 +449,15 @@ def scan(text: str) -> list[Invocation]:
                         continue
                     mustache(inner[k + 2:end - 2], i + 1 + k, in_tag=False)
                     k = inner.find("{{", end)
+                if after_equals:
+                    tag_arg("s:" + inner if _IDENT_RE.fullmatch(inner) else "")
                 i = close + 1
                 after_equals = False
                 continue
             after_equals = ch == "="
+            if after_equals:
+                named = _ATTR_NAME_RE.search(text, max(start, i - 200), i)
+                attr = named.group(1) if named else ""
             i += 1
         return limit
 
@@ -315,4 +509,4 @@ def scan(text: str) -> list[Invocation]:
     return [
         Invocation(ref, name, line, count, syntax)
         for (ref, name), (line, count, syntax) in found.items()
-    ]
+    ], calls

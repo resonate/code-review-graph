@@ -57,14 +57,27 @@ that invoke it.
 6. In a template `{{foo-bar}}` can be a component or a helper. When both exist, the edge stays
    unresolved (`ambiguous`) rather than guess.
 
+7. An action that leaves its class is followed when one handler can be proven
+   (`ember_actions.py`; the edge carries `ember_bubbled`). `this.sendAction('onSave')` runs what the
+   invoking template passed as `onSave`: a name (`onSave="save"`, sent to the template's owner: the
+   component whose template it is, or the route template's controller and then the routes), a
+   closure (`(action "save")`, the owner's own action), `(route-action "save")`, an argument passed
+   on (`onSave=onSave`), or the component's own default (`onSave: 'save'`). `this.send('x')` in a
+   controller or route with no action `x` goes to the routes: the nearest of the route and its
+   parents in `router.js`, and nothing when a deeper route also defines `x` (the URL decides).
+   A call site that reaches two different handlers stays unresolved.
+
 Every pass restarts from the original placeholder (`ember:<kind>:<name>`), so adding or deleting a
 module changes the answer on the next `update`.
 
 ## What it does not store or run
 
 Only identifiers are read: property, service, model, route and component names, and the literal
-that is itself a name (`service('retry')`, `this.route('posts', { path: '/p' })`). Template text,
-attribute values and other string literals are never stored, and project code is never executed.
+that is itself a name (`service('retry')`, `this.route('posts', { path: '/p' })`). Template text
+and other string literals are never stored, and project code is never executed. Of a component
+invocation's arguments only the names are kept, and of their values only an identifier-shaped
+action or property name (`save="saveOrder"`, `(action "save")`, `onSave=onSave`); a class member
+whose value is an identifier-shaped string is kept the same way (`save: 'saveOrder'`).
 Template scanning is bounded (1 MB per file, a fixed work budget, 2,000 distinct names), as is the
 router walk (2,000 routes, 24 levels).
 
@@ -74,6 +87,8 @@ router walk (2,000 routes, 24 levels).
   `store.findRecord(modelName)`, and `path:` set from a variable (kept as a route with
   `path_dynamic`).
 - A service injected in a base class is not seen from a subclass.
+- Actions are not followed through a partial, a `layoutName` template, a `{{component this.which}}`
+  invocation, a modal opened from code, or a component given another `target`.
 - A method the service inherits (from a mixin or `Evented`) is not found in its file. The call keeps
   the service as its claimed endpoint and stays unresolved.
 - A route table built outside `router.js` (for example a separate `routes.js` configuration) is not
