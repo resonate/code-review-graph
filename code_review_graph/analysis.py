@@ -27,6 +27,7 @@ from .graph import (
 )
 from .migrations import TARGET_RESOLUTION_KINDS
 from .parser import is_test_file, normalize_file_path, repo_relative_path
+from .query_cache import CountedCache
 
 logger = logging.getLogger(__name__)
 
@@ -622,6 +623,11 @@ def _sampled_betweenness_igraph(nxg: Any, k: int) -> dict[str, float] | None:
         return None
 
 
+#: Counts the stored betweenness scores (``metadata``) used or recomputed, so ``_cost.cache``
+#: says ``warm`` for a bridge or suggested-questions call answered from them.
+BRIDGE_SCORES = CountedCache("bridge_scores")
+
+
 def _betweenness_scores(store: GraphStore) -> dict[str, float]:
     """Positive betweenness scores of the graph, computed once per graph state.
 
@@ -640,10 +646,13 @@ def _betweenness_scores(store: GraphStore) -> dict[str, float]:
         if cached:
             payload = json.loads(cached)
             if payload.get("signature") == json.loads(json.dumps(signature)):
-                return {str(qn): float(s) for qn, s in payload["scores"].items()}
+                scores_ = {str(qn): float(s) for qn, s in payload["scores"].items()}
+                BRIDGE_SCORES.hit()
+                return scores_
     except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
         logger.warning("Ignoring unreadable bridge score cache", exc_info=True)
 
+    BRIDGE_SCORES.miss()
     scores = {qn: s for qn, s in _compute_betweenness(store).items() if s > 0}
     try:
         store.set_metadata(

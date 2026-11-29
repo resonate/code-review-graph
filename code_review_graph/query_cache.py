@@ -16,23 +16,28 @@ leaned on them. The counters are process-wide: calls that overlap in time see ea
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import threading
 from collections.abc import Callable
 from functools import lru_cache
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, Optional, TypeVar
 
 from . import feign_links as fl
 
 __all__ = [
-    "delta", "format_delta", "method_matches", "normalize_route", "register", "segments",
-    "snapshot",
+    "CountedCache", "delta", "end_ledger", "format_delta", "is_result_cache", "ledger_use",
+    "method_matches", "normalize_route", "note", "register", "segments", "snapshot",
+    "start_ledger",
 ]
 
 F = TypeVar("F", bound=Callable[..., Any])
 
 _LOCK = threading.Lock()
 _REGISTRY: dict[str, Any] = {}
+#: Names of the caches that hold a finished tool answer (as opposed to the small ``lru_cache``
+#: helpers that normalise a route or split a path). ``_cost.cache`` is decided by these.
+_RESULT_NAMES: set[str] = set()
 
 # ``lru_cache`` helpers that already exist elsewhere: (module, attribute). They are registered on
 # the first snapshot, so importing this module does not import them.
@@ -43,11 +48,87 @@ _EXISTING = (
 _existing_done = False
 
 
-def register(name: str, cached: Any) -> Any:
-    """Add *cached* (anything with ``cache_info()``) to the timing log under *name*."""
+def register(name: str, cached: Any, *, result: bool = False) -> Any:
+    """Add *cached* (anything with ``cache_info()``) to the timing log under *name*.
+
+    *result* marks a cache that holds a finished answer or a stored result (the analysis
+    results, the stored betweenness scores): ``_cost.cache`` reads those, and the helper
+    caches only when no result cache was asked.
+    """
     with _LOCK:
         _REGISTRY[name] = cached
+        if result:
+            _RESULT_NAMES.add(name)
     return cached
+
+
+def is_result_cache(name: str) -> bool:
+    """Whether *name* was registered as a result cache."""
+    with _LOCK:
+        return name in _RESULT_NAMES
+
+
+class CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    currsize: int
+
+
+class CountedCache:
+    """Counters for a stored result that is not an ``lru_cache`` (a row in the graph's
+    ``metadata`` table, say): ``hit`` when the stored value was used, ``miss`` when it was
+    worked out again. Registers itself as a result cache under *name*."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._lock = threading.Lock()
+        self._hits = 0
+        self._misses = 0
+        register(name, self, result=True)
+
+    def hit(self) -> None:
+        with self._lock:
+            self._hits += 1
+        note(self.name, True)
+
+    def miss(self) -> None:
+        with self._lock:
+            self._misses += 1
+        note(self.name, False)
+
+    def cache_info(self) -> CacheInfo:
+        with self._lock:
+            return CacheInfo(self._hits, self._misses, 0)
+
+
+#: Result-cache outcomes of the tool call running in this context: ``{name: [hits, misses]}``.
+#: The process-wide counters are shared by calls that overlap in time; this ledger is not, so
+#: one call's miss is never read as another's.
+_LEDGER: contextvars.ContextVar[Optional[dict[str, list[int]]]] = contextvars.ContextVar(
+    "crg_cache_ledger", default=None,
+)
+
+
+def start_ledger() -> contextvars.Token[Optional[dict[str, list[int]]]]:
+    """Begin recording result-cache outcomes for the call running in this context."""
+    return _LEDGER.set({})
+
+
+def end_ledger(token: contextvars.Token[Optional[dict[str, list[int]]]]) -> None:
+    _LEDGER.reset(token)
+
+
+def note(name: str, hit: bool) -> None:
+    """Record one result-cache ask in the running call's ledger, if there is one."""
+    ledger = _LEDGER.get()
+    if ledger is not None:
+        ledger.setdefault(name, [0, 0])[0 if hit else 1] += 1
+
+
+def ledger_use() -> dict[str, tuple[int, int, int]]:
+    """The running call's ledger as ``{name: (hits, misses, 0)}`` (empty with none)."""
+    ledger = _LEDGER.get()
+    return {n: (h, m, 0) for n, (h, m) in (ledger or {}).items()}
 
 
 def cache(name: str, maxsize: int) -> Callable[[F], F]:

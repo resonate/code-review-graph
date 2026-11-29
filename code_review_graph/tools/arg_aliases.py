@@ -91,17 +91,32 @@ def stamp(
     return stamped
 
 
-def cost_of(work_seconds: float, caches: dict[str, tuple[int, int, int]]) -> dict[str, Any]:
+def cost_of(
+    work_seconds: float, caches: dict[str, tuple[int, int, int]],
+    ledger: dict[str, tuple[int, int, int]] | None = None,
+) -> dict[str, Any]:
     """``{"work_ms": int, "cache": "warm" | "cold" | "none"}``: how long the body ran and
     whether it was answered from a registered cache.
 
-    ``cache`` is ``warm`` when the caches were asked and every ask was a hit, ``cold`` when any
-    ask missed, and ``none`` when no cache was asked (the tool has none, or did not use one).
-    Each value in *caches* is ``(hits, misses, size)``.
+    Each value in *caches* is ``(hits, misses, size)`` as the registered caches were asked
+    during the call. The caches that hold a finished answer (``query_cache.register(...,
+    result=True)``) decide: ``cold`` when one of them missed (the answer was worked out),
+    ``warm`` when they were asked and all hit. The small helper caches (route
+    normalisation, path splitting) are read only when no result cache was asked, because a
+    repeat served from a stored answer still misses them for a name it has not met.
+    ``none`` when no cache was asked. *ledger*, when given, is the outcomes this call alone
+    recorded (``query_cache.ledger_use``), which the process-wide *caches* cannot separate
+    from a call that overlaps in time; it replaces *caches* for the result caches.
     """
+    from ..query_cache import is_result_cache
+
     cost: dict[str, Any] = {"work_ms": max(0, int(work_seconds * 1000))}
-    hits = sum(h for h, _m, _s in caches.values())
-    misses = sum(m for _h, m, _s in caches.values())
+    results = {n: v for n, v in (ledger or {}).items() if is_result_cache(n)}
+    if not results:
+        results = {n: v for n, v in caches.items() if is_result_cache(n)}
+    chosen = results or caches
+    hits = sum(h for h, _m, _s in chosen.values())
+    misses = sum(m for _h, m, _s in chosen.values())
     if misses:
         cost["cache"] = "cold"
     elif hits:

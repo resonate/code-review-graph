@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from .constants import env_int
+from .query_cache import note as note_cache
 from .query_cache import register as register_cache
 
 logger = logging.getLogger(__name__)
@@ -174,11 +175,13 @@ class ResultCache:
                 if key in self._data:
                     self._data.move_to_end(key)
                     self._hits += 1
+                    note_cache("analysis_results", True)
                     return copy.deepcopy(self._data[key]), True
                 waiting = self._building.get(key)
                 if waiting is None:
                     self._building[key] = threading.Event()
                     self._misses += 1
+                    note_cache("analysis_results", False)
                     break
             waiting.wait()
         try:
@@ -198,7 +201,7 @@ RESULTS = ResultCache(max_entries=env_int("CRG_ANALYSIS_CACHE_ENTRIES", 8))
 
 # ``_cost.cache`` reads the registered caches; without this the analysis results (dead code,
 # suggested questions, impact radius, graph stats) answered from here reported "none".
-register_cache("analysis_results", RESULTS)
+register_cache("analysis_results", RESULTS, result=True)
 
 
 def cached_on_snapshot(

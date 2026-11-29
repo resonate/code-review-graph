@@ -46,6 +46,7 @@ from ..paging import (
     shown_range,
 )
 from ..parser import is_test_file
+from ..query_cache import CountedCache
 from ..repo_aliases import RepoNameResolver, load_repo_aliases
 from ..repo_cache import (
     INFRASTRUCTURE_RESULTS,
@@ -1024,6 +1025,8 @@ _MAX_UNREADABLE = 20
 
 _STORED = "stored"
 _COMPUTED = "computed"
+#: Stored endpoint indexes used (hit) or worked out from the nodes (miss), for ``_cost.cache``.
+ENDPOINT_INDEX = CountedCache("endpoint_index")
 
 
 def _load_endpoints(
@@ -1059,7 +1062,10 @@ def _load_endpoints_uncached(
         with GraphStore(db_path, read_only=True) as store:
             endpoints = read_endpoint_index(store)
             source = _STORED
+            if endpoints is not None:
+                ENDPOINT_INDEX.hit()
             if endpoints is None:
+                ENDPOINT_INDEX.miss()
                 source = _COMPUTED
                 endpoints = extract_endpoints(store.get_nodes_by_kind(["Endpoint"]), repo_path)
     except (GraphStoreError, sqlite3.Error, OSError, ValueError) as exc:

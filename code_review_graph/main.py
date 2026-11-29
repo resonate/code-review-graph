@@ -517,8 +517,9 @@ async def _offload(
         # otherwise block the event loop before the timeout even starts.
         # Module __getattr__ never serves a bare global lookup, so every lazy
         # name the tool body reads must be in globals() before it runs.
-        from .query_cache import snapshot
+        from .query_cache import snapshot, start_ledger
 
+        start_ledger()
         cache_before.append(snapshot())
         stages["begin"] = time.perf_counter()
         for name in getattr(getattr(work, "__code__", None), "co_names", ()):
@@ -531,11 +532,14 @@ async def _offload(
             outcome[0] = "error"
         if provenance:
             result = _resolve_attr("with_provenance")(result, root)
+        from .query_cache import ledger_use
         from .tools.arg_aliases import cost_of, stamp
 
         result = stamp(
             result, deprecated,
-            cost_of(stages["work_done"] - stages["begin"], _cache_use(cache_before)),
+            cost_of(
+                stages["work_done"] - stages["begin"], _cache_use(cache_before), ledger_use(),
+            ),
         )
         stages["end"] = time.perf_counter()
         return result
