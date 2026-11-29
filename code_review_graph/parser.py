@@ -4048,6 +4048,7 @@ class CodeParser:
         # Repository-wide Java string constants for messaging names; built on first use.
         self._java_const_index_cache = None
         self._module_file_cache: dict[str, Optional[str]] = {}
+        self._python_src_files_cache: Optional[list[str]] = None
         # Ignore patterns per repository boundary, so a resolver never names
         # a path the build will not index; see :meth:`_path_is_indexed`.
         self._ignore_patterns_cache: dict[str, Optional[list[str]]] = {}
@@ -4148,6 +4149,7 @@ class CodeParser:
         self._dbt_model_paths_cache.clear()
         self._java_const_index_cache = None
         self._module_file_cache.clear()
+        self._python_src_files_cache = None
         self._ignore_patterns_cache.clear()
         self._indexed_path_cache.clear()
         self._dir_entries_cache.clear()
@@ -11457,6 +11459,11 @@ class CodeParser:
             if not local or not module:
                 continue
             resolved = self._resolve_module_to_file(module, file_path, "python")
+            if not resolved:
+                # Calls only; the IMPORTS_FROM edge keeps the bare module.
+                resolved = self._resolve_module_to_file(
+                    module, file_path, "python", form="src_layout",
+                )
             if resolved:
                 module_bindings.setdefault(local, set()).add(resolved)
             else:
@@ -23734,6 +23741,7 @@ class CodeParser:
         self._excluded_files = {normalize_file_path(Path(p).resolve()) for p in paths}
         # Drop resolutions cached before the exclusions were applied.
         self._module_file_cache.clear()
+        self._python_src_files_cache = None
         self._python_reexport_cache.clear()
         self._python_module_alias_cache.clear()
 
@@ -23776,6 +23784,31 @@ class CodeParser:
             resolved = self._python_module_alias_target(resolved)
         return resolved
 
+    def _python_src_copy_count(self, candidates: list[str]) -> int:
+        """How many ``<anything>/src/<candidate>`` files the repository holds."""
+        if self._repo_root is None:
+            return 0
+        if self._python_src_files_cache is None:
+            found: list[str] = []
+            skip = {"node_modules", "__pycache__", "site-packages"}
+            for root, dirs, files in os.walk(self._repo_root):
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in skip and not d.startswith(".")
+                    and not d.endswith(("venv", ".egg-info"))
+                ]
+                if "src" in Path(root).relative_to(self._repo_root).parts:
+                    found.extend(
+                        (Path(root) / f).relative_to(self._repo_root).as_posix()
+                        for f in files if f.endswith(".py")
+                    )
+            self._python_src_files_cache = found
+        suffixes = tuple(f"/src/{c}" for c in candidates)
+        return sum(
+            1 for rel in self._python_src_files_cache
+            if ("/" + rel).endswith(suffixes)
+        )
+
     def _python_src_layout_module(
         self, module: str, caller_dir: Path, candidates: list[str],
     ) -> Optional[str]:
@@ -23784,8 +23817,15 @@ class CodeParser:
         A ``src`` layout keeps the package beside, not above, its tests, so the
         walk up from the caller never meets it. The nearest ancestor whose
         ``src/`` holds the module wins; a standard-library name never does.
+
+        Only alias-call binding asks (``form="src_layout"``); the IMPORTS_FROM
+        target stays bare for :mod:`python_resolver`, which owns ambiguity.
+        The same duplicate check applies here: when another ``src/`` tree in
+        the repository holds the module too, nothing is bound.
         """
         if module.split(".", 1)[0] in sys.stdlib_module_names:
+            return None
+        if self._python_src_copy_count(candidates) > 1:
             return None
         current = caller_dir
         while True:
@@ -23902,7 +23942,9 @@ class CodeParser:
                 if self._repo_root is not None and current == self._repo_root:
                     break
                 current = current.parent
-            return self._python_src_layout_module(module, caller_dir, candidates)
+            if form == "src_layout":
+                return self._python_src_layout_module(module, caller_dir, candidates)
+            return None
 
         elif language in ("javascript", "typescript", "tsx", "vue"):
             if module.startswith("."):
