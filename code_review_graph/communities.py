@@ -1499,14 +1499,25 @@ def detect_communities(
     """
     # Detection reads only kind and endpoints, so skip building a GraphEdge
     # (and decoding its JSON extra) for every edge in the graph.
+    #
+    # Both lists are read in name order, never in row order. Leiden numbers its
+    # vertices by position in the node list and breaks ties by vertex number,
+    # and the owner of a doubly-contained node is the first edge read. An
+    # update re-inserts a changed file's rows at the tail of both tables, so
+    # row order would give the same graph different communities after an
+    # update than after a full build.
     all_edges: Sequence[GraphEdge | _CommunityEdge] = [
         _CommunityEdge(row[0], row[1], row[2])
         for row in store._conn.execute(
-            "SELECT kind, source_qualified, target_qualified FROM edges"
+            "SELECT kind, source_qualified, target_qualified FROM edges "
+            "ORDER BY source_qualified, target_qualified, kind"
         ).fetchall()
     ]
     # Gather all nodes (exclude File nodes to focus on code entities)
-    unique_nodes = store.get_all_nodes(exclude_files=True)
+    unique_nodes = sorted(
+        store.get_all_nodes(exclude_files=True),
+        key=lambda node: (node.qualified_name, node.kind),
+    )
 
     logger.debug(
         "Loaded %d unique nodes, %d edges",
