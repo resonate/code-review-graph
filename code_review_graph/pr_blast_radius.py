@@ -986,7 +986,7 @@ def _is_new_before(before: str) -> bool:
         head = before[:cut].rstrip()
     else:
         return False
-    return head.endswith("new") and not head[:-3][-1:] in _IDENT_CHARS
+    return head.endswith("new") and head[:-3][-1:] not in _IDENT_CHARS
 
 
 def _separator_receiver(before: str) -> Optional[tuple[str, int]]:
