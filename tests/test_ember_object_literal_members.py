@@ -63,8 +63,10 @@ const other = { notExtend: function () {} };
 helper({ inCall: function () {} });
 """)
     assert not (_functions(nodes) & {
-        "dyn", "dash-key", "computedOne", "wrapped", "nested", "notExtend", "inCall",
+        "dyn", "dash-key", "computedOne", "wrapped", "notExtend", "inCall",
     })
+    # A member of the literal's ``actions`` object is a node since round 16.
+    assert "nested" in _functions(nodes)
 
 
 def test_mixin_create_and_reopen_literals_count(tmp_path: Path) -> None:

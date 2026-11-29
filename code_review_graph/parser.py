@@ -4594,6 +4594,16 @@ class CodeParser:
             self._emit_ember_reexports(tree.root_node, file_path_str, language, edges)
 
         if language in ("javascript", "typescript", "tsx"):
+            # The function a module exports by default, so a default import under
+            # another local name can be bound to it (round 16, ``ember_resolver``).
+            default_name = js_api_extract._default_export_name(tree.root_node)
+            if default_name and any(
+                n.name == default_name and n.kind == "Function" and not n.parent_name
+                for n in nodes
+            ):
+                nodes[0].extra["js_default_export"] = default_name
+
+        if language in ("javascript", "typescript", "tsx"):
             self._emit_js_api_endpoints(
                 tree.root_node, source, path, file_path_str, language, test_file,
                 nodes, edges,
@@ -8840,6 +8850,21 @@ class CodeParser:
                         extra=edge.extra,
                     )
                     resolved.append(edge)
+                    continue
+            if (
+                edge.kind in ("CALLS", "REFERENCES")
+                and "::" not in edge.target
+                and edge.extra.get("ember_this") == "own"
+            ):
+                # ``this.load()`` inside a member of an Ember ``extend`` literal
+                # that itself declares ``load`` (round 16): the same-file member,
+                # whatever an imported mixin also calls ``load``.
+                own = [q for q, parent in symbols.get(edge.target, []) if parent is None]
+                if len(own) == 1:
+                    resolved.append(EdgeInfo(
+                        kind=edge.kind, source=edge.source, target=own[0],
+                        file_path=edge.file_path, line=edge.line, extra=edge.extra,
+                    ))
                     continue
             if edge.kind in ("CALLS", "REFERENCES") and "::" not in edge.target:
                 # JS/TS calls retain their full member expression as evidence
