@@ -63,7 +63,7 @@ from ..incremental import (
     path_within_repo,
 )
 from ..paging import CursorError, Page, make_scope, paginate, shown_range
-from ..parser import is_test_file, normalize_file_path, repo_relative_path
+from ..parser import _TEST_RUNNER_NAMES, is_test_file, normalize_file_path, repo_relative_path
 from ..search import hybrid_search
 from ..uncertainty import (
     empty_impact_confidence,
@@ -378,6 +378,64 @@ def _cursor_offset(cursor: str | None, scope: str, stamp: str) -> int:
     if not cursor:
         return 0
     return _window_page([], 2**62, 0, 1, 1, cursor, scope, stamp).offset
+
+
+def _member_name(qualified: str) -> str:
+    """The last name of a qualified name: ``run`` of ``a/b.py::Job.run``."""
+    return qualified.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+
+
+#: Members of a class or file whose callers ``tests_for`` reads, at most.
+_MAX_TEST_CALLER_TARGETS = 200
+
+
+def _test_file_callers(
+    store: GraphStore, root: Path, node: GraphNode | None, qn: str, seen: set[str],
+) -> list[tuple[GraphNode, list[GraphEdge]]]:
+    """Callers of *qn* that live in a test file and are not in *seen*, with their call sites.
+
+    Only ``CALLS`` edges bound to the node count (a bare name proves nothing). A class or
+    file target also answers for the functions it holds. A caller that is itself one of the
+    targets is left out. Rows are ordered by file and first call line.
+    """
+    targets = [qn]
+    if node is not None and node.kind in ("Class", "File"):
+        pending = [qn]
+        known = {qn}
+        while pending and len(targets) < _MAX_TEST_CALLER_TARGETS:
+            for edge in store.iter_edges_by_source(pending.pop()):
+                if edge.kind != "CONTAINS" or edge.target_qualified in known:
+                    continue
+                known.add(edge.target_qualified)
+                targets.append(edge.target_qualified)
+                pending.append(edge.target_qualified)
+    target_set = set(targets)
+    by_caller: dict[str, list[GraphEdge]] = {}
+    for target_qn in targets[:_MAX_TEST_CALLER_TARGETS]:
+        # ``test("name") { ... }`` in a suite is the test framework's call. Where the graph
+        # bound it to a production function that happens to be called ``test`` (through a
+        # wildcard import), the row would be wrong, so such a name gets no rows here.
+        if _member_name(target_qn) in _TEST_RUNNER_NAMES:
+            continue
+        for edge in store.iter_edges_by_target(target_qn):
+            if (
+                edge.kind != "CALLS"
+                or edge.target_resolution == RESOLUTION_UNRESOLVED
+                or edge.source_qualified in seen
+                or edge.source_qualified in target_set
+                or not is_test_file(edge.file_path, root)
+            ):
+                continue
+            by_caller.setdefault(edge.source_qualified, []).append(edge)
+    rows: list[tuple[GraphNode, list[GraphEdge]]] = []
+    for source, sites in by_caller.items():
+        caller = store.get_node(source)
+        if caller is None or not is_test_file(caller.file_path, root):
+            continue
+        sites.sort(key=lambda e: (e.file_path, e.line))
+        rows.append((caller, sites))
+    rows.sort(key=lambda row: (row[1][0].file_path, row[1][0].line, row[0].qualified_name))
+    return rows
 
 
 def _attach_call_site(
@@ -2819,6 +2877,19 @@ def query_graph(
                 result["inferred_by"] = "ambiguous_call"
                 add_result(result)
                 seen.add(test_qn)
+            # A test does not have to be a Test node: a Scala suite body, a spec
+            # written at file level and a test script are File or helper nodes in a
+            # test file. A bound call from one is a test of the target, named with
+            # its call site and labelled, since the graph did not parse it as a test.
+            for caller, sites in _test_file_callers(store, root, node, qn, seen):
+                result = node_to_dict(caller)
+                result["indirect"] = False
+                result["inferred_by"] = "test_file_caller"
+                _attach_call_site(result, sites[0])
+                if len(sites) > 1:
+                    result["call_site_count"] = len(sites)
+                add_result(result)
+                seen.add(caller.qualified_name)
             # Also search by naming convention
             name = node.name if node else target
             cpp_overload_set = bool(
