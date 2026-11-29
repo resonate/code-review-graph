@@ -25,6 +25,8 @@ import json
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from .java_calls import OverloadChooser
+
 if TYPE_CHECKING:
     from .graph import GraphStore
 
@@ -207,16 +209,39 @@ def resolve_spring_di_calls(store: GraphStore) -> dict:
     # Also index Function nodes so selected implementations resolve to their
     # exact file/class method, without homonym collisions.
     method_to_qual: dict[tuple[str, str], str] = {}
+    # Overloads of one method name in one class: qualified name -> parameters.
+    declared_overloads: dict[tuple[str, str], dict[str, Optional[str]]] = {}
     for row in conn.execute(
-        "SELECT name, qualified_name, parent_name, file_path FROM nodes "
+        "SELECT name, qualified_name, parent_name, file_path, params FROM nodes "
         "WHERE kind IN ('Function', 'Test') AND language = 'java' AND parent_name IS NOT NULL"
     ).fetchall():
         class_qual = f"{row['file_path']}::{row['parent_name']}"
         method_to_qual[(class_qual, row["name"])] = row["qualified_name"]
+        declared_overloads.setdefault((class_qual, row["name"]), {})[
+            row["qualified_name"]
+        ] = row["params"]
         bare_key = (row["parent_name"].split(".")[-1], row["name"])
         previous = method_to_qual.get(bare_key)
         if previous is None or len(row["qualified_name"]) < len(previous):
             method_to_qual[bare_key] = row["qualified_name"]
+
+    chooser = OverloadChooser(conn, lambda: None)
+
+    def class_method(class_qual: str, name: str, extra: dict) -> tuple[bool, Optional[str]]:
+        """The method node of *class_qual* named *name* that a call means.
+
+        Returns ``(ambiguous, qualified)``. A name the class declares once gives
+        that node. A name it overloads gives the one declaration the call's
+        argument count, then its argument types, single out
+        (``OverloadChooser.choose_declared``); when none can be proven the call
+        is ambiguous and must not be bound to whichever overload the index
+        happens to hold last (round 15).
+        """
+        declarations = declared_overloads.get((class_qual, name), {})
+        if len(declarations) > 1:
+            chosen = chooser.choose_declared(extra, declarations)
+            return (chosen is None, chosen)
+        return (False, method_to_qual.get((class_qual, name)))
 
     node_is_test = {
         row["qualified_name"]: bool(row["is_test"])
@@ -341,14 +366,19 @@ def resolve_spring_di_calls(store: GraphStore) -> dict:
         new_target: Optional[str] = None
         if len(impls) == 1:
             fallback = f"{impls[0]}.{method_name}"
-            new_target = method_to_qual.get((impls[0], method_name)) or fallback
+            ambiguous, found = class_method(impls[0], method_name, extra)
+            if ambiguous:
+                continue
+            new_target = found or fallback
         elif len(impls) > 1:
             # Bind only to a method node that exists, so the relink pass keeps the edge.
             chosen = _select_implementation(
                 impls, spring_beans, qualifier, qualifier_dynamic, receiver,
             )
             if chosen is not None:
-                chosen_target = method_to_qual.get((chosen[0], method_name))
+                ambiguous, chosen_target = class_method(chosen[0], method_name, extra)
+                if ambiguous:
+                    continue
                 if chosen_target:
                     new_target, spring_extra = chosen_target, chosen[1]
         if new_target is None:
@@ -356,9 +386,10 @@ def resolve_spring_di_calls(store: GraphStore) -> dict:
             declared_classes = class_quals_by_type.get(type_key, set())
             if len(declared_classes) == 1:
                 declared_class = next(iter(declared_classes))
-                new_target = method_to_qual.get(
-                    (declared_class, method_name),
-                ) or f"{declared_class}.{method_name}"
+                ambiguous, found = class_method(declared_class, method_name, extra)
+                if ambiguous:
+                    continue
+                new_target = found or f"{declared_class}.{method_name}"
             else:
                 fallback = f"{injected_type}.{method_name}"
                 new_target = method_to_qual.get((type_bare, method_name)) or fallback

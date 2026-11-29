@@ -398,14 +398,54 @@ def _impossible_self_call(params: Optional[str], extra: Mapping[str, Any]) -> bo
     return count is not None and count != argc
 
 
+def _wrong_arity(params: Optional[str], extra: Mapping[str, Any]) -> bool:
+    """Whether a call of known argument count cannot be to this fixed-arity method."""
+    argc = extra.get("argc")
+    if not isinstance(argc, int) or isinstance(argc, bool):
+        return False
+    count = parameter_count(params)
+    return count is not None and count != argc
+
+
+def drop_wrong_arity_candidates(
+    conn: sqlite3.Connection, candidates: Sequence[str], extra: Mapping[str, Any],
+) -> list[str]:
+    """The candidates a Java call of known argument count can still mean.
+
+    A method with a fixed parameter count that differs from the call's argument
+    count is not applicable, so it cannot be the callee; the call reaches an
+    overload the graph does not hold (an inherited or injected client's).
+    Variable-arity and unreadable parameter lists, and candidates that are not
+    methods, stay.
+    """
+    argc = extra.get("argc")
+    if not isinstance(argc, int) or isinstance(argc, bool) or not candidates:
+        return list(candidates)
+    placeholders = ",".join("?" for _ in candidates)
+    rows = conn.execute(
+        "SELECT qualified_name, params, kind FROM nodes "  # nosec B608
+        f"WHERE qualified_name IN ({placeholders})",
+        tuple(candidates),
+    ).fetchall()
+    wrong = {
+        row[0] for row in rows
+        if row[2] in ("Function", "Test") and _wrong_arity(row[1], extra)
+    }
+    return [candidate for candidate in candidates if candidate not in wrong]
+
+
 def unbind_impossible_self_calls(nodes: Sequence[Any], edges: list, qualify: Callable) -> list:
-    """Give a Java self-call that cannot be recursion back its bare name.
+    """Give a Java call that cannot reach its bound method back its bare name.
 
     The parse-time same-file binder names the caller for ``getObject(a, b)``
     inside the one-parameter ``getObject(s)`` (the two-parameter overload is
-    inherited) and for ``this::visit`` inside ``visit``. The graph pass then
-    decides again with the inheritance data. A name two definitions share is
-    left to the store's collision handling.
+    inherited) and for ``this::visit`` inside ``visit``. It likewise names the
+    one-parameter ``getObject(s)`` for a ``getObject(a, b)`` written anywhere in
+    the class: a call whose argument count differs from the only declaration's
+    fixed parameter count is not a call to it (Java overload resolution needs an
+    applicable method), so it reaches an inherited or injected overload. The
+    graph pass then decides again with the inheritance data. A name two
+    definitions share is left to the store's collision handling.
     """
     params: dict[str, Optional[str]] = {}
     names: dict[str, str] = {}
@@ -423,13 +463,16 @@ def unbind_impossible_self_calls(nodes: Sequence[Any], edges: list, qualify: Cal
     for edge in edges:
         if (
             edge.kind == "CALLS"
-            and edge.source == edge.target
-            and edge.source in params
-            and edge.source not in shared
-            and _impossible_self_call(params[edge.source], edge.extra or {})
+            and edge.target in params
+            and edge.target not in shared
+            and (
+                _impossible_self_call(params[edge.target], edge.extra or {})
+                if edge.source == edge.target
+                else _wrong_arity(params[edge.target], edge.extra or {})
+            )
         ):
             edge = type(edge)(
-                kind=edge.kind, source=edge.source, target=names[edge.source],
+                kind=edge.kind, source=edge.source, target=names[edge.target],
                 file_path=edge.file_path, line=edge.line, extra=edge.extra,
             )
         out.append(edge)
@@ -674,6 +717,27 @@ class OverloadChooser:
         if chosen is not None:
             return chosen
         return self._by_argument_types(argc, declarations, arg_types)
+
+    def choose_declared(
+        self, extra: Mapping[str, Any], declarations: Mapping[str, Optional[str]],
+    ) -> Optional[str]:
+        """The declaration of one class a call means, from argument count then types.
+
+        For callers that already know the class (a Spring-injected receiver) and
+        so have no inherited-overload question to answer.
+        """
+        argc = extra.get("argc")
+        if not isinstance(argc, int) or isinstance(argc, bool) or len(declarations) < 2:
+            return None
+        chosen = select_overload(argc, declarations)
+        if chosen is not None:
+            return chosen
+        arg_types = extra.get("arg_types")
+        if isinstance(arg_types, list) and len(arg_types) == argc and all(
+            item is None or isinstance(item, str) for item in arg_types
+        ):
+            return self._by_argument_types(argc, declarations, tuple(arg_types))
+        return None
 
     def _by_argument_types(
         self, argc: int, declarations: Mapping[str, Optional[str]],

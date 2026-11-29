@@ -56,7 +56,7 @@ from .constants import (
 )
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
-from .java_calls import OverloadChooser, self_call_impossible
+from .java_calls import OverloadChooser, drop_wrong_arity_candidates, self_call_impossible
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -4398,6 +4398,18 @@ class GraphStore:
                 # caller takes (an inherited overload), or is a method
                 # reference: not a recursive call (round 14).
                 supported = []
+            if (
+                supported
+                and kind == "CALLS"
+                and endpoint == "target_qualified"
+                and caller_language == "java"
+            ):
+                # Every candidate takes a different number of arguments, so none
+                # is applicable: the call reaches an overload held elsewhere
+                # (round 15). Mixed candidates are left to the overload chooser,
+                # which also checks for an inherited overload of the same arity.
+                if not drop_wrong_arity_candidates(conn, supported, edge_extra):
+                    supported = []
             by_arity = False
             if len(supported) > 1 and kind == "CALLS" and endpoint == "target_qualified":
                 chosen_overload = overloads.choose(edge_extra, supported)
