@@ -56,6 +56,7 @@ from .constants import (
 )
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
+from .java_calls import OverloadChooser
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -123,7 +124,10 @@ def _ambiguous_collision_extra(extra: dict, base: str, candidates: list[str]) ->
     # The unsuffixed definition first, then a stable order, so a re-store and
     # a settle pass write the same list.
     candidates = sorted(candidates, key=lambda candidate: (candidate != base, candidate))
-    marked = {key: value for key, value in extra.items() if key not in _AMBIGUITY_KEYS}
+    marked = {
+        key: value for key, value in extra.items()
+        if key not in _AMBIGUITY_KEYS and key != OVERLOAD_BY_ARITY_KEY
+    }
     marked.update({
         "ambiguous_targets": candidates[:_COLLISION_CANDIDATE_LIMIT],
         "ambiguous_target_count": len(candidates),
@@ -135,11 +139,20 @@ def _ambiguous_collision_extra(extra: dict, base: str, candidates: list[str]) ->
     return marked
 
 
+def _arity_bound_extra(extra: dict, base: str) -> dict:
+    """*extra* for a call bound to one overload by its argument count."""
+    bound = _bound_collision_extra(extra)
+    bound[_COLLISION_ENDPOINT_KEY] = base
+    bound[OVERLOAD_BY_ARITY_KEY] = True
+    return bound
+
+
 def _bound_collision_extra(extra: dict) -> dict:
     """*extra* once its collision has gone and one definition is left."""
     bound = {
         key: value for key, value in extra.items()
-        if key not in _AMBIGUITY_KEYS and key != _COLLISION_ENDPOINT_KEY
+        if key not in _AMBIGUITY_KEYS
+        and key not in (_COLLISION_ENDPOINT_KEY, OVERLOAD_BY_ARITY_KEY)
     }
     if bound.get("confidence_tier") == _COLLISION_AMBIGUOUS_TIER:
         bound.pop("confidence_tier")
@@ -559,6 +572,11 @@ _SCORE_INFERRED = 0.8
 _SCORE_AMBIGUOUS = 0.4
 _SCORE_UNRESOLVED = 0.2
 
+#: Set on a Java call bound to the one overload that takes as many parameters
+#: as the call passes arguments. The collision identity stays under
+#: ``collision_endpoint`` so every later pass chooses again from the same facts.
+OVERLOAD_BY_ARITY_KEY = "overload_by_arity"
+
 #: Keys a resolver leaves on an edge it bound. Each means the source did not
 #: name this node outright.
 _RESOLVER_BOUND_KEYS = (
@@ -568,6 +586,7 @@ _RESOLVER_BOUND_KEYS = (
     "ember_resolved",
     "jooq_resolved",
     INHERITED_ENDPOINT_KEY,
+    OVERLOAD_BY_ARITY_KEY,
     "rescript_open_module",
     "scala_resolved",
     "scoped_resolved",
@@ -1652,11 +1671,33 @@ class GraphStore:
             return known[base]
 
         updates: list[tuple[str, str, str, float, str, str | None, int]] = []
+        inheritance_cache: list[InheritanceIndex] = []
+
+        def inheritance() -> InheritanceIndex:
+            if not inheritance_cache:
+                import_targets, _, raw_imports = self._import_evidence()
+                inheritance_cache.append(
+                    InheritanceIndex(conn, import_targets, raw_imports),
+                )
+            return inheritance_cache[0]
+
+        chooser = OverloadChooser(conn, inheritance)
 
         def settle(row: sqlite3.Row, column: str, extra: dict, base: str) -> None:
             candidates = current(base)
             endpoint = row[column]
-            if len(candidates) > 1:
+            chosen = (
+                chooser.choose(extra, candidates)
+                if len(candidates) > 1
+                and row["kind"] == "CALLS"
+                and column == "target_qualified"
+                else None
+            )
+            if chosen is not None:
+                new_endpoint = chosen
+                new_extra = _arity_bound_extra(extra, base)
+                score, tier, resolution = _SCORE_INFERRED, TIER_INFERRED, "direct"
+            elif len(candidates) > 1:
                 new_endpoint = _plain_collision_name(base)
                 new_extra = _ambiguous_collision_extra(extra, base, candidates)
                 score, tier, resolution = (
@@ -3150,6 +3191,18 @@ class GraphStore:
         """
         receiver = edge_extra.get("receiver")
         owner: Optional[str]
+        if caller_language == "java" and receiver == "super":
+            # ``super.run()`` runs an ancestor's method, never the calling
+            # class's own, so a same-named method in this file is no answer. The
+            # nearest ancestor that declares it, or nothing: a parent outside
+            # the graph may hold it. In an anonymous class ``super`` is the
+            # anonymous class's parent, which the graph has no node for.
+            if not caller_class or edge_extra.get("super_scope") == "anonymous":
+                return [], None
+            inherited = inheritance.inherited_method(caller_class, bare_name)
+            if inherited is None:
+                return [], None
+            return [inherited], caller_class
         if (
             caller_language == "java"
             and caller_class
@@ -3263,6 +3316,10 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if edge_extra.get("super_scope"):
+            # An unresolved ``super.run()`` names no class in the graph, so the
+            # method name alone attributes it to every ``run``.
+            return False
         if "receiver_binding" not in edge_extra:
             owner = _claimed_owner(edge_extra)
             if (
@@ -3420,7 +3477,13 @@ class GraphStore:
                 claimed = extra.get(CLAIMED_ENDPOINT_KEY)
                 if isinstance(managed, str):
                     written = managed
-                elif any(key in extra for key in _RESOLVER_BOUND_KEYS) or (
+                elif any(
+                    key in extra for key in _RESOLVER_BOUND_KEYS
+                    # The Spring pass names the injected type before the settle
+                    # pass finds that type lacks the method; the claim it leaves
+                    # is the class the declaration was read from.
+                    if not (key == "spring_resolved" and isinstance(claimed, str))
+                ) or (
                     "ambiguous_targets" in extra or "unresolved_targets" in extra
                 ):
                     # Another resolver owns this endpoint.
@@ -4176,6 +4239,7 @@ class GraphStore:
         # into memory (millions of rows on large graphs, issue #721).
         bare_edges = conn.execute(select_sql, (kind,))
         inheritance = InheritanceIndex(conn, import_targets, raw_imports)
+        overloads = OverloadChooser(conn, lambda: inheritance)
         # The function making the call: the edge's source for CALLS, and its
         # target for TESTED_BY, whose source is the callee.
         caller_column = (
@@ -4312,6 +4376,12 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+            by_arity = False
+            if len(supported) > 1 and kind == "CALLS" and endpoint == "target_qualified":
+                chosen_overload = overloads.choose(edge_extra, supported)
+                if chosen_overload is not None:
+                    supported = [chosen_overload]
+                    by_arity = True
             managed = raw_key in edge_extra
             if (
                 len(supported) != 1
@@ -4322,6 +4392,10 @@ class GraphStore:
                 continue
             desired_extra = dict(edge_extra)
             desired_extra[raw_key] = bare_name
+            if by_arity:
+                desired_extra[OVERLOAD_BY_ARITY_KEY] = True
+            else:
+                desired_extra.pop(OVERLOAD_BY_ARITY_KEY, None)
             if inherited_through and len(supported) == 1:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:

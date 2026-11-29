@@ -278,6 +278,30 @@ class InheritanceIndex:
             self._inherited[key] = self._walk(class_name, method)
         return self._inherited[key]
 
+    def ancestor_declares(self, class_name: str, method: str) -> bool:
+        """Does any ancestor the graph can name declare *method* itself?
+
+        For deciding whether a call on *class_name* may mean an inherited
+        overload instead of one the class declares. Parents the graph cannot
+        name are not followed, so this is a floor, not proof of absence.
+        """
+        seen = {class_name}
+        frontier = [class_name]
+        for _ in range(_MAX_DEPTH):
+            if not frontier:
+                return False
+            next_frontier: list[str] = []
+            for current in frontier:
+                for parent in self._parents_of(current)[0]:
+                    if parent in seen:
+                        continue
+                    seen.add(parent)
+                    if (parent, method) in self._methods:
+                        return True
+                    next_frontier.append(parent)
+            frontier = next_frontier
+        return True
+
     # -- Internals ------------------------------------------------------------
 
     @staticmethod

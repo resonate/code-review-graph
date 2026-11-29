@@ -2501,13 +2501,17 @@ class TestQualifiedNameCollisionLifecycle:
 
 class TestUnevidencedCallsToDuplicates:
     """A call that cannot choose between same-file duplicates claims neither
-    (#585, as #586 was refused for); one with evidence keeps its binding."""
+    (#585, as #586 was refused for); one with evidence keeps its binding.
+
+    The overloads share an arity: overloads of different arity are chosen by
+    the call's argument count (round 12, ``test_java_super_and_overload_calls.py``).
+    """
 
     SHAPES = (
         "public class Shapes {\n"
         "    public int area(int side) { return side * side; }\n"
-        "    public int area(int w, int h) { return w * h; }\n"
-        "    public int rect() { return area(2, 3); }\n"
+        "    public int area(long side) { return (int) (side * side); }\n"
+        "    public int rect() { return area(2); }\n"
         "}\n"
     )
 
