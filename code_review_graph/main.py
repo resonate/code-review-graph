@@ -1785,7 +1785,11 @@ async def refactor_tool(
     - dead_code: Find unreferenced functions/classes (no callers, tests, or
       importers, and not entry points). Rows carry a ``reason`` and the reply a
       ``confidence`` sentence on what the graph cannot see (dynamic dispatch, reflection,
-      framework wiring); treat rows as candidates and check them.
+      framework wiring); treat rows as candidates and check them. ``no_callers`` is the
+      general reason; ``decorated_function_check_registration``,
+      ``nested_function_check_value_use``, ``prototype_method_check_instance_dispatch``,
+      ``bean_accessor_check_reflection`` and ``subclass_method_check_base_dispatch`` mark
+      rows probably still in use. They stay in the list; ``counts_by_reason`` tallies them.
     - suggest: Get community-driven refactoring suggestions (move misplaced
       functions, remove dead code).
 

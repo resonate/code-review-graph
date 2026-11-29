@@ -3516,7 +3516,17 @@ DEAD_CODE_REASONS = (
     "test_support_code",
     "interface_method_declaration_check_implementation",
     "sql_routine",
+    "decorated_function_check_registration",
+    "nested_function_check_value_use",
+    "prototype_method_check_instance_dispatch",
+    "bean_accessor_check_reflection",
+    "subclass_method_check_base_dispatch",
 )
+
+#: ``get``/``is``/``set`` followed by an upper-case letter: a JavaBean accessor name.
+_BEAN_ACCESSOR_RE = re.compile(r"^(?:get|is|set)[A-Z]\w*$")
+#: The most lines a method may span and still count as a plain accessor.
+_BEAN_ACCESSOR_MAX_LINES = 5
 
 
 def dead_code_kind_group(row: dict[str, Any]) -> str:
@@ -3527,6 +3537,73 @@ def dead_code_kind_group(row: dict[str, Any]) -> str:
     return kind.lower() or "unknown"
 
 
+def _is_bean_accessor(node: GraphNode) -> bool:
+    """A Java method named ``getX``/``isX``/``setX`` with a bean-shaped signature and size.
+
+    Getters take no parameter, setters exactly one, and the body is a few lines. Jackson,
+    Spring data binding, JPA and Geode call these by reflection, so the graph sees no caller.
+    """
+    if node.language != "java" or not node.parent_name:
+        return False
+    if not _BEAN_ACCESSOR_RE.match(node.name):
+        return False
+    if (node.line_end or 0) - (node.line_start or 0) + 1 > _BEAN_ACCESSOR_MAX_LINES:
+        return False
+    params = (node.params or "").strip()
+    inner = params[1:-1].strip() if params.startswith("(") and params.endswith(")") else None
+    if inner is None:
+        return False
+    count = 0 if not inner else inner.count(",") + 1
+    return count == (1 if node.name.startswith("set") else 0)
+
+
+def _enclosing_function(store: GraphStore, node: GraphNode, spans: dict[str, list[Any]]) -> bool:
+    """True if another Function node of the same file spans *node* (a local ``def``)."""
+    if node.file_path not in spans:
+        spans[node.file_path] = [
+            (n.qualified_name, n.line_start or 0, n.line_end or 0)
+            for n in store.get_nodes_by_file(node.file_path)
+            if n.kind == "Function"
+        ]
+    start, end = node.line_start or 0, node.line_end or 0
+    return any(
+        qn != node.qualified_name and s <= start and e >= end and (s, e) != (start, end)
+        for qn, s, e in spans[node.file_path]
+    )
+
+
+def _dead_code_node_reason(
+    store: GraphStore,
+    row: dict[str, Any],
+    spans: dict[str, list[Any]],
+    base_cache: dict[str, bool],
+) -> Optional[str]:
+    """Reason for a row left at ``no_callers``, read from its node and edges, or ``None``."""
+    if row.get("kind") != "Function":
+        return None
+    node = store.get_node(str(row.get("qualified_name") or ""))
+    if node is None:
+        return None
+    decorators = node.extra.get("decorators")
+    if decorators:
+        return "decorated_function_check_registration"
+    if ".prototype." in node.name:
+        return "prototype_method_check_instance_dispatch"
+    if not node.parent_name and _enclosing_function(store, node, spans):
+        return "nested_function_check_value_use"
+    if _is_bean_accessor(node):
+        return "bean_accessor_check_reflection"
+    if node.parent_name:
+        parent_qn = f"{node.file_path}::{node.parent_name}"
+        if parent_qn not in base_cache:
+            base_cache[parent_qn] = any(
+                e.kind in ("IMPLEMENTS", "INHERITS") for e in store.get_edges_by_source(parent_qn)
+            )
+        if base_cache[parent_qn]:
+            return "subclass_method_check_base_dispatch"
+    return None
+
+
 def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str]:
     """Return a short reason per dead-code row, from :data:`DEAD_CODE_REASONS`.
 
@@ -3534,11 +3611,21 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
     ``interface_method_declaration_check_implementation``: a method whose parent type
     has implementors/subtypes, so the declaration may be reached through an
     implementation. ``test_support_code``: the symbol sits in a test helper path.
+    Five more reasons mark a row that is probably still in use although the graph sees no
+    caller; each stays in the list under its own name: ``decorated_function_check_registration``
+    (a decorator may register it), ``nested_function_check_value_use`` (a local function,
+    usually passed or returned by name), ``prototype_method_check_instance_dispatch``
+    (a JavaScript ``X.prototype.m``, called through an instance),
+    ``bean_accessor_check_reflection`` (a short Java getter or setter) and
+    ``subclass_method_check_base_dispatch`` (a method of a class that extends or implements
+    another type, so a call through the base type reaches it).
     ``no_callers`` is the general case. Best effort: any lookup failure falls back to
     ``no_callers``.
     """
     reasons: list[str] = []
     parent_cache: dict[str, bool] = {}
+    spans: dict[str, list[Any]] = {}
+    base_cache: dict[str, bool] = {}
     for row in rows:
         reason = "no_callers"
         try:
@@ -3557,6 +3644,8 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
                     reason = "interface_method_declaration_check_implementation"
             if reason == "no_callers" and row.get("test_support"):
                 reason = "test_support_code"
+            if reason == "no_callers":
+                reason = _dead_code_node_reason(store, row, spans, base_cache) or reason
         except Exception:  # best effort only
             reason = "no_callers"
         reasons.append(reason)

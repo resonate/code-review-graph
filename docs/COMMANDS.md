@@ -1145,6 +1145,20 @@ edit carries the `column` where the old name starts and its `site` (`definition`
 replaces the name only there. An edit that no longer matches the file is skipped
 and counted in `edits_skipped`.
 
+Every `dead_code` row has a `reason` from a closed set, and `counts_by_reason` tallies the
+whole list. `no_callers` is the general case. `test_support_code`, `sql_routine` and
+`interface_method_declaration_check_implementation` mark rows that need a different check.
+Five reasons mark a row that is probably still in use although the graph sees no caller;
+the row stays in the list under its own name: `decorated_function_check_registration`
+(a decorator may register it), `nested_function_check_value_use` (a local function, usually
+passed or returned by name), `prototype_method_check_instance_dispatch` (a JavaScript
+`X.prototype.m`, called through an instance), `bean_accessor_check_reflection` (a short Java
+getter or setter that Jackson, Spring or JPA call by reflection) and
+`subclass_method_check_base_dispatch` (a method of a class that extends or implements another
+type, so a call through the base type reaches it). The reason is read from the node and its
+edges only; a bound method passed as a value (`executor.submit(self.run)`) or a shell
+`trap handler EXIT` is not recognised and stays `no_callers`.
+
 #### `apply_refactor_tool`
 ```
 refactor_id: str             # ID from a prior refactor_tool call
