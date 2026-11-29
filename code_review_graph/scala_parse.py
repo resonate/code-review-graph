@@ -372,7 +372,10 @@ def _scope_table(scope) -> dict[str, list[tuple[int, dict]]]:
             elif stmt.type == "function_definition":
                 name_node = stmt.child_by_field_name("name")
                 if name_node is not None:
-                    add(_text(name_node), -1, {"local": True})
+                    info = {"local": True}
+                    if kind == "template_body":
+                        info["member_def"] = True
+                    add(_text(name_node), -1, info)
             elif stmt.type == "given_definition":
                 name_node = next(
                     (c for c in stmt.children if c.type == "identifier"), None,
@@ -547,3 +550,90 @@ def call_extra(node, name: str) -> dict:
         if key in binding:
             extra[f"scala_receiver_{key}"] = binding[key]
     return extra
+
+
+# ---------------------------------------------------------------------------
+# Methods used as values
+# ---------------------------------------------------------------------------
+
+_NOT_A_MEMBER = frozenset({"_", "this", "super", "null", "true", "false", "None", "Nil"})
+_MAX_VALUE_REFERENCES = 32
+
+
+def _value_operand(node):
+    """The identifier or dotted path a call argument is, or ``None``.
+
+    ``handle _`` is the same method value as ``handle``.
+    """
+    if node.type == "postfix_expression":
+        parts = [c for c in node.children if c.is_named]
+        if len(parts) == 2 and parts[1].type == "identifier" and _text(parts[1]) == "_":
+            node = parts[0]
+        else:
+            return None
+    if node.type == "identifier":
+        name = _text(node)
+        return node if name not in _NOT_A_MEMBER else None
+    if node.type == "field_expression":
+        return node if _path_text(node) else None
+    return None
+
+
+def _argument_operands(arguments, depth: int = 0) -> list:
+    found: list = []
+    for child in arguments.named_children:
+        if child.type == "tuple_expression" and depth < 2:
+            found.extend(_argument_operands(child, depth + 1))
+            continue
+        operand = _value_operand(child)
+        if operand is not None:
+            found.append(operand)
+    return found
+
+
+def value_references(call_node) -> list[tuple[str, dict, int]]:
+    """Method values passed to one call: ``xs.map(Helpers.f)``, ``xs.foreach(g _)``.
+
+    Returns ``(name, extra, line)`` per operand that could name a declared
+    method: a lower-case name no enclosing scope binds (a parameter, local
+    value or member value), or a dotted path whose first name is unbound or is a
+    local with a declared type. The resolver decides whether one declaration
+    answers; an operand it cannot place is left as the bare name.
+    """
+    arguments = call_node.child_by_field_name("arguments")
+    if arguments is None:
+        arguments = next((c for c in call_node.children if c.type == "arguments"), None)
+    if arguments is None:
+        return []
+    references: list[tuple[str, dict, int]] = []
+    for operand in _argument_operands(arguments):
+        if len(references) >= _MAX_VALUE_REFERENCES:
+            break
+        path = _path_text(operand)
+        name = path.rsplit(".", 1)[-1]
+        if not name or not name[0].islower() or name.startswith("_"):
+            continue
+        extra: dict = {"scala_name": name, "scala_value_reference": True}
+        if operand.type == "identifier":
+            bound = lookup_binding(operand, name)
+            if bound is not None and not bound.get("member_def"):
+                continue  # a parameter, local value, local def or member value
+            extra["scala_form"] = "bare"
+        else:
+            extra["scala_form"] = "member"
+            receiver = operand.child_by_field_name("value")
+            receiver_path = _path_text(receiver) if receiver is not None else None
+            if not receiver_path:
+                continue
+            extra["scala_receiver"] = receiver_path
+            head = receiver_path.split(".", 1)[0]
+            binding = lookup_binding(operand, head)
+            if binding is not None:
+                extra["scala_receiver_local"] = True
+                if "." in receiver_path:
+                    continue
+                for key in ("type", "new", "apply"):
+                    if key in binding:
+                        extra[f"scala_receiver_{key}"] = binding[key]
+        references.append((name, extra, operand.start_point[0] + 1))
+    return references

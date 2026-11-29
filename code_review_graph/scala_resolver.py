@@ -872,9 +872,10 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
 
     contexts: dict[tuple, _Context] = {}
     call_rows = conn.execute(
-        "SELECT e.id, e.source_qualified, e.target_qualified, e.file_path, e.line, e.extra "
+        "SELECT e.id, e.kind, e.source_qualified, e.target_qualified, e.file_path, e.line, "
+        "e.extra "
         "FROM edges e JOIN nodes f ON f.kind = 'File' AND f.file_path = e.file_path "
-        "AND f.language = 'scala' WHERE e.kind = 'CALLS' "
+        "AND f.language = 'scala' WHERE e.kind IN ('CALLS', 'REFERENCES') "
         "AND e.extra LIKE '%\"scala_form\"%' ORDER BY e.id",
     ).fetchall()
     call_updates: list[tuple] = []
@@ -882,7 +883,10 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
         extra = _extra(row["extra"])
         owned = "scala_resolved" in extra or "scala_ambiguous" in extra
         current = row["target_qualified"]
-        parser_direct = not owned and current in index.all_qns
+        # A method passed as a value (``xs.map(f)``) is always read here: the
+        # parser's same-file lookup does not know which scope the name is in.
+        is_reference = row["kind"] == "REFERENCES"
+        parser_direct = not owned and not is_reference and current in index.all_qns
         form = extra.get("scala_form")
         if parser_direct and form != "member":
             continue
@@ -918,7 +922,7 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
         else:
             if parser_direct:
                 continue
-            target = raw_name if owned else current
+            target = raw_name if (owned or is_reference) else current
             if owned:
                 stats["calls_restored"] += 1
         if target == current and desired_extra == extra:
@@ -926,7 +930,7 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
         call_updates.append((
             target, json.dumps(desired_extra, sort_keys=True), row["id"],
         ))
-        if target != current:
+        if target != current and not is_reference:
             changed_calls = True
             # A mirror of a call this pass leaves raw keeps what the parser
             # wrote, so an update and a rebuild store the same row.

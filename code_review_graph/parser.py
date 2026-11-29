@@ -42,6 +42,7 @@ from . import (
 )
 from . import dead_code_evidence as _dead_code_evidence
 from . import scala_parse as _scala_parse
+from . import shell_trap as _shell_trap
 from .aws_sdk_calls import aws_sdk_edges
 from .config_keys import (
     is_spring_config_path,
@@ -5058,6 +5059,9 @@ class CodeParser:
         seen = {
             (e.target, e.line) for e in edges
             if e.kind in ("REFERENCES", "CALLS")
+            # A Scala method value is read again, and bound, after the build;
+            # it must not hide the name-based edges written here.
+            and not e.extra.get("scala_value_reference")
         }
         bare_type_names: set[str] = set()
         for name, line, form in candidates:
@@ -13676,6 +13680,10 @@ class CodeParser:
                     child, file_path, edges,
                 ):
                     continue
+                self._extract_bash_trap_command(
+                    child, file_path, edges, enclosing_class, enclosing_func,
+                    defined_names,
+                )
 
             # --- Elixir-specific constructs ---
             # Every top-level construct in Elixir is a ``call`` node:
@@ -15251,6 +15259,36 @@ class CodeParser:
             ))
             return True
         return False
+
+    def _extract_bash_trap_command(
+        self,
+        node,
+        file_path: str,
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        defined_names: Optional[set[str]],
+    ) -> None:
+        """``trap cleanup EXIT``: the handler function the file defines is called."""
+        if not defined_names:
+            return
+        parsed = _shell_trap.trap_action_and_signals(node)
+        if parsed is None:
+            return
+        action, signals = parsed
+        caller = (
+            self._qualify(enclosing_func, file_path, enclosing_class)
+            if enclosing_func else file_path
+        )
+        for name in _shell_trap.handler_names(action, defined_names):
+            edges.append(EdgeInfo(
+                kind="CALLS",
+                source=caller,
+                target=self._qualify(name, file_path, None),
+                file_path=file_path,
+                line=node.start_point[0] + 1,
+                extra={"bash_trap": ",".join(signals)},
+            ))
 
     def _extract_dart_calls_from_children(
         self,
@@ -19878,6 +19916,16 @@ class CodeParser:
                 line=child.start_point[0] + 1,
                 extra=call_extra,
             ))
+            if language == "scala" and child.type == "call_expression":
+                for ref_name, ref_extra, ref_line in _scala_parse.value_references(child):
+                    edges.append(EdgeInfo(
+                        kind="REFERENCES",
+                        source=caller,
+                        target=ref_name,
+                        file_path=file_path,
+                        line=ref_line,
+                        extra=ref_extra,
+                    ))
 
         return False
 
@@ -23728,6 +23776,34 @@ class CodeParser:
             resolved = self._python_module_alias_target(resolved)
         return resolved
 
+    def _python_src_layout_module(
+        self, module: str, caller_dir: Path, candidates: list[str],
+    ) -> Optional[str]:
+        """``import pkg.mod`` where ``pkg`` sits in a ``src/`` folder of an ancestor.
+
+        A ``src`` layout keeps the package beside, not above, its tests, so the
+        walk up from the caller never meets it. The nearest ancestor whose
+        ``src/`` holds the module wins; a standard-library name never does.
+        """
+        if module.split(".", 1)[0] in sys.stdlib_module_names:
+            return None
+        current = caller_dir
+        while True:
+            for candidate in candidates:
+                target = current / "src" / candidate
+                if self._file_exists_exact(target):
+                    found = target.resolve()
+                    if self._repo_root is not None and not _path_is_within(
+                        found, self._repo_root,
+                    ):
+                        return None
+                    return str(found)
+            if current == current.parent:
+                return None
+            if self._repo_root is not None and current == self._repo_root:
+                return None
+            current = current.parent
+
     def _do_resolve_module(
         self,
         module: str,
@@ -23826,6 +23902,7 @@ class CodeParser:
                 if self._repo_root is not None and current == self._repo_root:
                     break
                 current = current.parent
+            return self._python_src_layout_module(module, caller_dir, candidates)
 
         elif language in ("javascript", "typescript", "tsx", "vue"):
             if module.startswith("."):
