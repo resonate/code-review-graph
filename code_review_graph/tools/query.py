@@ -46,6 +46,16 @@ from ..graph import (
 )
 from ..graph_counts import graph_stamp
 from ..hints import generate_hints, get_session
+from ..impact_units import (
+    MODULE_UNIT_NODES_KEY,
+    MODULE_UNITS_KEY,
+    WORKFLOW_USERS_KEY,
+    extend_with_module_units,
+    extend_with_workflow_users,
+    module_unit_sentence,
+    uses_path_of,
+    workflow_users_in_registry,
+)
 from ..incremental import (
     discover_review_changes,
     followed_files,
@@ -1370,6 +1380,111 @@ def _query_route(
 
 
 @scoped
+def _workflow_targets(abs_files: list[str], root: Path) -> dict[str, str]:
+    """Changed GitHub Actions workflow and action files -> the ``uses:`` path that names each."""
+    targets: dict[str, str] = {}
+    for path in abs_files:
+        relative = repo_relative_path(path, root)
+        uses_path = uses_path_of(relative) if relative else None
+        if uses_path is not None:
+            targets[path] = uses_path
+    return targets
+
+
+def _workflow_users(
+    root: Path, targets: dict[str, str], result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Who uses the changed workflows and actions: here, and in the other registered repos."""
+    if not targets:
+        return None
+    users: dict[str, Any] = {"in_this_repo": len(result.get(WORKFLOW_USERS_KEY) or ())}
+    try:
+        others = workflow_users_in_registry(root, sorted(set(targets.values())))
+    except Exception:  # the count is an extra; the radius must still be answered
+        logger.debug("Could not count workflow users in other repos", exc_info=True)
+        others = None
+    if others is None:
+        users["other_repos"] = None
+        users["note"] = (
+            "this repo is not in the multi-repo registry, so users in other repos are "
+            "not counted; a `uses:` reference from another repo is never in this graph"
+        )
+        return users
+    target_repo = _sanitize_name(str(others.pop("target_repo")))
+    for row in others["repos"]:
+        row["repo"] = _sanitize_name(str(row["repo"]))
+    users["other_repos"] = others
+    if others["total"]:
+        users["note"] = (
+            f"{others['total']} reference(s) in {others['repo_count']} other registered "
+            "repo(s) use a changed workflow or action"
+            + ("" if others["complete"] else " (at least: the time budget ran out)")
+            + f'; list them with cross_repo_requests_tool origin="workflow" '
+            f'target_repo="{target_repo}"'
+        )
+    return users
+
+
+def _impact_risk(
+    abs_files: list[str], total_impacted: int, workflow_users: dict[str, Any] | None,
+) -> str:
+    """The risk band of a radius; users of a changed workflow in other repos count too."""
+    if not abs_files:
+        return "unknown"
+    others = (workflow_users or {}).get("other_repos") or {}
+    total = total_impacted + int(others.get("total") or 0)
+    return "high" if total > 20 else "medium" if total > 5 else "low"
+
+
+def _attach_impact_units(
+    reply: dict[str, Any], result: dict[str, Any], root: Path,
+    workflow_users: dict[str, Any] | None,
+) -> None:
+    """Report the dependents found outside the edge traversal, and correct the all-clear.
+
+    ``terraform_module_units`` names each module folder whose users were added;
+    ``workflow_users`` counts the ``uses:`` references to a changed workflow or action. A
+    ``confidence`` that calls the empty radius a real absence is replaced when other repos
+    use the file, or when that could not be checked.
+    """
+    def shown(path: str) -> str:
+        relative = repo_relative_path(path, root)
+        return _sanitize_name(path if relative is None else relative)
+
+    notes = result.get(MODULE_UNITS_KEY)
+    if notes:
+        reply[MODULE_UNITS_KEY] = [
+            {
+                "module": shown(note["module"]),
+                "linked_through": [shown(path) for path in note["linked_through"]],
+                "dependents_added": note["dependents_added"],
+                "files_added": note["files_added"],
+            }
+            for note in notes
+        ]
+        reply["summary"] += "\n" + module_unit_sentence(notes)
+    if workflow_users is None:
+        return
+    reply["workflow_users"] = dict(workflow_users)
+    references = result.get(WORKFLOW_USERS_KEY) or []
+    if references:
+        rows, total, _cut = _bounded(references, 10, 10)
+        reply["workflow_users"]["references"] = [
+            {"file": shown(r["file"]), "line": r["line"], "uses": shown(r["uses"])}
+            for r in rows
+        ]
+        reply["workflow_users"]["references_omitted"] = total - len(rows)
+    note = workflow_users.get("note")
+    if not note:
+        return
+    reply["summary"] += "\n  - Workflow users: " + note
+    others = workflow_users.get("other_repos")
+    if "confidence" in reply and (others is None or others.get("total")):
+        reply["confidence"] = (
+            "the impacted count covers this repo only: " + note
+        )[:300]
+
+
 def get_impact_radius(
     changed_files: list[str] | None = None,
     max_depth: int = 2,
@@ -1539,6 +1654,7 @@ def get_impact_radius(
             )
 
         traverse_ms: dict[str, int] = {}
+        workflow_targets = _workflow_targets(abs_files, root)
 
         def traverse() -> tuple[dict[str, Any], int]:
             t0 = time.perf_counter()
@@ -1546,6 +1662,17 @@ def get_impact_radius(
                 abs_files, max_depth=max_depth, max_nodes=node_cap,
                 resolution=resolution,
             )
+            # Dependents no edge leads to: users of a Terraform module folder that is linked
+            # through another of its files, and files of this repo whose ``uses:`` string
+            # names a changed workflow or action. Graph reads only, so they are kept with
+            # the traversal.
+            found = extend_with_module_units(
+                store, found, abs_files, max_depth, node_cap, resolution,
+            )
+            if workflow_targets:
+                found = extend_with_workflow_users(
+                    store, found, workflow_targets, {root.name}, node_cap,
+                )
             t1 = time.perf_counter()
             unresolved = store.count_unresolved_call_sites({
                 n.name for n in found["changed_nodes"] if n.kind != "File"
@@ -1565,6 +1692,9 @@ def get_impact_radius(
         # Parts of the call that computed the answer; empty on a repeat call served from
         # the cache.
         stage_ms.update(traverse_ms)
+        workflow_users = _workflow_users(root, workflow_targets, result)
+        if workflow_targets:
+            lap("workflow_users")
 
         if detail_level == "compact":
             compact_response = _compact_impact_response(
@@ -1581,6 +1711,7 @@ def get_impact_radius(
                 )
                 if confidence:
                     compact_response["confidence"] = confidence
+            _attach_impact_units(compact_response, result, root, workflow_users)
             _flag_pr_files(
                 compact_response, unmatched_files, pr is not None or bool(head), added_info,
                 detail_level,
@@ -1606,6 +1737,7 @@ def get_impact_radius(
             ):
                 direct_sites.setdefault(edge.source_qualified, []).append(edge)
         impacted_dicts = []
+        module_unit_nodes = result.get(MODULE_UNIT_NODES_KEY) or ()
         impact_page = _window_page(
             result["impacted_nodes"], result["total_impacted"], 0,
             max_results, _MAX_IMPACT_NODES_SHOWN, cursor, scope, stamp,
@@ -1616,6 +1748,8 @@ def get_impact_radius(
             score = impact_scores.get(node.qualified_name)
             if score is not None:
                 node_dict["impact_score"] = score
+            if node.qualified_name in module_unit_nodes:
+                node_dict["reached_through"] = "terraform_module_folder"
             node_sites = direct_sites.get(node.qualified_name)
             if node_sites:
                 # One site per node, plus a count: the blast radius is a list
@@ -1661,11 +1795,7 @@ def get_impact_radius(
             or files_omitted > 0
         )
         total_impacted = result["total_impacted"]
-        risk = (
-            "unknown" if not abs_files else
-            "high" if total_impacted > 20 else
-            "medium" if total_impacted > 5 else "low"
-        )
+        risk = _impact_risk(abs_files, total_impacted, workflow_users)
 
         summary_parts = [
             f"Blast radius for {len(changed_files)} changed file(s):",
@@ -1726,6 +1856,7 @@ def get_impact_radius(
             }
             if confidence:
                 minimal_response["confidence"] = confidence
+            _attach_impact_units(minimal_response, result, root, workflow_users)
             _flag_pr_files(
                 minimal_response, unmatched_files, pr is not None or bool(head), added_info,
                 detail_level,
@@ -1759,6 +1890,7 @@ def get_impact_radius(
         }
         if confidence:
             response["confidence"] = confidence
+        _attach_impact_units(response, result, root, workflow_users)
         _flag_pr_files(
             response, unmatched_files, pr is not None or bool(head), added_info,
             detail_level,
