@@ -265,8 +265,10 @@ class InheritanceIndex:
         if nested_only:
             # A member type is inherited: ``Builder`` inside a subclass of
             # ``Mail`` is ``Mail.Builder``.
+            # A bound INHERITS target is ``file::Outer`` (inherits_binder), a
+            # bare one is the name as written: both give the class name here.
             inherited_outers = {
-                _strip_type(raw).rpartition(".")[2]
+                _strip_type(raw).rpartition("::")[2].rpartition(".")[2]
                 for qualified, entry in self._classes.items()
                 if entry[1] == context_file
                 for raw, _ in self._raw_parents.get(qualified, ())
