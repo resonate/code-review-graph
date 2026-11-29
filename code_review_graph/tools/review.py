@@ -464,13 +464,18 @@ class PullRequestScopeNotes(list):  # type: ignore[type-arg]
 
     ``_pull_request_scope`` keeps its ``(changed_files, base_ref)`` return; a caller that
     wants the added files passes one of these and reads ``added_files`` afterwards: a
-    ``(path, calls)`` pair per parsed added file, ``calls`` as in
-    ``pr_blast_radius.added_file_calls``.
+    ``(path, calls, imports, is_test, bases)`` row per parsed added file, ``calls`` as in
+    ``pr_blast_radius.added_file_calls``. Setting ``added_limit`` first makes the scope
+    parse only that many added files (and no modified file at all); ``added_unread`` then
+    counts the added files left unparsed.
     """
 
     def __init__(self) -> None:
         super().__init__()
-        self.added_files: list[tuple[str, list[tuple[str, str, int]]]] = []
+        self.added_files: list[tuple[str, list[Any], list[str], bool, list[str]]] = []
+        self.added_limit: int | None = None
+        self.added_unread: int = 0
+        self.timings: dict[str, int] = {}
 
 
 def _pull_request_scope(
@@ -485,19 +490,25 @@ def _pull_request_scope(
     """
     from .pr_tools import load_pull_request
 
+    lean = isinstance(notes, PullRequestScopeNotes) and notes.added_limit is not None
     loaded = load_pull_request(
         store, str(root), pr, head, None if base == "HEAD~1" else base, max_depth,
+        added_only=lean, added_limit=notes.added_limit if lean else None,  # type: ignore[attr-defined]
     )
     changed = [c.path for c in loaded["changes"]]
     record_explicit_scope(
         "pull_request" if pr is not None else "head", len(changed),
         base=loaded["base_ref"], head=loaded["head_sha"],
     )
+    if isinstance(notes, PullRequestScopeNotes):
+        notes.timings = dict(loaded.get("timings") or {})
     if isinstance(notes, PullRequestScopeNotes) and loaded.get("found"):
         notes.added_files = [
-            (r.path, r.added_calls) for r in loaded["found"]["files"]
+            (r.path, r.added_calls, r.added_imports, r.added_is_test, r.added_bases)
+            for r in loaded["found"]["files"]
             if r.status == "added" and r.parsed
         ]
+        notes.added_unread = int(loaded["found"].get("added_unread", 0))
     notes.extend(loaded["notes"])
     return changed, loaded["base_ref"]
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -346,6 +347,7 @@ def no_change_summary(loaded: dict[str, Any], default: str) -> str:
 
 def load_pull_request(
     store: Any, repo: str, pr: int | None, head: str | None, base: str | None, depth: int,
+    *, added_only: bool = False, added_limit: int | None = None,
 ) -> dict[str, Any]:
     """Fetch a pull request's files and compare them with the base graph in memory.
 
@@ -356,12 +358,18 @@ def load_pull_request(
     Whatever is fetched lives in a scratch repository that is removed before this returns,
     so the checkout gains no refs and no objects. Everything later code needs from Git (the
     changed files, their ranges and bytes) is read inside it and returned as plain data.
+
+    *added_only* is for a caller that needs the changed paths and the files the pull request
+    adds, not the symbol comparison (``get_impact_radius_tool``): files of other statuses are
+    not parsed and the graph is not walked. *added_limit* caps how many added files are parsed.
     """
     if pr is None and not head:
         raise pbr.PullRequestError("give a pull request number (pr) or a head ref (head)")
     try:
         with pbr.scratch_session(repo):
-            return _load_pull_request(store, repo, pr, head, base, depth)
+            return _load_pull_request(
+                store, repo, pr, head, base, depth, added_only, added_limit,
+            )
     except pbr.PullRequestError as exc:
         logger.warning(
             "pull request load failed repo=%r pr=%r head=%r base=%r error=%r",
@@ -372,13 +380,16 @@ def load_pull_request(
 
 def _load_pull_request(
     store: Any, repo: str, pr: int | None, head: str | None, base: str | None, depth: int,
+    added_only: bool = False, added_limit: int | None = None,
 ) -> dict[str, Any]:
     notes: list[str] = []
+    t_start = time.perf_counter()
     if pr is not None:
         base_ref, head_sha = pbr.fetch_pull_request(repo, pr, base)
     else:
         head_sha = pbr.ensure_commit(repo, head or "", "head")
         base_ref = pbr.ensure_commit(repo, base or pbr.default_branch(repo), "base")
+    t_fetched = time.perf_counter()
     changes, merge_based = pbr.changed_files(repo, base_ref, head_sha)
     if len(changes) > pbr.MAX_CHANGED_FILES:
         notes.append(
@@ -399,28 +410,42 @@ def _load_pull_request(
         # already holds everything the pull request holds.
         "already_merged": common is not None and common == head_sha,
         "base_name": base_name,
+        # Milliseconds: ``fetch`` (refs and objects), ``diff`` (file list, merge base),
+        # ``parse`` (reads, in-memory parse, graph comparison).
+        "timings": {"fetch": int((t_fetched - t_start) * 1000)},
     }
     if not changes:
         return out
-    ranges = pbr.diff_ranges(repo, base_ref, head_sha, merge_based)
+    t_diff = time.perf_counter()
+    ranges = {} if added_only else pbr.diff_ranges(repo, base_ref, head_sha, merge_based)
     sizes = pbr.blob_sizes(repo, head_sha, [c.path for c in changes if c.status != "deleted"])
     head_reader = pbr.git_file_reader(repo, head_sha)
     base_reader = pbr.git_file_reader(repo, (common if merge_based and common else base_ref))
     # One Git process per side for the files analyse will read, not one per file.
     live = [c for c in changes if c.status != "deleted"]
-    head_reader.prime(
-        [c.path for c in live[:pbr.MAX_PARSED_FILES]]
-        + [c.path for c in live[pbr.MAX_PARSED_FILES:] if pbr.is_migration(c.path)]
-    )
-    base_reader.prime(
-        [c.old_path or c.path for c in changes if pbr.is_config_file(c.path)][
-            :pbr.MAX_CONFIG_FILES
-        ]
-    )
+    if added_only:
+        wanted = [c.path for c in live if c.status == "added"]
+        if added_limit is not None:
+            # Some added files may fail to parse, so read a little past the limit.
+            wanted = wanted[:added_limit + 20]
+        head_reader.prime(wanted[:pbr.MAX_PARSED_FILES])
+    else:
+        head_reader.prime(
+            [c.path for c in live[:pbr.MAX_PARSED_FILES]]
+            + [c.path for c in live[pbr.MAX_PARSED_FILES:] if pbr.is_migration(c.path)]
+        )
+        base_reader.prime(
+            [c.old_path or c.path for c in changes if pbr.is_config_file(c.path)][
+                :pbr.MAX_CONFIG_FILES
+            ]
+        )
     out["found"] = pbr.analyse(
         store, repo, changes, ranges, head_reader, depth=depth, sizes=sizes,
-        read_base=base_reader,
+        read_base=None if added_only else base_reader,
+        added_only=added_only, added_limit=added_limit,
     )
+    out["timings"]["diff"] = int((t_diff - t_fetched) * 1000)
+    out["timings"]["parse"] = int((time.perf_counter() - t_diff) * 1000)
     stacked = _stacked_note(repo, base_ref, head_sha, base)
     if stacked:
         notes.append(stacked)

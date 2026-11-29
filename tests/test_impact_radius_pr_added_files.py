@@ -184,7 +184,9 @@ def test_a_unique_bare_name_is_matched_by_name(tmp_path, registry):
     _finish(api)
     callee = _row(impact(api), "bare.py")["callees"][0]
     assert callee["name"] == "compute_total"
-    assert callee["match"] == "unique_name"
+    # Round 11: a bare call is matched because the callee sits beside the added file (same
+    # directory), no longer because its name happens to be unique in the whole graph.
+    assert callee["match"] == "same_package"
     assert callee["source"] == "added_file"
 
 

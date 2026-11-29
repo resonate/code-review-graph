@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from collections import defaultdict, deque
@@ -555,67 +556,143 @@ def _rank_disambiguation_candidates(
 
 
 #: Added files whose calls are resolved against the base graph in one request; the rest
-#: stay under ``files_not_indexed`` and ``added_files_skipped`` counts them.
+#: stay under ``files_not_indexed`` and ``added_files_skipped`` counts them. The scope also
+#: parses no more than this many added files (and no modified file).
 MAX_ADDED_FILES_RESOLVED = 50
 #: Existing callees listed per added file (``callees_total`` is the full count).
 MAX_ADDED_CALLEES_SHOWN = 25
 #: Call sites named per callee.
 _MAX_ADDED_CALL_SITES = 5
+#: Rows and callees per row listed for each detail level (``callees_total`` is the full count).
+_ADDED_ROWS_SHOWN = {"minimal": (5, 3), "compact": (10, 3), "standard": (50, 10)}
+
+
+def _name_tail(name: str) -> str:
+    return re.split(r"::|\.", name)[-1]
+
+
+def _imports_file(imports: list[str], file_path: str) -> bool:
+    """Whether one of the added file's import targets names the file at *file_path*."""
+    stem = os.path.splitext(file_path)[0]
+    for target in imports:
+        if target == file_path:
+            return True
+        if "/" in target or os.sep in target:
+            continue
+        dotted = target.rstrip("*").rstrip(".").replace(".", "/")
+        if dotted and (stem.endswith("/" + dotted) or os.path.dirname(file_path).endswith(
+            "/" + dotted,
+        ) and target.endswith("*")):
+            return True
+    return False
 
 
 def _resolve_added_files(
-    store: Any, added_files: list[tuple[str, list[tuple[str, str, int]]]],
+    store: Any, added_files: list[Any], root: Path | None = None, unread: int = 0,
 ) -> dict[str, Any]:
     """What the files a pull request adds call that already exists in the base graph.
 
     A symbol an added file defines has no caller in the base graph, so nothing is said about
     who reaches it. The useful question is the other way round: which existing functions the
-    new code calls. A call target is the bare name the parser read, so it counts as resolved
-    only when exactly one function of that name exists in the base graph; several candidates
-    are counted as ambiguous and a name too common to mean anything (``new_code`` rule) as
-    unresolved, never guessed. At most ``MAX_ADDED_FILES_RESOLVED`` files are read.
+    new code calls. A callee is listed only when something justifies it:
+
+    * the parser bound the call to a symbol through an import or a typed receiver (the
+      target arrives qualified);
+    * a call with no receiver (``foo(x)``, ``this.foo``, ``self.foo``) to the one function of
+      that name in the file's own directory, in a file it imports, or in a class it extends;
+      a method of another class is not callable that way and is not a candidate;
+    * ``Type.foo(x)`` where ``Type`` declares the one ``foo`` and is in the same directory or
+      imported.
+
+    A call on a variable or an expression (``node.accept(v)``) has an unknown receiver type
+    and is never matched by name. A test-file function is never a callee of production code,
+    and a name too common to mean anything (``new_code`` rule) is never matched. Everything
+    else is counted: ``ambiguous_calls`` when several functions share the name,
+    ``unresolved_calls`` otherwise. At most ``MAX_ADDED_FILES_RESOLVED`` files are read.
     """
     from ..new_code import _GENERIC, _MIN_NAME
-
     by_name: dict[str, list[Any]] = {}
 
-    def lookup(name: str) -> list[Any]:
-        if name not in by_name:
-            if "::" in name:
-                node = store.get_node(name)
-                by_name[name] = [node] if node is not None and node.kind == "Function" else []
-            elif len(name) < _MIN_NAME or name.lower() in _GENERIC:
-                by_name[name] = []
-            else:
-                by_name[name] = [
-                    n for n in store.get_nodes_by_name(name) if n.kind == "Function"
-                ]
-        return by_name[name]
+    def candidates(name: str, include_tests: bool) -> list[Any]:
+        key = f"{name}\0{include_tests}"
+        if key not in by_name:
+            by_name[key] = [
+                n for n in store.get_nodes_by_name(name)
+                if n.kind == "Function" and (
+                    include_tests or not (
+                        n.is_test or is_test_file(n.file_path, root)
+                    )
+                )
+            ]
+        return by_name[key]
 
     rows: list[dict[str, Any]] = []
-    for path, calls in added_files[:MAX_ADDED_FILES_RESOLVED]:
+    for entry in added_files[:MAX_ADDED_FILES_RESOLVED]:
+        path, calls = entry[0], entry[1]
+        imports = list(entry[2]) if len(entry) > 2 else []
+        is_test = bool(entry[3]) if len(entry) > 3 else False
+        bases = set(entry[4]) if len(entry) > 4 else set()
+        own_dir = os.path.dirname(str(root / path)) if root is not None else os.path.dirname(path)
         callees: dict[str, dict[str, Any]] = {}
         unresolved = ambiguous = 0
-        for caller, target, line in calls:
-            found = lookup(target)
-            if not found:
-                unresolved += 1
-            elif len(found) > 1:
-                ambiguous += 1
+
+        def near(node: Any) -> bool:
+            return os.path.dirname(node.file_path) == own_dir or _imports_file(
+                imports, node.file_path,
+            )
+
+        for call in calls:
+            caller, target, line = call[0], call[1], call[2]
+            form = call[3] if len(call) > 3 else ""
+            receiver = call[4] if len(call) > 4 else ""
+            match = ""
+            node = None
+            pool: list[Any] = []
+            if "::" in target:
+                found = store.get_node(target)
+                if found is not None and found.kind == "Function" and (
+                    is_test or not (found.is_test or is_test_file(found.file_path, root))
+                ):
+                    node, match = found, "qualified_name"
             else:
-                node = found[0]
-                row = callees.get(node.qualified_name)
-                if row is None:
-                    row = callees[node.qualified_name] = {
-                        **node_to_dict(node),
-                        "source": "added_file",
-                        "match": "qualified_name" if "::" in target else "unique_name",
-                        "call_count": 0,
-                        "called_from": [],
-                    }
-                row["call_count"] += 1
-                if len(row["called_from"]) < _MAX_ADDED_CALL_SITES:
-                    row["called_from"].append({"caller": caller, "line": line})
+                name = _name_tail(target)
+                if len(name) >= _MIN_NAME and name.lower() not in _GENERIC and form in (
+                    "bare", "self", "receiver", "",
+                ):
+                    pool = candidates(name, is_test)
+                if form in ("bare", "self") and pool:
+                    # Bare calls reach a module-level function, or a method of a base class.
+                    fits = [n for n in pool if n.parent_name is None or n.parent_name in bases]
+                    inherited = [n for n in fits if n.parent_name in bases]
+                    nearby = [n for n in fits if near(n)]
+                    if len(inherited) == 1 and len({n.qualified_name for n in fits}) == 1:
+                        node, match = inherited[0], "inherited"
+                    elif len(nearby) == 1:
+                        node = nearby[0]
+                        match = "same_package" if os.path.dirname(
+                            node.file_path) == own_dir else "imported"
+                elif form == "receiver" and receiver[:1].isupper() and pool:
+                    typed = [n for n in pool if n.parent_name == receiver and near(n)]
+                    if len(typed) == 1:
+                        node, match = typed[0], "static_receiver"
+            if node is None:
+                if len({n.qualified_name for n in pool}) > 1:
+                    ambiguous += 1
+                else:
+                    unresolved += 1
+                continue
+            row = callees.get(node.qualified_name)
+            if row is None:
+                row = callees[node.qualified_name] = {
+                    **node_to_dict(node),
+                    "source": "added_file",
+                    "match": match,
+                    "call_count": 0,
+                    "called_from": [],
+                }
+            row["call_count"] += 1
+            if len(row["called_from"]) < _MAX_ADDED_CALL_SITES:
+                row["called_from"].append({"caller": caller, "line": line})
         ordered = sorted(
             callees.values(), key=lambda r: (-r["call_count"], r["qualified_name"]),
         )
@@ -627,27 +704,43 @@ def _resolve_added_files(
             "unresolved_calls": unresolved,
             "ambiguous_calls": ambiguous,
         })
+    total = len(added_files) + unread
     return {
         "rows": rows,
         "paths": {r["path"] for r in rows},
-        "total": len(added_files),
-        "skipped": max(0, len(added_files) - MAX_ADDED_FILES_RESOLVED),
+        "total": total,
+        "skipped": max(0, total - MAX_ADDED_FILES_RESOLVED),
     }
 
 
 def _flag_pr_files(
     response: dict[str, Any], unmatched_files: list[str], pull_request: bool,
-    added: dict[str, Any] | None,
+    added: dict[str, Any] | None, detail_level: str = "standard",
 ) -> None:
     """Report the added files of a pull request, then flag what is still not indexed.
 
     Without added files this is exactly :func:`_flag_pr_files_not_indexed`. With them, the
     ``added_files`` rows say what the new code calls, and only files that are neither in
-    the graph nor read stay under ``files_not_indexed``.
+    the graph nor read stay under ``files_not_indexed``. The list is bounded by detail level
+    (``_ADDED_ROWS_SHOWN``); a file with no callees and no unresolved or ambiguous call (a
+    ``.yml`` or ``.gradle`` file) is counted in ``added_files_without_symbols`` instead.
     """
     if pull_request and added and added["rows"]:
-        response["added_files"] = added["rows"]
+        max_rows, max_callees = _ADDED_ROWS_SHOWN.get(detail_level, _ADDED_ROWS_SHOWN["standard"])
+        with_calls = [
+            r for r in added["rows"]
+            if r["callees_total"] or r["unresolved_calls"] or r["ambiguous_calls"]
+        ]
+        with_calls.sort(key=lambda r: -r["callees_total"])
+        shown = [
+            {**r, "callees": r["callees"][:max_callees]} for r in with_calls[:max_rows]
+        ]
+        response["added_files"] = shown
         response["added_files_total"] = added["total"]
+        response["added_files_with_callees"] = sum(1 for r in added["rows"] if r["callees_total"])
+        without = len(added["rows"]) - len(with_calls)
+        if without:
+            response["added_files_without_symbols"] = without
         if added["skipped"]:
             response["added_files_skipped"] = added["skipped"]
         unmatched_files = [f for f in unmatched_files if f not in added["paths"]]
@@ -1352,11 +1445,14 @@ def get_impact_radius(
             from .review import PullRequestScopeNotes, _pull_request_scope
 
             scope_notes = PullRequestScopeNotes()
+            scope_notes.added_limit = MAX_ADDED_FILES_RESOLVED
             changed_files, base = _pull_request_scope(
                 store, root, pr, head, base, max_depth, scope_notes,
             )
             added_info = (
-                _resolve_added_files(store, scope_notes.added_files)
+                _resolve_added_files(
+                    store, scope_notes.added_files, root, scope_notes.added_unread,
+                )
                 if scope_notes.added_files else None
             )
         elif changed_files is None:
@@ -1367,6 +1463,9 @@ def get_impact_radius(
             record_explicit_scope("changed_files", len(changed_files))
 
         lap("scope")
+        if pr is not None or head:
+            for key, value in scope_notes.timings.items():
+                stage_ms[f"scope_{key}"] = value
         if cursor and not changed_files:
             raise CursorError(
                 "cursor was made for a different query (no changed files now); "
@@ -1467,6 +1566,7 @@ def get_impact_radius(
                     compact_response["confidence"] = confidence
             _flag_pr_files(
                 compact_response, unmatched_files, pr is not None or bool(head), added_info,
+                detail_level,
             )
             attach_context_savings(
                 compact_response, original_tokens=original_tokens, call=history_call,
@@ -1611,6 +1711,7 @@ def get_impact_radius(
                 minimal_response["confidence"] = confidence
             _flag_pr_files(
                 minimal_response, unmatched_files, pr is not None or bool(head), added_info,
+                detail_level,
             )
             attach_context_savings(
                 minimal_response, original_tokens=original_tokens, call=history_call,
@@ -1643,6 +1744,7 @@ def get_impact_radius(
             response["confidence"] = confidence
         _flag_pr_files(
             response, unmatched_files, pr is not None or bool(head), added_info,
+            detail_level,
         )
         attach_context_savings(response, original_tokens=original_tokens, call=history_call)
         return with_stage_ms(response)

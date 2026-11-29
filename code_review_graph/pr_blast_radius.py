@@ -35,7 +35,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterator, NamedTuple, Optional
 
 from .changes import _SAFE_GIT_REF, DiffRanges, _parse_unified_diff
 from .constants import (
@@ -101,6 +101,23 @@ def _scrub(text: str) -> str:
 
 class PullRequestError(ValueError):
     """The pull request's files could not be read; the message says why."""
+
+
+class AddedCall(NamedTuple):
+    """One call an added file makes out of itself, as the in-memory parse read it.
+
+    ``form`` says how the source writes it: ``"bare"`` (``foo(x)``), ``"self"``
+    (``this.foo``, ``self.foo``, ``super.foo``), ``"receiver"`` (``obj.foo``, ``Type.foo``,
+    ``a().foo``) or ``""`` when the line does not show it. ``receiver`` is the receiver text
+    when it is one plain identifier, ``receiver_type`` the type the parser bound it to.
+    """
+
+    caller: str
+    target: str
+    line: int
+    form: str = ""
+    receiver: str = ""
+    receiver_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -784,7 +801,13 @@ class FileReport:
     #: For a file the pull request adds: ``(caller, target, line)`` of each call it makes
     #: that does not stay inside the file, as the in-memory parse read it (a bare name, or
     #: a qualified name the parser bound inside the file). Empty for every other status.
-    added_calls: list[tuple[str, str, int]] = field(default_factory=list)
+    added_calls: list[AddedCall] = field(default_factory=list)
+    #: For an added file: the import targets the parse recorded (paths or dotted names).
+    added_imports: list[str] = field(default_factory=list)
+    #: For an added file: whether it is test code (a test path, or every symbol a test).
+    added_is_test: bool = False
+    #: For an added file: the names of the classes it extends or implements.
+    added_bases: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.untested is None:
@@ -935,23 +958,99 @@ def sql_changes(path: str, text: str, limit: int = 25) -> list[dict[str, str]]:
     return rows
 
 
-def added_file_calls(edges: list[Any], file_path: str) -> list[tuple[str, str, int]]:
-    """The calls an in-memory parse of one file makes out of it, as ``(caller, target, line)``.
+_SELF_RECEIVERS = frozenset({"this", "self", "super", "cls", "base"})
+_PREFIX_RE = re.compile(r"([\w$]+)?\s*(\?\.|\.|::|->)\s*$")
+
+
+def call_form(line_text: str, name: str) -> tuple[str, str]:
+    """How *line_text* writes the call to *name*: ``(form, receiver)``.
+
+    ``form`` is ``"bare"``, ``"self"``, ``"receiver"``, ``"new"`` (a constructor) or ``""``
+    when the name is not on the line or is written both ways. ``receiver`` is the one plain
+    identifier before the dot, if there is one.
+    """
+    forms: set[tuple[str, str]] = set()
+    for match in re.finditer(r"(?<![\w$])" + re.escape(name) + r"\s*\(", line_text):
+        before = line_text[:match.start()]
+        if re.search(r"\bnew\s+(?:[\w$.]+\.)?$", before):
+            forms.add(("new", ""))
+            continue
+        joined = _PREFIX_RE.search(before)
+        if joined is None:
+            forms.add(("bare", ""))
+        elif joined.group(1) is None:
+            forms.add(("receiver", ""))
+        elif joined.group(1) in _SELF_RECEIVERS and not before[:joined.start(1)].rstrip(
+        ).endswith((".", "::")):
+            forms.add(("self", joined.group(1)))
+        else:
+            forms.add(("receiver", joined.group(1)))
+    return forms.pop() if len(forms) == 1 else ("", "")
+
+
+def added_file_calls(
+    edges: list[Any], file_path: str, text: str = "",
+) -> list[AddedCall]:
+    """The calls an in-memory parse of one file makes out of it.
 
     A call the parser bound to a symbol of the same file stays inside it and is left out;
-    a bare name is kept for the caller to resolve against a graph. At most
+    a bare name is kept for the caller to resolve against a graph. With the file's *text*
+    each row also says how the call is written (:func:`call_form`), which the edge alone
+    does not: a chained ``a.b().c()`` has no receiver on the edge. At most
     ``MAX_ADDED_CALLS_PER_FILE`` rows, in source order.
     """
     prefix = f"{file_path}::"
-    rows: list[tuple[str, str, int]] = []
+    lines = text.splitlines() if text else []
+    rows: list[AddedCall] = []
     for edge in edges:
         if edge.kind != "CALLS" or edge.target.startswith(prefix):
             continue
         caller = edge.source[len(prefix):] if edge.source.startswith(prefix) else edge.source
-        rows.append((caller, edge.target, edge.line or 0))
+        extra = getattr(edge, "extra", None) or {}
+        receiver = str(extra.get("receiver") or "")
+        receiver_type = str(extra.get("receiver_type") or "")
+        form, seen = "", ""
+        name = re.split(r"::|\.", edge.target)[-1]
+        line_no = edge.line or 0
+        if 0 < line_no <= len(lines):
+            form, seen = call_form(lines[line_no - 1], name)
+        if receiver:
+            # The parser recorded a receiver: it is a receiver call unless it is the object itself.
+            form = "self" if receiver in _SELF_RECEIVERS else "receiver"
+        elif form in ("receiver", "self") and not receiver:
+            receiver = seen
+        rows.append(AddedCall(caller, edge.target, line_no, form, receiver, receiver_type))
         if len(rows) >= MAX_ADDED_CALLS_PER_FILE:
             break
     return rows
+
+
+def added_file_bases(edges: list[Any]) -> list[str]:
+    """Names (last segment) of what the file's classes extend or implement."""
+    seen: dict[str, None] = {}
+    for edge in edges:
+        if edge.kind in ("INHERITS", "IMPLEMENTS") and edge.target:
+            seen[re.split(r"::|\.", edge.target)[-1]] = None
+    return list(seen)
+
+
+def added_file_imports(edges: list[Any]) -> list[str]:
+    """The import targets (resolved paths or dotted names) the parse recorded for a file."""
+    seen: dict[str, None] = {}
+    for edge in edges:
+        if edge.kind == "IMPORTS_FROM" and edge.target:
+            seen[edge.target] = None
+    return list(seen)
+
+
+def _is_test_added(absolute: str, root: Path, nodes: list[Any]) -> bool:
+    """Whether an added file is test code: a test path, or every symbol it defines a test."""
+    from .parser import is_test_file
+
+    if is_test_file(absolute, root):
+        return True
+    symbols = [n for n in nodes if n.kind in _SYMBOL_KINDS]
+    return bool(symbols) and all(getattr(n, "is_test", False) for n in symbols)
 
 
 def analyse(
@@ -965,8 +1064,15 @@ def analyse(
     parser: Any = None,
     sizes: Optional[dict[str, Optional[int]]] = None,
     read_base: Optional[Callable[[str], Optional[bytes]]] = None,
+    added_only: bool = False,
+    added_limit: Optional[int] = None,
 ) -> dict[str, Any]:
     """Compare the pull request's files with the base *store* and return the raw findings.
+
+    *added_only* reads only the files the pull request adds: a file of any other status still
+    takes a parse slot and its bytes from the request's budgets (so the same added files are
+    read as in a full run) but is not parsed, and no graph walk is done. *added_limit* stops
+    parsing added files after that many were read; the rest are counted in ``added_unread``.
 
     Returns ``files`` (a :class:`FileReport` per file), ``reached`` (qualified name to
     hops), ``endpoints_head`` (server endpoints of the new and changed files),
@@ -996,6 +1102,8 @@ def analyse(
     all_seeds: list[str] = []
     parsed_count = 0
     bytes_read = 0
+    added_read = 0
+    added_unread = 0
 
     def fetch(
         path: str, reader: Optional[Callable[[str], Optional[bytes]]] = None,
@@ -1030,6 +1138,18 @@ def analyse(
         head_nodes: list[Any] = []
         head_edges: list[Any] = []
         head_text = ""
+        if added_only and change.status != "added":
+            if change.status != "deleted" and parsed_count < MAX_PARSED_FILES:
+                parsed_count += 1
+                bytes_read += (sizes.get(change.path) if sizes else None) or 0
+            report.parsed, report.note = False, "not read (added files only)"
+            reports.append(report)
+            continue
+        if change.status == "added" and added_limit is not None and added_read >= added_limit:
+            added_unread += 1
+            report.parsed, report.note = False, "past the added-file read limit"
+            reports.append(report)
+            continue
         if change.status != "deleted":
             is_migration = bool(_MIGRATION_RE.search(change.path))
             room_to_parse = parsed_count < MAX_PARSED_FILES
@@ -1118,7 +1238,11 @@ def analyse(
             change.path, head_nodes, head_edges, head_text, added_keys,
         )
         if change.status == "added":
-            report.added_calls = added_file_calls(head_edges, absolute)
+            added_read += 1
+            report.added_calls = added_file_calls(head_edges, absolute, head_text)
+            report.added_imports = added_file_imports(head_edges)
+            report.added_bases = added_file_bases(head_edges)
+            report.added_is_test = _is_test_added(absolute, root, head_nodes)
         all_seeds.extend(report.seeds)
         reports.append(report)
 
@@ -1188,5 +1312,6 @@ def analyse(
         "endpoints_reached": servers_reached,
         "schema": schema,
         "parsed_files": parsed_count,
+        "added_unread": added_unread,
         "reach_truncated": budget[0] <= 0,
     }
