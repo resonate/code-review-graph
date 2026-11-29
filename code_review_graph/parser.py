@@ -2102,6 +2102,20 @@ _JAVA_NESTED_TYPE = re.compile(r"[A-Z][\w$]*(?:\.[A-Z][\w$]*)+")
 #: Receiver slot of the typed-call evidence for a Java call whose receiver is an
 #: expression that states its type (``new X()``, a cast), not a name.
 _JAVA_EXPRESSION_RECEIVER = "\0expression"
+#: Key prefix, in the typed bindings of a Java scope, of what a name's declared
+#: container holds (``List<Pet> pets``); no identifier can spell it.
+_JAVA_ELEMENT_PREFIX = "\0element:"
+#: ``java.util`` types whose single type argument is what ``forEach``,
+#: ``removeIf`` and ``stream()`` hand on.
+_JAVA_COLLECTION_TYPES = frozenset({
+    "Collection", "List", "Set", "ArrayList", "LinkedList", "HashSet",
+    "LinkedHashSet", "TreeSet", "SortedSet", "NavigableSet", "Queue", "Deque",
+    "ArrayDeque",
+})
+#: Calls whose one-parameter lambda receives the element itself.
+_JAVA_COLLECTION_ELEMENT_OPERATIONS = frozenset({"forEach", "removeIf"})
+_JAVA_STREAM_ELEMENT_OPERATIONS = frozenset({"forEach", "map", "filter", "anyMatch"})
+_JAVA_OPTIONAL_ELEMENT_OPERATIONS = frozenset({"map", "ifPresent", "filter"})
 #: Methods every class, enum or record has without declaring them; a bare call
 #: of one is never answered by a static import.
 _JAVA_IMPLICIT_MEMBERS = frozenset({
@@ -9285,6 +9299,8 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            if language == "java" and node.type in _java_calls.NAME_DECLARING_TYPES:
+                java_declared_names.update(_java_calls.declared_names(node))
             if node.type in class_types:
                 fields = self._collect_class_typed_fields(
                     node, language, function_types, class_types,
@@ -9325,7 +9341,9 @@ class CodeParser:
                 body = node.child_by_field_name("body")
                 in_body = dict(bindings)
                 if loop_name is not None:
-                    in_body.pop(loop_name.text.decode("utf-8", errors="replace"), None)
+                    loop_text = loop_name.text.decode("utf-8", errors="replace")
+                    in_body.pop(loop_text, None)
+                    in_body[_JAVA_ELEMENT_PREFIX + loop_text] = ""
                     if node.child_by_field_name("dimensions") is None:
                         self._store_java_typed_binding(
                             in_body, loop_name, node.child_by_field_name("type"),
@@ -9336,6 +9354,29 @@ class CodeParser:
                         class_fields, depth + 1,
                     )
                 return
+
+            if language == "java" and node.type == "lambda_expression":
+                inferred = self._java_inferred_lambda_parameters(node)
+                if inferred is not None:
+                    # ``pet -> pet.name()``: in the body the parameter is not
+                    # the collection an outer ``pet`` may be. A type the name
+                    # already has is kept unless the container proves another.
+                    in_lambda = dict(bindings)
+                    for parameter in inferred:
+                        in_lambda[_JAVA_ELEMENT_PREFIX + parameter] = ""
+                    if len(inferred) == 1:
+                        held = self._java_lambda_element_type(
+                            node, bindings, file_path, import_map, defined_names,
+                        )
+                        if held:
+                            in_lambda[inferred[0]] = held
+                    lambda_body = node.child_by_field_name("body")
+                    for child in node.children:
+                        walk(
+                            child, in_lambda if child == lambda_body else bindings,
+                            class_fields, depth + 1,
+                        )
+                    return
 
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
@@ -9482,11 +9523,27 @@ class CodeParser:
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
+                    elif (
+                        language == "java"
+                        and receiver.isidentifier()
+                        and not receiver[:1].isupper()
+                        and _java_calls.may_use_inherited_field(node)
+                    ):
+                        java_undeclared_candidates.append(
+                            ((node.start_point[0] + 1, receiver, method), receiver),
+                        )
 
             for child in node.children:
                 walk(child, bindings, class_fields, depth + 1)
 
+        java_declared_names: set[str] = set()
+        java_undeclared_candidates: list[tuple[tuple[int, str, str], str]] = []
         walk(root, {}, {})
+        for key, receiver in java_undeclared_candidates:
+            # No declaration anywhere in the file: the name can only be a field
+            # the class inherits (or one of a class around it does).
+            if receiver not in java_declared_names:
+                targets.setdefault(key, (None, "", _java_calls.UNDECLARED_RECEIVER))
         for (line, method), count in unnamed_calls.items():
             if count > 1:
                 targets.pop((line, _JAVA_EXPRESSION_RECEIVER, method), None)
@@ -9666,6 +9723,11 @@ class CodeParser:
                 node.child_by_field_name("name"),
                 node.child_by_field_name("type"),
             )
+            self._store_java_element_binding(
+                result,
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            )
 
         elif language == "java" and node.type in (
             "field_declaration", "local_variable_declaration",
@@ -9687,6 +9749,9 @@ class CodeParser:
                         result,
                         child.child_by_field_name("name"),
                         declared,
+                    )
+                    self._store_java_element_binding(
+                        result, child.child_by_field_name("name"), type_node,
                     )
 
         elif language in ("javascript", "typescript", "tsx") and node.type in (
@@ -9837,6 +9902,141 @@ class CodeParser:
         ):
             # ``Outer.Inner`` keeps its chain: the members live under it.
             result[name] = nested.group(0)
+
+    @classmethod
+    def _store_java_element_binding(cls, result: dict[str, str], name_node, type_node) -> None:
+        """Record what a declared ``java.util`` collection or ``Optional`` holds.
+
+        ``List<Pet> pets`` holds ``Pet``, which is what a lambda handed to
+        ``pets.forEach`` or ``pets.stream().map`` receives. The entry sits
+        beside the name's own binding under a key no identifier can spell, as
+        ``<kind>:<container>:<held type>``; a declaration that states no single
+        held class stores an empty entry, so the name forgets an outer one.
+        """
+        if name_node is None:
+            return
+        name = name_node.text.decode("utf-8", errors="replace")
+        key = _JAVA_ELEMENT_PREFIX + name
+        result[key] = ""
+        if type_node is None or type_node.type != "generic_type":
+            return
+        container = type_node.named_children[0] if type_node.named_children else None
+        arguments = next(
+            (child for child in type_node.named_children if child.type == "type_arguments"),
+            None,
+        )
+        if container is None or arguments is None or len(arguments.named_children) != 1:
+            return
+        container_name = container.text.decode("utf-8", errors="replace")
+        if container_name.startswith("java.util."):
+            container_name = container_name[len("java.util."):]
+        kind = (
+            "O" if container_name == "Optional"
+            else "C" if container_name in _JAVA_COLLECTION_TYPES
+            else None
+        )
+        held_node = arguments.named_children[0]
+        if kind is None or held_node.type not in (
+            "type_identifier", "scoped_type_identifier", "generic_type",
+        ):
+            # A wildcard, an array or an annotated type names no one class.
+            return
+        held: dict[str, str] = {}
+        cls._store_java_typed_binding(held, name_node, held_node)
+        if held.get(name):
+            result[key] = f"{kind}:{container_name}:{held[name]}"
+
+    @staticmethod
+    def _java_inferred_lambda_parameters(lambda_node) -> Optional[list[str]]:
+        """Names of a lambda's parameters when it states no types, else None."""
+        parameters = lambda_node.child_by_field_name("parameters")
+        if parameters is None:
+            return None
+        if parameters.type == "identifier":
+            return [parameters.text.decode("utf-8", errors="replace")]
+        if parameters.type == "inferred_parameters":
+            return [
+                child.text.decode("utf-8", errors="replace")
+                for child in parameters.named_children
+                if child.type == "identifier"
+            ]
+        return None
+
+    def _java_lambda_element_type(
+        self,
+        lambda_node,
+        bindings: dict[str, str],
+        file_path: str,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> Optional[str]:
+        """The type of a one-parameter lambda's argument, when a container proves it.
+
+        The lambda must be the first argument of a call whose functional
+        interface takes the container's element: ``pets.forEach`` and
+        ``pets.removeIf`` on a collection; ``map``, ``filter``, ``anyMatch`` and
+        ``forEach`` after ``pets.stream()``, with ``filter`` steps between,
+        which keep the element; ``map``, ``ifPresent`` and ``filter`` on an
+        ``Optional``. ``pets`` must be a plain name declared with one held
+        class. Anything else (a ``map`` step before, a call result, a ``Map``)
+        proves nothing and gives None.
+        """
+        arguments = lambda_node.parent
+        if (
+            arguments is None
+            or arguments.type != "argument_list"
+            or not arguments.named_children
+            or arguments.named_children[0] != lambda_node
+        ):
+            return None
+        call = arguments.parent
+        if call is None or call.type != "method_invocation":
+            return None
+        name_node = call.child_by_field_name("name")
+        operation = name_node.text.decode("utf-8", errors="replace") if name_node else ""
+        receiver = call.child_by_field_name("object")
+        filtered = False
+        streamed = False
+        for _ in range(16):
+            if receiver is None or receiver.type != "method_invocation":
+                break
+            step_name = receiver.child_by_field_name("name")
+            step = step_name.text.decode("utf-8", errors="replace") if step_name else ""
+            step_arguments = receiver.child_by_field_name("arguments")
+            argument_count = len(step_arguments.named_children) if step_arguments else 0
+            if step == "filter" and argument_count == 1:
+                filtered = True
+            elif step == "stream" and argument_count == 0:
+                streamed = True
+            else:
+                return None
+            receiver = receiver.child_by_field_name("object")
+            if streamed:
+                break
+        if receiver is None or receiver.type != "identifier":
+            return None
+        entry = bindings.get(
+            _JAVA_ELEMENT_PREFIX + receiver.text.decode("utf-8", errors="replace"),
+        )
+        if not entry:
+            return None
+        kind, container_name, held = entry.split(":", 2)
+        if streamed:
+            allowed = _JAVA_STREAM_ELEMENT_OPERATIONS
+        elif kind == "O":
+            allowed = _JAVA_OPTIONAL_ELEMENT_OPERATIONS
+        elif not filtered:
+            allowed = _JAVA_COLLECTION_ELEMENT_OPERATIONS
+        else:
+            return None
+        if operation not in allowed:
+            return None
+        if self._resolve_typed_method_target(
+            container_name, operation, file_path, "java", import_map, defined_names,
+        ):
+            # The repository declares a class of this name: not ``java.util``'s.
+            return None
+        return held
 
     @classmethod
     def _base_type_name(
@@ -10123,10 +10323,13 @@ class CodeParser:
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
                 extra = dict(edge.extra)
-                extra.update({
-                    "receiver_type": type_name,
-                    "receiver_resolution": evidence_kind,
-                })
+                if evidence_kind == _java_calls.UNDECLARED_RECEIVER:
+                    extra[_java_calls.UNDECLARED_RECEIVER_KEY] = True
+                else:
+                    extra.update({
+                        "receiver_type": type_name,
+                        "receiver_resolution": evidence_kind,
+                    })
                 resolved_target = target
                 if target is None:
                     # Only the type is known; the target stays as written.
@@ -19365,6 +19568,10 @@ class CodeParser:
                 ]
                 if components:
                     extra["record_components"] = components
+            if child.type == "class_declaration":
+                inheritable = _java_calls.inheritable_fields(child)
+                if inheritable:
+                    extra[_java_calls.FIELDS_KEY] = inheritable
             class_annotations = self._get_java_annotations(child)
             spring_stereotypes = [
                 a for a in class_annotations if a in _SPRING_STEREOTYPE_ANNOTATIONS

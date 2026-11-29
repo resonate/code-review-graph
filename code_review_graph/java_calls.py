@@ -456,6 +456,101 @@ def chain_extra(call_node) -> dict:
     return extra
 
 
+#: The suffix that tells same-named definitions of one file apart.
+_COLLISION_SUFFIX = re.compile(r":S[0-9a-f]{12}(?::\d+)?$")
+#: On a Java class node: ``{field name: declared type}`` of the fields a
+#: subclass can use by their bare name (every field that is not private).
+FIELDS_KEY = "java_fields"
+#: Evidence kind, and the edge key it becomes, of a call whose receiver is a
+#: plain name that nothing in its file declares.
+UNDECLARED_RECEIVER = "undeclared_receiver"
+UNDECLARED_RECEIVER_KEY = "receiver_undeclared"
+#: Set on a call edge ``inherited_field_call_updates`` bound, with the name it
+#: replaced; ``INHERITED_FIELD_OWNER_KEY`` names the class declaring the field.
+INHERITED_FIELD_BOUND_KEY = "inherited_field_resolved"
+INHERITED_FIELD_OWNER_KEY = "inherited_field_owner"
+
+#: Syntax nodes that give a name to a variable, a parameter or a constant.
+NAME_DECLARING_TYPES = frozenset({
+    "variable_declarator", "formal_parameter", "catch_formal_parameter", "resource",
+    "enhanced_for_statement", "instanceof_expression", "enum_constant",
+    "lambda_expression", "inferred_parameters", "type_pattern",
+    "record_pattern_component",
+})
+
+
+def declared_names(node) -> list[str]:
+    """The names one of ``NAME_DECLARING_TYPES`` declares."""
+    if node.type == "lambda_expression":
+        parameters = node.child_by_field_name("parameters")
+        found = [parameters] if parameters is not None else []
+    elif node.type in ("inferred_parameters", "type_pattern", "record_pattern_component"):
+        found = list(node.named_children)
+    else:
+        name = node.child_by_field_name("name")
+        found = [name] if name is not None else []
+    return [
+        item.text.decode("utf-8", errors="replace")
+        for item in found if item.type == "identifier"
+    ]
+
+
+def inheritable_fields(class_node) -> dict[str, str]:
+    """``{name: declared type}`` of the fields of a class that are not private."""
+    body = class_node.child_by_field_name("body")
+    fields: dict[str, str] = {}
+    for member in body.named_children if body is not None else ():
+        if member.type != "field_declaration":
+            continue
+        type_node = member.child_by_field_name("type")
+        if type_node is None or any(
+            keyword.type == "private"
+            for modifiers in member.children if modifiers.type == "modifiers"
+            for keyword in modifiers.children
+        ):
+            continue
+        type_text = type_node.text.decode("utf-8", errors="replace")
+        for declarator in member.named_children:
+            if declarator.type != "variable_declarator":
+                continue
+            name = declarator.child_by_field_name("name")
+            if name is None:
+                continue
+            dimensions = declarator.child_by_field_name("dimensions")
+            fields[name.text.decode("utf-8", errors="replace")] = type_text + (
+                dimensions.text.decode("utf-8", errors="replace")
+                if dimensions is not None else ""
+            )
+    return fields
+
+
+def may_use_inherited_field(call_node) -> bool:
+    """Is this call written where a bare name can be an inherited field?
+
+    Its nearest type body must be a class's own (an anonymous class has a
+    supertype this file may not show, an enum or interface inherits no field
+    from a class), and that class or one around it must extend something.
+    """
+    node = call_node.parent
+    nearest = True
+    while node is not None:
+        if node.type in (
+            "class_body", "interface_body", "enum_body", "annotation_type_body",
+            "record_declaration",
+        ):
+            owner = node.parent if node.type != "record_declaration" else node
+            if nearest and (owner is None or owner.type != "class_declaration"):
+                return False
+            nearest = False
+            if (
+                owner is not None and owner.type == "class_declaration"
+                and owner.child_by_field_name("superclass") is not None
+            ):
+                return True
+        node = node.parent
+    return False
+
+
 def parameter_count(params: Optional[str]) -> Optional[int]:
     """Number of parameters in a stored Java parameter list, or None if unsure.
 
@@ -1195,3 +1290,117 @@ def chain_call_updates(
         (edge["target"], json.dumps(edge["extra"]), edge_id)
         for edge_id, edge in edges.items() if edge["changed"]
     ]
+
+
+def inherited_field_call_updates(
+    conn: sqlite3.Connection, inheritance: Any,
+) -> list[tuple[str, str, int]]:
+    """Bind ``field.m()`` when ``field`` is declared by a superclass.
+
+    The parser marks a call whose receiver is a plain name nothing in the file
+    declares. Such a name is a field the calling class inherits, or one a class
+    around it inherits. When every class on the way up is one the graph holds
+    and one of them declares the field with a class of the repository as its
+    type (read where the field is declared), the call means that class's
+    method of the name, or the one it inherits. Overloads are told apart as for
+    a call chain; an unsure choice binds nothing.
+
+    Every pass decides each marked call again from the stored facts and takes
+    back a binding that no longer holds. A call another resolver bound is left
+    alone.
+
+    Returns ``(target, extra, edge id)`` for each edge to rewrite.
+    """
+    rows = conn.execute(
+        "SELECT id, source_qualified, target_qualified, extra FROM edges "
+        "WHERE kind = 'CALLS' AND extra LIKE ?",
+        (f'%"{UNDECLARED_RECEIVER_KEY}"%',),
+    ).fetchall()
+    if not rows:
+        return []
+    chooser = OverloadChooser(conn, lambda: inheritance)
+    params: dict[str, Optional[str]] = {}
+
+    def declared_params(qualified: str) -> Optional[str]:
+        if qualified not in params:
+            found = conn.execute(
+                "SELECT params FROM nodes WHERE qualified_name = ? "
+                "AND kind IN ('Function', 'Test') AND language = 'java'",
+                (qualified,),
+            ).fetchone()
+            params[qualified] = found["params"] if found is not None else None
+        return params[qualified]
+
+    def member(owner: str, name: str, extra: Mapping[str, Any]) -> Optional[str]:
+        declared = inheritance.overloads_of(owner, name)
+        if not declared:
+            inherited = inheritance.inherited_method(owner, name)
+            if inherited is None:
+                return None
+            declared = inheritance.overloads_of(inherited.rpartition(".")[0], name) or [
+                inherited
+            ]
+        declarations = {qualified: declared_params(qualified) for qualified in declared}
+        if len(declarations) == 1:
+            only = next(iter(declarations))
+            return None if _wrong_arity(declarations[only], extra) else only
+        return chooser.choose_declared(extra, declarations)
+
+    def decide(source: str, name: str, extra: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+        receiver = extra.get("receiver")
+        if not isinstance(receiver, str) or not receiver:
+            return None
+        scope = _COLLISION_SUFFIX.sub("", source).rpartition(".")[0]
+        while inheritance.is_class(scope):
+            field = inheritance.inherited_field(scope, receiver)
+            if field is not None:
+                declaring, type_text = field
+                type_name = _returned_class(type_text)
+                if type_name is None:
+                    return None
+                head, _, rest = type_name.partition(".")
+                owner = inheritance.resolve_type(
+                    head, inheritance.class_file(declaring), "java",
+                )
+                if owner is not None and rest:
+                    owner = f"{owner}.{rest}" if inheritance.is_class(f"{owner}.{rest}") else None
+                if owner is None:
+                    return None
+                target = member(owner, name, extra)
+                return (target, declaring) if target is not None else None
+            if inheritance.field_lookup_unsure(scope, receiver):
+                return None
+            scope = scope.rpartition(".")[0]
+        return None
+
+    updates: list[tuple[str, str, int]] = []
+    for row in rows:
+        try:
+            extra = json.loads(row["extra"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(extra, dict) or not extra.get(UNDECLARED_RECEIVER_KEY):
+            continue
+        target = row["target_qualified"]
+        mine = INHERITED_FIELD_BOUND_KEY in extra
+        if not mine and (
+            "::" in target or any(key in extra for key in _OTHER_OWNER_KEYS)
+        ):
+            continue
+        kept = extra.get(INHERITED_FIELD_BOUND_KEY)
+        name = kept if isinstance(kept, str) and kept else re.split(r"::|\.", target)[-1]
+        decided = decide(row["source_qualified"], name, extra)
+        if decided is not None:
+            new_target, declaring = decided
+            if target == new_target and extra.get(INHERITED_FIELD_OWNER_KEY) == declaring:
+                continue
+            extra[INHERITED_FIELD_BOUND_KEY] = name
+            extra[INHERITED_FIELD_OWNER_KEY] = declaring
+            for key in _SPENT_ON_BIND_KEYS:
+                extra.pop(key, None)
+            updates.append((new_target, json.dumps(extra), row["id"]))
+        elif mine:
+            del extra[INHERITED_FIELD_BOUND_KEY]
+            extra.pop(INHERITED_FIELD_OWNER_KEY, None)
+            updates.append((name, json.dumps(extra), row["id"]))
+    return updates

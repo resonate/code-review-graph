@@ -59,9 +59,12 @@ from .inheritance import InheritanceIndex
 from .java_calls import (
     CHAIN_BOUND_KEY,
     CHAIN_RECEIVER_KEY,
+    INHERITED_FIELD_BOUND_KEY,
+    UNDECLARED_RECEIVER_KEY,
     OverloadChooser,
     chain_call_updates,
     drop_wrong_arity_candidates,
+    inherited_field_call_updates,
     self_call_impossible,
     static_import_candidates,
 )
@@ -602,6 +605,7 @@ _RESOLVER_BOUND_KEYS = (
     "js_default_resolved",
     INHERITED_ENDPOINT_KEY,
     CHAIN_BOUND_KEY,
+    INHERITED_FIELD_BOUND_KEY,
     OVERLOAD_BY_ARITY_KEY,
     "rescript_open_module",
     "scala_resolved",
@@ -1079,6 +1083,17 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
     return removed
 
 
+
+def _identity_return_type(language: Optional[str], return_type: Optional[str]) -> Optional[str]:
+    """The return type as it counts towards a definition's ``:S`` identity.
+
+    Java overloads differ by their parameters, never by the return type alone,
+    so the type adds nothing there. Leaving it out keeps the identity of every
+    overloaded Java method what it was before Java return types were stored
+    (round 16), so an identity cited earlier still names the same method.
+    """
+    return None if language == "java" else return_type
+
 class GraphStore:
     """SQLite-backed code knowledge graph."""
 
@@ -1377,7 +1392,7 @@ class GraphStore:
             node.parent_name,
             node.language,
             node.params,
-            node.return_type,
+            _identity_return_type(node.language, node.return_type),
             node.modifiers,
             node.is_test,
         )
@@ -1391,7 +1406,7 @@ class GraphStore:
             row["parent_name"],
             row["language"] or "",
             row["params"],
-            row["return_type"],
+            _identity_return_type(row["language"], row["return_type"]),
             row["modifiers"],
             bool(row["is_test"]),
         )
@@ -3427,7 +3442,39 @@ class GraphStore:
         # invalidation (a resolver using the raw connection) is never missed.
         self._drop_bare_endpoint_context()
         resolved = self._resolve_bare_endpoints("CALLS", "target_qualified")
-        return resolved + self._resolve_java_call_chains()
+        # An inherited field's call first: a chain may start on its result.
+        return (
+            resolved
+            + self._resolve_java_inherited_field_calls()
+            + self._resolve_java_call_chains()
+        )
+
+    def _resolve_java_inherited_field_calls(self) -> int:
+        """Bind Java calls on a field a superclass declares (see ``java_calls``)."""
+        conn = self._conn
+        if not conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM edges WHERE kind = 'CALLS' AND extra LIKE ?)",
+            (f'%"{UNDECLARED_RECEIVER_KEY}"%',),
+        ).fetchone()[0]:
+            return 0
+        import_targets, _, raw_imports = self._import_evidence()
+        updates = inherited_field_call_updates(
+            conn, InheritanceIndex(conn, import_targets, raw_imports),
+        )
+        if not updates:
+            return 0
+        self._begin_immediate()
+        try:
+            for start in range(0, len(updates), _UPDATE_BATCH):
+                conn.executemany(
+                    "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?",
+                    updates[start:start + _UPDATE_BATCH],
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return len(updates)
 
     def _resolve_java_call_chains(self) -> int:
         """Bind Java calls made on another call's result (see ``java_calls``)."""
