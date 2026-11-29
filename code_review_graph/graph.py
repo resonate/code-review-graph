@@ -4165,9 +4165,13 @@ class GraphStore:
         ruby_nodes: set[str] = set()
         # function -> its language, to read what a receiver-less call means
         language_lookup: dict[str, str] = {}
+        # An Ember action (a member of ``actions: {…}``) is run by ``send`` or a
+        # template, never by its bare name: ``list.sort()`` is not the ``sort``
+        # action. ``ember_resolver`` binds the ``send`` sites (round 16).
         for row in conn.execute(
             "SELECT name, qualified_name, file_path, parent_name, kind, language "
-            "FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
+            "FROM nodes WHERE kind IN ('Function', 'Test', 'Class') "
+            "AND (extra IS NULL OR extra NOT LIKE '%\"ember_member\": \"action\"%')"
         ).fetchall():
             node_lookup.setdefault(row["name"], []).append(
                 (row["qualified_name"], row["file_path"]),
