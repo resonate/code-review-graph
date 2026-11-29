@@ -4611,6 +4611,15 @@ class CodeParser:
                 NodeInfo, EdgeInfo, language,
             )
             self._stamp_ember_roles(nodes, file_path_str, ember_facts)
+        elif (
+            language in ("javascript", "typescript", "tsx")
+            and ember_extract.role_from_path(file_path_str)
+            and ember_extract.extends_default_import(tree.root_node)
+        ):
+            # ``export default Base.extend({…})`` in ``app/routes/x.js`` with no
+            # import from Ember itself: a subclass of one of the app's own
+            # classes. Its members and its parent are read the same way.
+            ember_extract.stamp_call_evidence(tree.root_node, file_path_str, nodes, edges)
 
         if (
             language in ("javascript", "typescript", "tsx")
@@ -5368,8 +5377,9 @@ class CodeParser:
 
         Each distinct component, helper or modifier name becomes one
         ``IMPORTS_FROM`` edge with an ``ember:<ref>:<name>`` placeholder target
-        that ``ember_resolver`` binds to a file after the build. Template text,
-        attribute values and string literals are never stored.
+        that ``ember_resolver`` binds to a file after the build. Template text
+        is never stored; of the argument values only an identifier-shaped
+        action or property name is (``ember_calls`` on the File node).
         """
         file_path = normalize_file_path(path)
         extra: dict = {}
@@ -5390,7 +5400,14 @@ class CodeParser:
         ]
         edges: list[EdgeInfo] = []
         text = source.decode("utf-8", errors="replace")
-        for inv in ember_template.scan(text):
+        invocations, calls = ember_template.scan_calls(text)
+        if calls:
+            # Which arguments each component invocation passes, and the action a
+            # ``save="name"`` / ``(action "name")`` argument hands over: what
+            # ``ember_actions`` needs to follow ``sendAction`` to its handler.
+            # Identifier-shaped names only.
+            extra["ember_calls"] = [[c.ref, c.name, c.line, c.args] for c in calls]
+        for inv in invocations:
             edge_extra: dict = {
                 "framework": "ember",
                 "ember_ref": inv.ref,

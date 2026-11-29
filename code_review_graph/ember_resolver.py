@@ -23,6 +23,10 @@ What it binds, in this order:
    ``this.x()`` through that same ``extend`` chain and no other import; a call
    on ``this.owner.lookup('service:n')`` (or ``factoryFor(...).create()``) kept
    in a variable; and a default import called under another local name.
+   Since round 17 a ``this.send('x')`` no class of the sender handles and a
+   ``this.sendAction('onX')`` are followed out of the class: to the template
+   that invokes the component, its owner, the controller and the routes
+   (:mod:`code_review_graph.ember_actions`, stamped ``ember_bubbled``).
 4. **Ember Data**: ``store.findRecord('post')`` and ``belongsTo('post')`` go to
    the model class (``REFERENCES``).
 5. **Templates**: each component, helper or modifier a ``.hbs`` file invokes
@@ -55,6 +59,7 @@ import re
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Optional
 
+from .ember_actions import ActionBubbling
 from .ember_extract import PLACEHOLDER_PREFIX, dasherize
 from .parser import EdgeInfo
 
@@ -208,7 +213,11 @@ class _Resolver:
             "calls_bound": 0, "model_refs_bound": 0, "template_refs_bound": 0,
             "template_refs_unresolved": 0, "route_handles": 0, "component_templates": 0,
             "member_calls_bound": 0, "lookup_calls_bound": 0, "default_import_calls_bound": 0,
+            "bubbled_calls_bound": 0,
         }
+        #: Module prefixes that name this repository's own app or addon.
+        self.app_prefixes: set[str] = set()
+        self.loads = _loads
         self._member_cache: dict[str, dict[str, dict[str, str]]] = {}
         self._parent_cache: dict[str, list[str]] = {}
         self._file_extra_cache: dict[str, dict] = {}
@@ -264,6 +273,9 @@ class _Resolver:
         for _ in range(_MAX_REEXPORT_DEPTH):
             if self._classes(path) or self._functions(path):
                 return path
+            if "ember_shape" in self._file_extra(path):
+                # A class with no function of its own (a mixin of plain values).
+                return path
             targets = reexports.get(path, [])
             if len(targets) != 1:
                 return path
@@ -310,6 +322,7 @@ class _Resolver:
             if hit:
                 prefixes.setdefault(prefix, set()).add(rest)
         accepted = {p for p, rests in prefixes.items() if len(rests) >= 2}
+        self.app_prefixes = accepted
         resolved_by_file: dict[str, list[str]] = {}
         for edge_id, source, spec, extra, prefix, hit in candidates:
             if hit and prefix in accepted:
@@ -467,11 +480,19 @@ class _Resolver:
                 row["qualified_name"]: _loads(row["extra"]) for row in self.conn.execute(
                     "SELECT qualified_name, extra FROM nodes WHERE kind = 'File' "
                     "AND (extra LIKE '%\"ember_extends\"%' "
+                    "OR extra LIKE '%\"ember_shape\"%' "
                     "OR extra LIKE '%\"js_default_export\"%')")
             }
         return self._file_extras.get(path, _NO_EXTRA)
 
-    def _import_at(self, path: str, line: object, index: _ModuleIndex,
+    def _import_targets(self, path: str, line: object) -> set[str]:
+        """Every target stored for the ``import`` statement at *line* of *path*."""
+        if not isinstance(line, int):
+            return set()
+        self._import_at(path, 0, None, {})
+        return (self._imports_by_line or {}).get((path, line), set())
+
+    def _import_at(self, path: str, line: object, index: Optional[_ModuleIndex],
                    reexports: dict[str, list[str]]) -> Optional[str]:
         """The repository file the ``import`` statement at *line* of *path* names."""
         if not isinstance(line, int):
@@ -485,6 +506,8 @@ class _Resolver:
                     "WHERE kind = 'IMPORTS_FROM'"):
                 self._imports_by_line.setdefault(
                     (row["source_qualified"], row["line"]), set()).add(row["target_qualified"])
+        if index is None:
+            return None
         targets = sorted(
             t for t in self._imports_by_line.get((path, line), ()) if t in index.files)
         if len(targets) != 1:
@@ -545,7 +568,12 @@ class _Resolver:
                     row["name"]: row["qualified_name"] for row in rows
                     if row["parent_name"] == owner and counts[row["name"]] == 1
                 }
-            self._member_cache[path] = {"method": methods, "action": actions}
+            self._member_cache[path] = {
+                "method": methods, "action": actions,
+                # Names two members of one kind share: present, but not one node.
+                "method_twins": {n: "" for n, q in found["method"].items() if len(q) > 1},
+                "action_twins": {n: "" for n, q in found["action"].items() if len(q) > 1},
+            }
         return self._member_cache[path]
 
     def _find_member(self, path: str, name: str, kind: str, index: _ModuleIndex,
@@ -582,6 +610,7 @@ class _Resolver:
         its local name. An edge whose evidence no longer finds a member goes back
         to the name the parser wrote. TESTED_BY mirrors are moved with their call.
         """
+        bubbling = ActionBubbling(self, index, reexports)
         for edge_kind, column in (("CALLS", "target_qualified"),
                                   ("TESTED_BY", "source_qualified")):
             # Only a fixed column name reaches the SQL text.
@@ -598,6 +627,8 @@ class _Resolver:
                 raw = extra.get(_RAW) if isinstance(extra.get(_RAW), str) else row["endpoint"]
                 target: Optional[str] = None
                 stat = "member_calls_bound"
+                #: How the call left its class, when it did (``ember_actions``).
+                bubbled: dict = {}
                 lookup = extra.get("ember_lookup")
                 if isinstance(lookup, str):
                     stat = "lookup_calls_bound"
@@ -615,6 +646,10 @@ class _Resolver:
                 elif isinstance(extra.get("ember_send"), str):
                     target = self._find_member(
                         path, extra["ember_send"], "action", index, reexports)
+                    if target is None:
+                        target = bubbling.send_target(path, extra["ember_send"])
+                        if target is not None:
+                            bubbled = {"ember_bubbled": "send"}
                 elif isinstance(extra.get("ember_super"), str):
                     kind = "action" if extra.get("ember_super_kind") == "action" else "method"
                     target = self._find_member(
@@ -624,6 +659,11 @@ class _Resolver:
                     if match:
                         target = self._find_member(
                             path, match.group(1), "method", index, reexports, include_self=False)
+                    if target is None and isinstance(extra.get("ember_send_action"), str):
+                        sent = bubbling.send_action_target(path, extra["ember_send_action"])
+                        if sent is not None:
+                            target = sent[0]
+                            bubbled = {"ember_bubbled": "send_action", "ember_via": sent[1]}
                 elif extra.get("ember_this") == "method":
                     # A method and an action of this file share the name.
                     match = _THIS_CALL_RE.match(str(extra.get("member_call", "")))
@@ -638,20 +678,21 @@ class _Resolver:
                         target = f"{module}::{default}"
                 if target is not None:
                     desired = dict(extra)
-                    for key in ("bare_call_target", *_COLLISION_KEYS):
+                    for key in ("bare_call_target", "ember_bubbled", "ember_via",
+                                *_COLLISION_KEYS):
                         desired.pop(key, None)
-                    desired.update({"ember_resolved": True, _RAW: raw})
+                    desired.update({"ember_resolved": True, _RAW: raw, **bubbled})
                     if target != row["endpoint"] or desired != extra:
                         self.conn.execute(
                             f"UPDATE edges SET {column} = ?, extra = ? WHERE id = ?",  # noqa: S608
                             (target, json.dumps(desired), row["id"]))
                     if edge_kind == "CALLS":
-                        self.stats[stat] += 1
+                        self.stats["bubbled_calls_bound" if bubbled else stat] += 1
                 elif _RAW in extra:
                     # The member is gone: back to what a fresh parse writes.
                     restored = dict(extra)
-                    restored.pop(_RAW, None)
-                    restored.pop("ember_resolved", None)
+                    for key in (_RAW, "ember_resolved", "ember_bubbled", "ember_via"):
+                        restored.pop(key, None)
                     self.conn.execute(
                         f"UPDATE edges SET {column} = ?, extra = ? WHERE id = ?",  # noqa: S608
                         (raw, json.dumps(restored), row["id"]))
