@@ -119,6 +119,8 @@ from .method_references import (
 )
 from .module_constants import python_resource_constants, python_url_constants
 from .npm_alias_resolver import NpmAliasResolver
+from .object_literal_members import pair_member as literal_pair_member
+from .object_literal_members import this_method_references as literal_this_references
 from .terragrunt_static import DYNAMIC_REASONS, TerragruntEvaluator
 
 try:
@@ -4647,6 +4649,16 @@ class CodeParser:
         edges = keep_declared_method_refs(
             nodes, edges, self._node_qualified, tree.root_node, language,
         )
+        if ember_enabled:
+            edges.extend(literal_this_references(
+                tree.root_node, file_path_str, nodes,
+                lambda source_q, target_q, line: EdgeInfo(
+                    kind="REFERENCES", source=source_q, target=target_q,
+                    file_path=file_path_str, line=line,
+                    extra={METHOD_VALUE_KEY: True},
+                ),
+                lambda name: self._qualify(name, file_path_str, None),
+            ))
 
         # Resolve bare call targets to qualified names using same-file definitions
         edges = self._resolve_call_targets(nodes, edges, file_path_str)
@@ -9735,11 +9747,13 @@ class CodeParser:
         if not base_type:
             return None
         if base_type in import_map:
+            imported_symbol = self._js_imported_symbol_name(base_type, import_map)
             resolved = self._resolve_imported_symbol(
-                self._js_imported_symbol_name(base_type, import_map),
+                imported_symbol,
                 import_map[base_type],
                 file_path,
                 language,
+                src_layout=imported_symbol != base_type,
             )
             if resolved:
                 return f"{resolved}.{method}"
@@ -11511,21 +11525,43 @@ class CodeParser:
             if symbol_origins is not None
             else None
         )
+        # ``as`` names only: when the module is not found by the normal walk,
+        # the one ``src/`` copy of it (round 14; calls only).
+        src_package_dir = package_dir
+        src_submodules = submodules
+        src_module_file = module_file
+        if any(child.type == "aliased_import" for child in node.children):
+            if package_dir is None:
+                src_package_dir = self._python_package_dir(
+                    module, file_path, src_layout=True,
+                )
+                if src_package_dir is not None:
+                    src_submodules = set(
+                        self._python_submodule_names(node, src_package_dir),
+                    )
+            if symbol_origins is not None and not module_file:
+                src_module_file = self._resolve_module_to_file(
+                    module, file_path, "python", form="src_layout",
+                )
 
-        def bind(local: str, imported: str) -> None:
-            if package_dir is not None and imported in submodules:
-                target = self._python_submodule_file(package_dir, imported)
+        def bind(local: str, imported: str, aliased: bool = False) -> None:
+            pdir, subs, mfile = (
+                (src_package_dir, src_submodules, src_module_file)
+                if aliased else (package_dir, submodules, module_file)
+            )
+            if pdir is not None and imported in subs:
+                target = self._python_submodule_file(pdir, imported)
                 if target is not None:
                     module_bindings.setdefault(local, set()).add(target)
                     return
             imported_names.add(local)
             if symbol_names is not None:
                 symbol_names[local] = imported
-            if symbol_origins is not None and module_file:
+            if symbol_origins is not None and mfile:
                 # A package re-export names the file that really defines the
                 # symbol; a plain module names itself.
                 symbol_origins[local] = self._python_reexport_origin(
-                    module_file, imported,
+                    mfile, imported,
                 )
 
         seen_import_keyword = False
@@ -11543,7 +11579,7 @@ class CodeParser:
                         if sub.type in ("identifier", "dotted_name")
                     ]
                     if names:
-                        bind(names[-1], names[0])
+                        bind(names[-1], names[0], aliased=True)
 
     @staticmethod
     def _python_binding_target_name(left) -> Optional[str]:
@@ -13830,6 +13866,20 @@ class CodeParser:
                 language in ("javascript", "typescript", "tsx")
                 and node_type == "public_field_definition"
                 and self._extract_js_field_function(
+                    child, source, language, file_path, nodes, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names, _depth,
+                )
+            ):
+                continue
+
+            # --- Ember ``Foo.extend({ key: function () {} })`` members ---
+            if (
+                node_type == "pair"
+                and language in ("javascript", "typescript", "tsx")
+                and import_map is not None
+                and import_map.get(ember_extract.EMBER_EVIDENCE_KEY)
+                and self._extract_js_literal_member(
                     child, source, language, file_path, nodes, edges,
                     enclosing_class, enclosing_func,
                     import_map, defined_names, _depth,
@@ -17034,6 +17084,60 @@ class CodeParser:
             func_node, source, language, file_path, nodes, edges,
             enclosing_class=enclosing_class,
             enclosing_func=prop_name,
+            import_map=import_map,
+            defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
+
+    def _extract_js_literal_member(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """``key: function () {}`` in an Ember ``extend`` / ``create`` / ``reopen`` literal.
+
+        Same node shape as a shorthand method of that literal (no parent, CONTAINS
+        from the file). Rules: :mod:`object_literal_members` (round 14).
+        """
+        if enclosing_class or enclosing_func:
+            return False
+        member = literal_pair_member(child)
+        if member is None:
+            return False
+        name, func_node = member
+        is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
+        nodes.append(NodeInfo(
+            kind="Test" if is_test else "Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=None,
+            params=self._get_params(func_node, language, source),
+            is_test=is_test,
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=file_path,
+            target=self._qualify(name, file_path, None),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        self._extract_from_tree(
+            func_node, source, language, file_path, nodes, edges,
+            enclosing_class=None,
+            enclosing_func=name,
             import_map=import_map,
             defined_names=defined_names,
             _depth=_depth + 1,
@@ -22917,6 +23021,7 @@ class CodeParser:
 
     def _python_package_dir(
         self, module: str, file_path: Optional[str],
+        src_layout: bool = False,
     ) -> Optional[Path]:
         """Directory of the package *module* names, or None if it is not one.
 
@@ -22929,6 +23034,11 @@ class CodeParser:
         if not file_path:
             return None
         package_file = self._resolve_module_to_file(module, file_path, "python")
+        if not package_file and src_layout:
+            # Alias call binding only (round 14): the one ``src/`` copy.
+            package_file = self._resolve_module_to_file(
+                module, file_path, "python", form="src_layout",
+            )
         if package_file:
             path = Path(package_file)
             return path.parent if path.name == "__init__.py" else None
@@ -23536,6 +23646,20 @@ class CodeParser:
                     if package_dir is not None
                     else set()
                 )
+                # ``as`` names only: the one ``src/`` copy of a package the
+                # normal walk missed (round 14; calls only).
+                src_package_dir = package_dir
+                src_submodules = submodules
+                if package_dir is None and any(
+                    child.type == "aliased_import" for child in node.children
+                ):
+                    src_package_dir = self._python_package_dir(
+                        module, file_path, src_layout=True,
+                    )
+                    if src_package_dir is not None:
+                        src_submodules = set(
+                            self._python_submodule_names(node, src_package_dir),
+                        )
                 if module.startswith("."):
                     # A relative module string means nothing away from the
                     # file that wrote it, so store the resolved file instead;
@@ -23548,10 +23672,16 @@ class CodeParser:
                     )
                     module = resolved or module
 
-                def _bind(local_name: str, imported_name: str) -> None:
-                    if imported_name in submodules and package_dir is not None:
+                def _bind(
+                    local_name: str, imported_name: str, aliased: bool = False,
+                ) -> None:
+                    pdir, subs = (
+                        (src_package_dir, src_submodules) if aliased
+                        else (package_dir, submodules)
+                    )
+                    if imported_name in subs and pdir is not None:
                         target = self._python_submodule_file(
-                            package_dir, imported_name,
+                            pdir, imported_name,
                         )
                         if target is not None:
                             import_map[local_name] = target
@@ -23594,7 +23724,7 @@ class CodeParser:
                             ]
                             # Last name is the alias (local name)
                             if names:
-                                _bind(names[-1], names[0])
+                                _bind(names[-1], names[0], aliased=True)
 
         elif language in ("javascript", "typescript", "tsx"):
             # import { A, B } from './path' → {A: ./path, B: ./path}
@@ -25208,11 +25338,14 @@ class CodeParser:
                 # module's file node; `<pkg>/__init__.py::cli` (what this used
                 # to produce) matches no node in any graph.
                 return module_binding
+            imported_symbol = self._js_imported_symbol_name(call_name, import_map)
             resolved = self._resolve_imported_symbol(
-                self._js_imported_symbol_name(call_name, import_map),
+                imported_symbol,
                 import_map[call_name],
                 file_path,
                 language,
+                # ``from m import a as b``: the one ``src/`` copy of ``m``.
+                src_layout=imported_symbol != call_name,
             )
             if resolved:
                 return resolved
@@ -25224,6 +25357,7 @@ class CodeParser:
         module: str,
         file_path: str,
         language: str,
+        src_layout: bool = False,
     ) -> Optional[str]:
         """Resolve an imported symbol to its defining qualified name when possible."""
         module_path = Path(module)
@@ -25238,6 +25372,10 @@ class CodeParser:
             resolved = normalize_file_path(candidate)
         else:
             resolved = self._resolve_module_to_file(module, file_path, language)
+            if not resolved and src_layout and language == "python":
+                resolved = self._resolve_module_to_file(
+                    module, file_path, language, form="src_layout",
+                )
         if not resolved:
             return None
 
