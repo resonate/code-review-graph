@@ -37,6 +37,7 @@ from . import (
     ember_extract,
     ember_template,
     js_api_extract,
+    js_default_imports,
     py_api_extract,
     py_http_clients,
 )
@@ -4607,6 +4608,11 @@ class CodeParser:
             # The function a module exports by default, so a default import under
             # another local name can be bound to it (round 16, ``ember_resolver``).
             default_name = js_api_extract._default_export_name(tree.root_node)
+            if default_name is None:
+                default_name = next((
+                    n.name for n in nodes
+                    if n.extra.get(js_default_imports.ANONYMOUS_DEFAULT_KEY)
+                ), None)
             if default_name and any(
                 n.name == default_name and n.kind == "Function" and not n.parent_name
                 for n in nodes
@@ -4682,6 +4688,9 @@ class CodeParser:
 
         # Resolve bare call targets to qualified names using same-file definitions
         edges = self._resolve_call_targets(nodes, edges, file_path_str)
+        if language in ("javascript", "typescript", "tsx"):
+            # After the targets are settled and before TESTED_BY copies them.
+            js_default_imports.stamp(tree.root_node, file_path_str, nodes, edges)
         self._emit_dead_code_evidence(
             tree.root_node, source, language, file_path_str, nodes, edges,
             import_map, defined_names,
@@ -8741,6 +8750,10 @@ class CodeParser:
                 # A compiler-written member is reached through its class alone
                 # (a typed receiver, or the graph-wide own-class rule), never
                 # because a call in this file happens to share its name.
+                continue
+            if node.extra.get(js_default_imports.ANONYMOUS_DEFAULT_KEY):
+                # Named after its file, not by the source: no call in this file
+                # can mean it by that name.
                 continue
             if node.kind in ("Function", "Class", "Type", "Test"):
                 bare = node.name
@@ -14099,6 +14112,18 @@ class CodeParser:
             ):
                 continue
 
+            # --- JS/TS ``export default function () {}`` with no name ---
+            if (
+                node_type == "export_statement"
+                and language in ("javascript", "typescript", "tsx")
+                and self._extract_js_anonymous_default(
+                    child, source, language, file_path, nodes, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names, _depth,
+                )
+            ):
+                continue
+
             # --- Ember ``Foo.extend({ key: function () {} })`` members ---
             if (
                 node_type == "pair"
@@ -17310,6 +17335,79 @@ class CodeParser:
             func_node, source, language, file_path, nodes, edges,
             enclosing_class=enclosing_class,
             enclosing_func=prop_name,
+            import_map=import_map,
+            defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
+
+    def _extract_js_anonymous_default(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """``export default function () {}`` / ``export default () => {}`` (round 17).
+
+        The function has no name, so it had no node: nothing it calls had a
+        caller, and a default import of the module had nothing to bind to. The
+        node is named after the file (``escape-for-regex.js`` gives
+        ``escape-for-regex``; ``index.js`` takes its directory's name). That
+        name is not one the source can call: the node is reached through a
+        default import of the file only (see :mod:`js_default_imports`).
+        Not when the file already defines something of that name.
+        """
+        if enclosing_class or enclosing_func:
+            return False
+        if child.parent is None or child.parent.type != "program":
+            return False
+        if not any(c.type == "default" for c in child.children):
+            return False
+        func_node = child.child_by_field_name("value")
+        if func_node is None or func_node.type not in self._JS_FUNC_VALUE_TYPES:
+            return False
+        if func_node.child_by_field_name("name") is not None:
+            return False
+        path = Path(file_path)
+        name = path.name.split(".", 1)[0]
+        if name == "index":
+            name = path.parent.name
+        if not name or (defined_names is not None and name in defined_names) or any(
+            n.name == name and n.kind != "File" for n in nodes
+        ):
+            return False
+        is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
+        nodes.append(NodeInfo(
+            kind="Test" if is_test else "Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=None,
+            params=self._get_params(func_node, language, source),
+            is_test=is_test,
+            extra={js_default_imports.ANONYMOUS_DEFAULT_KEY: True},
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=file_path,
+            target=self._qualify(name, file_path, None),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        self._extract_from_tree(
+            func_node, source, language, file_path, nodes, edges,
+            enclosing_class=None,
+            enclosing_func=name,
             import_map=import_map,
             defined_names=defined_names,
             _depth=_depth + 1,

@@ -85,7 +85,6 @@ _MEMBER_CALL_RE = re.compile(r"^this\.([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$")
 _THIS_CALL_RE = re.compile(r"^this\.([A-Za-z_$][\w$]*)$")
 _MAX_REEXPORT_DEPTH = 3
 _MAX_CHAIN_DEPTH = 8
-_COLLISION_RE = re.compile(r"^(.*):S[0-9a-f]+(?::\d+)?$")
 #: The name the parser wrote on an edge this pass moved, to put it back.
 _RAW = "ember_raw"
 _COLLISION_KEYS = (
@@ -93,6 +92,9 @@ _COLLISION_KEYS = (
     "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
 )
 _TIER_INFERRED, _TIER_UNRESOLVED = "INFERRED", "UNRESOLVED"
+#: Shared empty answers for a module with no rows; never mutated.
+_NO_ROWS: list = []
+_NO_EXTRA: dict = {}
 _SCORE_INFERRED, _SCORE_UNRESOLVED = 0.8, 0.2
 
 
@@ -212,26 +214,46 @@ class _Resolver:
         self._file_extra_cache: dict[str, dict] = {}
         self._class_cache: dict[str, list[str]] = {}
         self._fn_cache: dict[str, list[tuple[str, str, Optional[str]]]] = {}
-        self._noop_cache: dict[str, Optional[str]] = {}
+        self._nodes_loaded = False
+        self._member_rows: dict[str, list[tuple[str, str, Optional[str], Optional[str]]]] = {}
+        self._file_extras: Optional[dict[str, dict]] = None
+        self._imports_by_line: Optional[dict[tuple[str, int], set[str]]] = None
 
     # -- helpers ---------------------------------------------------------
+    def _load_nodes(self) -> None:
+        """Read every class and function row once, grouped by file.
+
+        The passes ask for the classes, the functions and the members of the
+        same few hundred modules again and again; one scan answers them all
+        (round 17: a query per module and per pass was a third of this pass).
+        """
+        if self._nodes_loaded:
+            return
+        self._nodes_loaded = True
+        classes: dict[str, list[tuple[int, str]]] = {}
+        for row in self.conn.execute(
+                "SELECT kind, name, qualified_name, parent_name, file_path, line_start, extra "
+                "FROM nodes WHERE kind IN ('Class', 'Function', 'Test') "
+                "ORDER BY qualified_name"):
+            path = row["file_path"]
+            if row["kind"] == "Class":
+                classes.setdefault(path, []).append((row["line_start"] or 0, row["qualified_name"]))
+                continue
+            if row["kind"] == "Function":
+                self._fn_cache.setdefault(path, []).append(
+                    (row["name"], row["qualified_name"], row["parent_name"]))
+            self._member_rows.setdefault(path, []).append(
+                (row["name"], row["qualified_name"], row["parent_name"], row["extra"]))
+        for path, found in classes.items():
+            self._class_cache[path] = [qualified for _line, qualified in sorted(found)]
+
     def _classes(self, path: str) -> list[str]:
-        if path not in self._class_cache:
-            self._class_cache[path] = [
-                r["qualified_name"] for r in self.conn.execute(
-                    "SELECT qualified_name FROM nodes WHERE kind = 'Class' AND file_path = ? "
-                    "ORDER BY line_start, qualified_name", (path,))
-            ]
-        return self._class_cache[path]
+        self._load_nodes()
+        return self._class_cache.get(path, _NO_ROWS)
 
     def _functions(self, path: str) -> list[tuple[str, str, Optional[str]]]:
-        if path not in self._fn_cache:
-            self._fn_cache[path] = [
-                (r["name"], r["qualified_name"], r["parent_name"]) for r in self.conn.execute(
-                    "SELECT name, qualified_name, parent_name FROM nodes "
-                    "WHERE kind = 'Function' AND file_path = ? ORDER BY qualified_name", (path,))
-            ]
-        return self._fn_cache[path]
+        self._load_nodes()
+        return self._fn_cache.get(path, _NO_ROWS)
 
     def _entity(self, path: str) -> str:
         """The class a module defines when it defines exactly one, else the file."""
@@ -439,24 +461,32 @@ class _Resolver:
 
     # -- members, the extend chain and what a call's own file says (round 16) --
     def _file_extra(self, path: str) -> dict:
-        if path not in self._file_extra_cache:
-            row = self.conn.execute(
-                "SELECT extra FROM nodes WHERE qualified_name = ? AND kind = 'File'",
-                (path,)).fetchone()
-            self._file_extra_cache[path] = _loads(row["extra"]) if row else {}
-        return self._file_extra_cache[path]
+        if self._file_extras is None:
+            # Only the files that carry one of the two facts this pass reads.
+            self._file_extras = {
+                row["qualified_name"]: _loads(row["extra"]) for row in self.conn.execute(
+                    "SELECT qualified_name, extra FROM nodes WHERE kind = 'File' "
+                    "AND (extra LIKE '%\"ember_extends\"%' "
+                    "OR extra LIKE '%\"js_default_export\"%')")
+            }
+        return self._file_extras.get(path, _NO_EXTRA)
 
     def _import_at(self, path: str, line: object, index: _ModuleIndex,
                    reexports: dict[str, list[str]]) -> Optional[str]:
         """The repository file the ``import`` statement at *line* of *path* names."""
         if not isinstance(line, int):
             return None
-        targets = sorted({
-            r["target_qualified"] for r in self.conn.execute(
-                "SELECT target_qualified FROM edges WHERE kind = 'IMPORTS_FROM' "
-                "AND source_qualified = ? AND line = ?", (path, line))
-            if r["target_qualified"] in index.files
-        })
+        if self._imports_by_line is None:
+            # Read once, after the prefix imports are bound and before any
+            # other pass writes an IMPORTS_FROM edge.
+            self._imports_by_line = {}
+            for row in self.conn.execute(
+                    "SELECT source_qualified, line, target_qualified FROM edges "
+                    "WHERE kind = 'IMPORTS_FROM'"):
+                self._imports_by_line.setdefault(
+                    (row["source_qualified"], row["line"]), set()).add(row["target_qualified"])
+        targets = sorted(
+            t for t in self._imports_by_line.get((path, line), ()) if t in index.files)
         if len(targets) != 1:
             return None
         return self._follow_reexport(targets[0], reexports)
@@ -484,25 +514,26 @@ class _Resolver:
         if path not in self._member_cache:
             methods: dict[str, str] = {}
             actions: dict[str, str] = {}
-            rows = self.conn.execute(
-                "SELECT name, qualified_name, parent_name, extra FROM nodes "
-                "WHERE kind IN ('Function', 'Test') AND file_path = ? "
-                "ORDER BY qualified_name", (path,)).fetchall()
+            self._load_nodes()
+            rows = [
+                {"name": name, "qualified_name": qualified, "parent_name": parent,
+                 "extra": extra}
+                for name, qualified, parent, extra in self._member_rows.get(path, ())
+            ]
             # A name two definitions of the file share is stored once plain and
-            # once with a ``:S…`` suffix, and an edge to the plain one is settled
-            # again by the store. Such a member is not offered as a target.
-            shared = {
-                match.group(1) for match in (
-                    _COLLISION_RE.match(row["qualified_name"]) for row in rows) if match
-            }
+            # once with a ``:S…`` suffix. A method and an action that share a
+            # name are told apart by their kind (``this.x()`` runs the method,
+            # ``this.send('x')`` the action; the store leaves an edge this pass
+            # bound alone). Two members of the SAME kind under one name cannot
+            # be told apart, so neither is offered as a target.
+            found: dict[str, dict[str, list[str]]] = {"method": {}, "action": {}}
             for row in rows:
-                kind = _loads(row["extra"]).get("ember_member")
-                if row["parent_name"] or row["qualified_name"] in shared:
+                kind = _loads(row["extra"]).get("ember_member") if row["extra"] else None
+                if row["parent_name"] or kind not in found:
                     continue
-                if kind == "method":
-                    methods.setdefault(row["name"], row["qualified_name"])
-                elif kind == "action":
-                    actions.setdefault(row["name"], row["qualified_name"])
+                found[kind].setdefault(row["name"], []).append(row["qualified_name"])
+            methods = {n: q[0] for n, q in found["method"].items() if len(q) == 1}
+            actions = {n: q[0] for n, q in found["action"].items() if len(q) == 1}
             classes = self._classes(path)
             if not methods and not actions and len(classes) == 1:
                 owner = classes[0].split("::", 1)[1]
@@ -558,6 +589,7 @@ class _Resolver:
                 f"SELECT id, {column} AS endpoint, extra, file_path FROM edges "  # noqa: S608
                 "WHERE kind = ? AND (extra LIKE '%\"ember_send\"%' "
                 "OR extra LIKE '%\"ember_super\"%' OR extra LIKE '%\"ember_this\": \"chain\"%' "
+                "OR extra LIKE '%\"ember_this\": \"method\"%' "
                 "OR extra LIKE '%\"ember_lookup\"%' OR extra LIKE '%\"ember_default_import\"%') "
                 "ORDER BY file_path, line, id", (edge_kind,)).fetchall()
             for row in rows:
@@ -592,6 +624,11 @@ class _Resolver:
                     if match:
                         target = self._find_member(
                             path, match.group(1), "method", index, reexports, include_self=False)
+                elif extra.get("ember_this") == "method":
+                    # A method and an action of this file share the name.
+                    match = _THIS_CALL_RE.match(str(extra.get("member_call", "")))
+                    if match:
+                        target = self._members(path)["method"].get(match.group(1))
                 elif "ember_default_import" in extra:
                     stat = "default_import_calls_bound"
                     module = self._import_at(path, extra["ember_default_import"], index, reexports)

@@ -599,6 +599,7 @@ _RESOLVER_BOUND_KEYS = (
     "cpp_scoped_target",
     "ember_resolved",
     "jooq_resolved",
+    "js_default_resolved",
     INHERITED_ENDPOINT_KEY,
     CHAIN_BOUND_KEY,
     OVERLOAD_BY_ARITY_KEY,
@@ -1748,6 +1749,9 @@ class GraphStore:
             extra = _load_collision_extra(row["extra"])
             base = extra.get(_COLLISION_ENDPOINT_KEY)
             column = next((c for k, c, _ in endpoints if k == row["kind"]), None)
+            if "ember_raw" in extra and extra.get("ember_resolved") is True:
+                # ``ember_resolver`` chose the member by its kind (see below).
+                continue
             if isinstance(base, str) and column is not None:
                 handled.add(row["id"])
                 settle(row, column, extra, base)
@@ -1766,6 +1770,14 @@ class GraphStore:
                         # ``scala_resolver`` bound this call from declarations
                         # and scopes: a ``new Foo`` reaches the class, never its
                         # companion object.
+                        continue
+                    if (
+                        "ember_raw" in collision_extra
+                        and collision_extra.get("ember_resolved") is True
+                    ):
+                        # ``ember_resolver`` bound this call from the file's own
+                        # evidence: ``this.x()`` runs the method ``x``, never the
+                        # action of the same name, and ``this.send('x')`` the action.
                         continue
                     settle(row, column, collision_extra, base)
 
@@ -4317,8 +4329,12 @@ class GraphStore:
             "source_qualified" if endpoint == "target_qualified" else "target_qualified"
         )
 
-        # Python member calls with no usable receiver evidence (round 16).
-        python_scoped = kind == "CALLS" and endpoint == "target_qualified"
+        # Python member calls with no usable receiver evidence (round 16), and
+        # the TESTED_BY mirror of such a call made by a test (round 17): the
+        # same call, read from its other end, so the same rules name its callee.
+        python_scoped = (kind, endpoint) in (
+            ("CALLS", "target_qualified"), ("TESTED_BY", "source_qualified"),
+        )
         repo_root = self.get_repo_root() if python_scoped else None
         test_file_cache: dict[str, bool] = {}
 
