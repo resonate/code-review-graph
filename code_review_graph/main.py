@@ -799,6 +799,13 @@ async def get_impact_radius_tool(
     Scope: no ``pr``, ``head``, ``base`` or ``changed_files`` reviews the last commit
     (HEAD~1..HEAD). The reply has a ``scope`` object and a ``note`` on how to widen it.
 
+    With ``pr`` or ``head`` the radius reads the first 50 files the pull request adds
+    (``added_files_total``, ``added_files_skipped``); ``unmatched_files_total`` is
+    ``files_not_indexed`` (not in the graph, not read) plus ``files_not_indexed_read`` (added
+    files that were read). Use pr_blast_radius_tool to count every added file. A repeat of
+    the same pull request at the same head is answered from a cache (``scope_fetch`` 0 in
+    ``stage_ms``, ``_cost.cache`` warm).
+
     Args:
         changed_files: List of changed file paths (relative to repo root). Auto-detected if omitted.
         max_depth: Number of hops to traverse in the dependency graph. Default: 2.
@@ -958,7 +965,8 @@ async def query_graph_tool(
             Any other query still needs one repo. Without repo_root that route search can take
             tens of seconds; narrow it with ``repos``.
         detail_level: "standard" for full output, "minimal" for a compact summary: no
-            ``edges``, and 5 rows unless ``max_results`` is given. Default: standard.
+            ``edges``, and 5 rows unless ``max_results`` is given; ``size_capped`` is never set
+            there (minimal has no size budget, only the row cap). Default: standard.
         max_results: Maximum results to return. Default: 100 (5 with detail_level="minimal").
             An explicit value is honoured in both modes and caps ``edges`` as well; rows beyond
             it are counted in ``results_omitted`` and read with ``next_cursor``.
