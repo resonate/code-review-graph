@@ -1162,7 +1162,15 @@ passed or returned by name), `prototype_method_check_instance_dispatch` (a JavaS
 `X.prototype.m`, called through an instance), `bean_accessor_check_reflection` (a short Java
 getter or setter that Jackson, Spring or JPA call by reflection) and
 `subclass_method_check_base_dispatch` (a method of a class that extends or implements another
-type, so a call through the base type reaches it). The reason is read from the node and its
+type, so a call through the base type reaches it). Three more mark a Java class that a
+framework finds by name: `service_loader_provider_check_meta_inf` (named in a
+`META-INF/services` file read from the checkout; the row carries it as
+`service_provider_file`), `jpa_entity_check_query_strings` (an `@Entity`, which HQL/JPQL
+strings name; one that no query names really is unused) and
+`spring_data_impl_check_repository_interface` (`XImpl` beside an interface `X`, which Spring
+Data wires into the repository). A method declared on a base class or interface is left out
+of the list when an inheritor's override has callers, and so is a Scala `case object` that
+extends a type. The reason is read from the node and its
 edges only; a bound method passed as a value (`executor.submit(self.run)`) or a shell
 `trap handler EXIT` is not recognised and stays `no_callers`.
 
