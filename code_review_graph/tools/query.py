@@ -554,6 +554,106 @@ def _rank_disambiguation_candidates(
     ]
 
 
+#: Added files whose calls are resolved against the base graph in one request; the rest
+#: stay under ``files_not_indexed`` and ``added_files_skipped`` counts them.
+MAX_ADDED_FILES_RESOLVED = 50
+#: Existing callees listed per added file (``callees_total`` is the full count).
+MAX_ADDED_CALLEES_SHOWN = 25
+#: Call sites named per callee.
+_MAX_ADDED_CALL_SITES = 5
+
+
+def _resolve_added_files(
+    store: Any, added_files: list[tuple[str, list[tuple[str, str, int]]]],
+) -> dict[str, Any]:
+    """What the files a pull request adds call that already exists in the base graph.
+
+    A symbol an added file defines has no caller in the base graph, so nothing is said about
+    who reaches it. The useful question is the other way round: which existing functions the
+    new code calls. A call target is the bare name the parser read, so it counts as resolved
+    only when exactly one function of that name exists in the base graph; several candidates
+    are counted as ambiguous and a name too common to mean anything (``new_code`` rule) as
+    unresolved, never guessed. At most ``MAX_ADDED_FILES_RESOLVED`` files are read.
+    """
+    from ..new_code import _GENERIC, _MIN_NAME
+
+    by_name: dict[str, list[Any]] = {}
+
+    def lookup(name: str) -> list[Any]:
+        if name not in by_name:
+            if "::" in name:
+                node = store.get_node(name)
+                by_name[name] = [node] if node is not None and node.kind == "Function" else []
+            elif len(name) < _MIN_NAME or name.lower() in _GENERIC:
+                by_name[name] = []
+            else:
+                by_name[name] = [
+                    n for n in store.get_nodes_by_name(name) if n.kind == "Function"
+                ]
+        return by_name[name]
+
+    rows: list[dict[str, Any]] = []
+    for path, calls in added_files[:MAX_ADDED_FILES_RESOLVED]:
+        callees: dict[str, dict[str, Any]] = {}
+        unresolved = ambiguous = 0
+        for caller, target, line in calls:
+            found = lookup(target)
+            if not found:
+                unresolved += 1
+            elif len(found) > 1:
+                ambiguous += 1
+            else:
+                node = found[0]
+                row = callees.get(node.qualified_name)
+                if row is None:
+                    row = callees[node.qualified_name] = {
+                        **node_to_dict(node),
+                        "source": "added_file",
+                        "match": "qualified_name" if "::" in target else "unique_name",
+                        "call_count": 0,
+                        "called_from": [],
+                    }
+                row["call_count"] += 1
+                if len(row["called_from"]) < _MAX_ADDED_CALL_SITES:
+                    row["called_from"].append({"caller": caller, "line": line})
+        ordered = sorted(
+            callees.values(), key=lambda r: (-r["call_count"], r["qualified_name"]),
+        )
+        rows.append({
+            "path": path,
+            "source": "added_file",
+            "callees": ordered[:MAX_ADDED_CALLEES_SHOWN],
+            "callees_total": len(ordered),
+            "unresolved_calls": unresolved,
+            "ambiguous_calls": ambiguous,
+        })
+    return {
+        "rows": rows,
+        "paths": {r["path"] for r in rows},
+        "total": len(added_files),
+        "skipped": max(0, len(added_files) - MAX_ADDED_FILES_RESOLVED),
+    }
+
+
+def _flag_pr_files(
+    response: dict[str, Any], unmatched_files: list[str], pull_request: bool,
+    added: dict[str, Any] | None,
+) -> None:
+    """Report the added files of a pull request, then flag what is still not indexed.
+
+    Without added files this is exactly :func:`_flag_pr_files_not_indexed`. With them, the
+    ``added_files`` rows say what the new code calls, and only files that are neither in
+    the graph nor read stay under ``files_not_indexed``.
+    """
+    if pull_request and added and added["rows"]:
+        response["added_files"] = added["rows"]
+        response["added_files_total"] = added["total"]
+        if added["skipped"]:
+            response["added_files_skipped"] = added["skipped"]
+        unmatched_files = [f for f in unmatched_files if f not in added["paths"]]
+    _flag_pr_files_not_indexed(response, unmatched_files, pull_request)
+
+
 def _flag_pr_files_not_indexed(
     response: dict[str, Any], unmatched_files: list[str], pull_request: bool,
 ) -> None:
@@ -1230,6 +1330,7 @@ def get_impact_radius(
         raise ValueError("give changed_files or a pull request (pr/head), not both")
 
     stage_ms: dict[str, int] = {}
+    added_info: dict[str, Any] | None = None
     t_call = t_lap = time.perf_counter()
 
     def lap(stage: str) -> None:
@@ -1248,9 +1349,16 @@ def get_impact_radius(
     lap("store_open")
     try:
         if pr is not None or head:
-            from .review import _pull_request_scope
+            from .review import PullRequestScopeNotes, _pull_request_scope
 
-            changed_files, base = _pull_request_scope(store, root, pr, head, base, max_depth, [])
+            scope_notes = PullRequestScopeNotes()
+            changed_files, base = _pull_request_scope(
+                store, root, pr, head, base, max_depth, scope_notes,
+            )
+            added_info = (
+                _resolve_added_files(store, scope_notes.added_files)
+                if scope_notes.added_files else None
+            )
         elif changed_files is None:
             changed_files, base = discover_changes_with_scope(
                 root, base, discover=discover_review_changes,
@@ -1357,8 +1465,8 @@ def get_impact_radius(
                 )
                 if confidence:
                     compact_response["confidence"] = confidence
-            _flag_pr_files_not_indexed(
-                compact_response, unmatched_files, pr is not None or bool(head),
+            _flag_pr_files(
+                compact_response, unmatched_files, pr is not None or bool(head), added_info,
             )
             attach_context_savings(
                 compact_response, original_tokens=original_tokens, call=history_call,
@@ -1501,8 +1609,8 @@ def get_impact_radius(
             }
             if confidence:
                 minimal_response["confidence"] = confidence
-            _flag_pr_files_not_indexed(
-                minimal_response, unmatched_files, pr is not None or bool(head),
+            _flag_pr_files(
+                minimal_response, unmatched_files, pr is not None or bool(head), added_info,
             )
             attach_context_savings(
                 minimal_response, original_tokens=original_tokens, call=history_call,
@@ -1533,7 +1641,9 @@ def get_impact_radius(
         }
         if confidence:
             response["confidence"] = confidence
-        _flag_pr_files_not_indexed(response, unmatched_files, pr is not None or bool(head))
+        _flag_pr_files(
+            response, unmatched_files, pr is not None or bool(head), added_info,
+        )
         attach_context_savings(response, original_tokens=original_tokens, call=history_call)
         return with_stage_ms(response)
     except ChangeDiscoveryError as exc:

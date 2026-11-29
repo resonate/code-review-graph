@@ -459,6 +459,20 @@ def _render_regions(
 # ---------------------------------------------------------------------------
 
 
+class PullRequestScopeNotes(list):  # type: ignore[type-arg]
+    """A ``notes`` list that also receives the files the pull request adds.
+
+    ``_pull_request_scope`` keeps its ``(changed_files, base_ref)`` return; a caller that
+    wants the added files passes one of these and reads ``added_files`` afterwards: a
+    ``(path, calls)`` pair per parsed added file, ``calls`` as in
+    ``pr_blast_radius.added_file_calls``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.added_files: list[tuple[str, list[tuple[str, str, int]]]] = []
+
+
 def _pull_request_scope(
     store: Any, root: Path, pr: int | None, head: str | None, base: str,
     max_depth: int, notes: list[str],
@@ -479,6 +493,11 @@ def _pull_request_scope(
         "pull_request" if pr is not None else "head", len(changed),
         base=loaded["base_ref"], head=loaded["head_sha"],
     )
+    if isinstance(notes, PullRequestScopeNotes) and loaded.get("found"):
+        notes.added_files = [
+            (r.path, r.added_calls) for r in loaded["found"]["files"]
+            if r.status == "added" and r.parsed
+        ]
     notes.extend(loaded["notes"])
     return changed, loaded["base_ref"]
 

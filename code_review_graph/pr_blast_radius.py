@@ -69,6 +69,7 @@ MAX_REACHED_NODES = 5_000
 MAX_REACH_VISITS = 50_000
 
 #: Config nodes read for one pull request, per file and in all; the rest are counted, not listed.
+MAX_ADDED_CALLS_PER_FILE = 500
 MAX_CONFIG_PATHS_PER_FILE = 200
 MAX_CONFIG_PATHS = 1_000
 #: Config files compared (head against base) for one pull request.
@@ -780,6 +781,10 @@ class FileReport:
     #: Config paths the file adds, changes or removes: ``(change, node)`` rows.
     config: list[tuple[str, GraphNode]] = field(default_factory=list)
     config_truncated: bool = False
+    #: For a file the pull request adds: ``(caller, target, line)`` of each call it makes
+    #: that does not stay inside the file, as the in-memory parse read it (a bare name, or
+    #: a qualified name the parser bound inside the file). Empty for every other status.
+    added_calls: list[tuple[str, str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.untested is None:
@@ -926,6 +931,25 @@ def sql_changes(path: str, text: str, limit: int = 25) -> list[dict[str, str]]:
         change = " ".join(match.group(1).lower().split())
         rows.append({"file": path, "change": change, "target": match.group(2).strip('"')})
         if len(rows) >= limit:
+            break
+    return rows
+
+
+def added_file_calls(edges: list[Any], file_path: str) -> list[tuple[str, str, int]]:
+    """The calls an in-memory parse of one file makes out of it, as ``(caller, target, line)``.
+
+    A call the parser bound to a symbol of the same file stays inside it and is left out;
+    a bare name is kept for the caller to resolve against a graph. At most
+    ``MAX_ADDED_CALLS_PER_FILE`` rows, in source order.
+    """
+    prefix = f"{file_path}::"
+    rows: list[tuple[str, str, int]] = []
+    for edge in edges:
+        if edge.kind != "CALLS" or edge.target.startswith(prefix):
+            continue
+        caller = edge.source[len(prefix):] if edge.source.startswith(prefix) else edge.source
+        rows.append((caller, edge.target, edge.line or 0))
+        if len(rows) >= MAX_ADDED_CALLS_PER_FILE:
             break
     return rows
 
@@ -1093,6 +1117,8 @@ def analyse(
         report.new_symbols = collect_new_symbols(
             change.path, head_nodes, head_edges, head_text, added_keys,
         )
+        if change.status == "added":
+            report.added_calls = added_file_calls(head_edges, absolute)
         all_seeds.extend(report.seeds)
         reports.append(report)
 
