@@ -13,7 +13,7 @@ import os
 import pytest
 
 from code_review_graph import pr_blast_radius as pbr
-from code_review_graph import query_cache
+from code_review_graph import pr_scope_cache, query_cache
 from code_review_graph.analysis_snapshot import RESULTS
 from code_review_graph.tools.arg_aliases import cost_of
 from code_review_graph.tools.pr_tools import pr_blast_radius_func
@@ -27,6 +27,15 @@ def _fresh_cache():
     RESULTS.clear()
     yield
     RESULTS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_head_memo(monkeypatch):
+    """These tests move a ref and ask again at once: the head probe's short memo is off."""
+    monkeypatch.setattr(pr_scope_cache, "REMOTE_SHA_TTL", 0.0)
+    pr_scope_cache.clear_remote_sha_memo()
+    yield
+    pr_scope_cache.clear_remote_sha_memo()
 
 
 @pytest.fixture
