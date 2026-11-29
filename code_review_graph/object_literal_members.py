@@ -88,6 +88,15 @@ def literal_of(pair_or_method) -> bool:
     return prop is not None and _text(prop) in LITERAL_CALLEES
 
 
+def _in_actions(pair) -> bool:
+    """Is the pair a member of the ``actions: {…}`` object of such a literal (round 16)?"""
+    obj = pair.parent
+    owner = obj.parent if obj is not None and obj.type == "object" else None
+    if owner is None or owner.type != "pair" or owner.child_by_field_name("value") != obj:
+        return False
+    return _key_name(owner.child_by_field_name("key")) == "actions" and literal_of(owner)
+
+
 def _key_name(key) -> Optional[str]:
     if key is None:
         return None
@@ -101,7 +110,7 @@ def _key_name(key) -> Optional[str]:
 
 def pair_member(pair) -> Optional[tuple[str, Any]]:
     """``(key, function node)`` for ``key: function () {}`` in a literal, else None."""
-    if pair.type != "pair" or not literal_of(pair):
+    if pair.type != "pair" or not (literal_of(pair) or _in_actions(pair)):
         return None
     name = _key_name(pair.child_by_field_name("key"))
     value = pair.child_by_field_name("value")

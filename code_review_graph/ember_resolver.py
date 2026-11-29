@@ -17,6 +17,12 @@ What it binds, in this order:
    The lookup name is the explicit name or the property name, dasherized.
 3. **Calls through an injected property**: ``this.foo.bar()`` and
    ``this.get('foo').bar()`` go to method ``bar`` of the injected service.
+   Since round 16 the same pass binds what the calling file itself proves
+   (stamped by ``ember_extract.stamp_call_evidence``): ``this.send('x')`` to the
+   action ``x`` of the class, its mixins or its parent; ``this._super()`` and
+   ``this.x()`` through that same ``extend`` chain and no other import; a call
+   on ``this.owner.lookup('service:n')`` (or ``factoryFor(...).create()``) kept
+   in a variable; and a default import called under another local name.
 4. **Ember Data**: ``store.findRecord('post')`` and ``belongsTo('post')`` go to
    the model class (``REFERENCES``).
 5. **Templates**: each component, helper or modifier a ``.hbs`` file invokes
@@ -76,7 +82,16 @@ _ROOT_RE = re.compile(
     r"^(?P<root>.+?/(?:app|addon))/(?:" + "|".join(_KIND_DIRS) + r"|utils|initializers)/"
 )
 _MEMBER_CALL_RE = re.compile(r"^this\.([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$")
+_THIS_CALL_RE = re.compile(r"^this\.([A-Za-z_$][\w$]*)$")
 _MAX_REEXPORT_DEPTH = 3
+_MAX_CHAIN_DEPTH = 8
+_COLLISION_RE = re.compile(r"^(.*):S[0-9a-f]+(?::\d+)?$")
+#: The name the parser wrote on an edge this pass moved, to put it back.
+_RAW = "ember_raw"
+_COLLISION_KEYS = (
+    "ambiguous_targets", "ambiguous_target_count", "ambiguous_targets_truncated",
+    "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
+)
 _TIER_INFERRED, _TIER_UNRESOLVED = "INFERRED", "UNRESOLVED"
 _SCORE_INFERRED, _SCORE_UNRESOLVED = 0.8, 0.2
 
@@ -190,7 +205,11 @@ class _Resolver:
             "imports_bound": 0, "injects_bound": 0, "injects_unresolved": 0,
             "calls_bound": 0, "model_refs_bound": 0, "template_refs_bound": 0,
             "template_refs_unresolved": 0, "route_handles": 0, "component_templates": 0,
+            "member_calls_bound": 0, "lookup_calls_bound": 0, "default_import_calls_bound": 0,
         }
+        self._member_cache: dict[str, dict[str, dict[str, str]]] = {}
+        self._parent_cache: dict[str, list[str]] = {}
+        self._file_extra_cache: dict[str, dict] = {}
         self._class_cache: dict[str, list[str]] = {}
         self._fn_cache: dict[str, list[tuple[str, str, Optional[str]]]] = {}
         self._noop_cache: dict[str, Optional[str]] = {}
@@ -295,14 +314,20 @@ class _Resolver:
         found: list[str] = []
         for root in roots:
             bases = [root]
-            if rest.startswith(("config/", "tests/")) and root.endswith("/app"):
+            if root.endswith("/app"):
+                # ``<app>/mirage/…``, ``<app>/config/…`` and ``<app>/tests/…`` sit beside
+                # ``app/``, not under it. ``app/`` is tried first and wins.
                 bases.append(str(PurePosixPath(root).parent))
+            hit = None
             for base in bases:
                 for suffix in (".js", ".ts", ".gjs", ".gts", "/index.js", "/index.ts"):
                     candidate = f"{base}/{rest}{suffix}"
                     if candidate in index.files and candidate != consumer:
-                        found.append(candidate)
+                        hit = candidate
                         break
+                if hit is not None:
+                    found.append(hit)
+                    break
             if found and root == own:
                 return found[0]
         distinct = sorted(set(found))
@@ -411,6 +436,188 @@ class _Resolver:
         # Absent or ambiguous: same convention as the Spring resolver, a
         # qualified name that names no node, which stays an unresolved call.
         return f"{entity}.{method}" if entity != svc_file else f"{svc_file}::{method}"
+
+    # -- members, the extend chain and what a call's own file says (round 16) --
+    def _file_extra(self, path: str) -> dict:
+        if path not in self._file_extra_cache:
+            row = self.conn.execute(
+                "SELECT extra FROM nodes WHERE qualified_name = ? AND kind = 'File'",
+                (path,)).fetchone()
+            self._file_extra_cache[path] = _loads(row["extra"]) if row else {}
+        return self._file_extra_cache[path]
+
+    def _import_at(self, path: str, line: object, index: _ModuleIndex,
+                   reexports: dict[str, list[str]]) -> Optional[str]:
+        """The repository file the ``import`` statement at *line* of *path* names."""
+        if not isinstance(line, int):
+            return None
+        targets = sorted({
+            r["target_qualified"] for r in self.conn.execute(
+                "SELECT target_qualified FROM edges WHERE kind = 'IMPORTS_FROM' "
+                "AND source_qualified = ? AND line = ?", (path, line))
+            if r["target_qualified"] in index.files
+        })
+        if len(targets) != 1:
+            return None
+        return self._follow_reexport(targets[0], reexports)
+
+    def _parents(self, path: str, index: _ModuleIndex,
+                 reexports: dict[str, list[str]]) -> list[str]:
+        """Files of the mixins and the parent a module's ``extend`` names, nearest first."""
+        if path not in self._parent_cache:
+            lines = self._file_extra(path).get("ember_extends")
+            out: list[str] = []
+            for line in lines if isinstance(lines, list) else []:
+                parent = self._import_at(path, line, index, reexports)
+                if parent is not None and parent != path and parent not in out:
+                    out.append(parent)
+            self._parent_cache[path] = out
+        return self._parent_cache[path]
+
+    def _members(self, path: str) -> dict[str, dict[str, str]]:
+        """``{"method": {name: node}, "action": {name: node}}`` of one module.
+
+        A classic module's members are the nodes the parser marked as members of
+        its ``extend`` literal. A module with one native class and no such literal
+        gives that class's methods (never as actions: nothing marks ``@action``).
+        """
+        if path not in self._member_cache:
+            methods: dict[str, str] = {}
+            actions: dict[str, str] = {}
+            rows = self.conn.execute(
+                "SELECT name, qualified_name, parent_name, extra FROM nodes "
+                "WHERE kind IN ('Function', 'Test') AND file_path = ? "
+                "ORDER BY qualified_name", (path,)).fetchall()
+            # A name two definitions of the file share is stored once plain and
+            # once with a ``:S…`` suffix, and an edge to the plain one is settled
+            # again by the store. Such a member is not offered as a target.
+            shared = {
+                match.group(1) for match in (
+                    _COLLISION_RE.match(row["qualified_name"]) for row in rows) if match
+            }
+            for row in rows:
+                kind = _loads(row["extra"]).get("ember_member")
+                if row["parent_name"] or row["qualified_name"] in shared:
+                    continue
+                if kind == "method":
+                    methods.setdefault(row["name"], row["qualified_name"])
+                elif kind == "action":
+                    actions.setdefault(row["name"], row["qualified_name"])
+            classes = self._classes(path)
+            if not methods and not actions and len(classes) == 1:
+                owner = classes[0].split("::", 1)[1]
+                counts: dict[str, int] = {}
+                for row in rows:
+                    if row["parent_name"] == owner:
+                        counts[row["name"]] = counts.get(row["name"], 0) + 1
+                methods = {
+                    row["name"]: row["qualified_name"] for row in rows
+                    if row["parent_name"] == owner and counts[row["name"]] == 1
+                }
+            self._member_cache[path] = {"method": methods, "action": actions}
+        return self._member_cache[path]
+
+    def _find_member(self, path: str, name: str, kind: str, index: _ModuleIndex,
+                     reexports: dict[str, list[str]], include_self: bool = True
+                     ) -> Optional[str]:
+        """Member *name* of the module at *path*, or the nearest one it inherits.
+
+        Only the ``extend`` chain is followed: the mixins, last applied first, then
+        the parent, each with its own chain. Never the other imports of the file.
+        """
+        seen: set[str] = set()
+
+        def walk(current: str, depth: int, own: bool) -> Optional[str]:
+            if current in seen or depth > _MAX_CHAIN_DEPTH:
+                return None
+            seen.add(current)
+            if own:
+                hit = self._members(current)[kind].get(name)
+                if hit is not None:
+                    return hit
+            for parent in self._parents(current, index, reexports):
+                hit = walk(parent, depth + 1, True)
+                if hit is not None:
+                    return hit
+            return None
+
+        return walk(path, 0, include_self)
+
+    def bind_members(self, index: _ModuleIndex, reexports: dict[str, list[str]]) -> None:
+        """Bind the calls whose own file says what they reach (see ``ember_extract``).
+
+        ``this.send('x')``, ``this._super()``, ``this.x()`` through the extend
+        chain, ``x.m()`` on a looked-up module and a default import called under
+        its local name. An edge whose evidence no longer finds a member goes back
+        to the name the parser wrote. TESTED_BY mirrors are moved with their call.
+        """
+        for edge_kind, column in (("CALLS", "target_qualified"),
+                                  ("TESTED_BY", "source_qualified")):
+            # Only a fixed column name reaches the SQL text.
+            rows = self.conn.execute(
+                f"SELECT id, {column} AS endpoint, extra, file_path FROM edges "  # noqa: S608
+                "WHERE kind = ? AND (extra LIKE '%\"ember_send\"%' "
+                "OR extra LIKE '%\"ember_super\"%' OR extra LIKE '%\"ember_this\": \"chain\"%' "
+                "OR extra LIKE '%\"ember_lookup\"%' OR extra LIKE '%\"ember_default_import\"%') "
+                "ORDER BY file_path, line, id", (edge_kind,)).fetchall()
+            for row in rows:
+                extra = _loads(row["extra"])
+                path = row["file_path"]
+                raw = extra.get(_RAW) if isinstance(extra.get(_RAW), str) else row["endpoint"]
+                target: Optional[str] = None
+                stat = "member_calls_bound"
+                lookup = extra.get("ember_lookup")
+                if isinstance(lookup, str):
+                    stat = "lookup_calls_bound"
+                    kind, _, name = lookup.partition(":")
+                    name = "/".join(dasherize(part) for part in name.split("/"))
+                    module, _reason = index.lookup(kind, name, path)
+                    if module is not None:
+                        module = self._follow_reexport(module, reexports)
+                        action = extra.get("ember_send")
+                        if isinstance(action, str):
+                            target = self._find_member(module, action, "action", index, reexports)
+                        elif isinstance(extra.get("ember_method"), str):
+                            target = self._find_member(
+                                module, extra["ember_method"], "method", index, reexports)
+                elif isinstance(extra.get("ember_send"), str):
+                    target = self._find_member(
+                        path, extra["ember_send"], "action", index, reexports)
+                elif isinstance(extra.get("ember_super"), str):
+                    kind = "action" if extra.get("ember_super_kind") == "action" else "method"
+                    target = self._find_member(
+                        path, extra["ember_super"], kind, index, reexports, include_self=False)
+                elif extra.get("ember_this") == "chain":
+                    match = _THIS_CALL_RE.match(str(extra.get("member_call", "")))
+                    if match:
+                        target = self._find_member(
+                            path, match.group(1), "method", index, reexports, include_self=False)
+                elif "ember_default_import" in extra:
+                    stat = "default_import_calls_bound"
+                    module = self._import_at(path, extra["ember_default_import"], index, reexports)
+                    default = self._file_extra(module).get("js_default_export") if module else None
+                    if isinstance(default, str) and any(
+                            f[0] == default and not f[2] for f in self._functions(module)):
+                        target = f"{module}::{default}"
+                if target is not None:
+                    desired = dict(extra)
+                    for key in ("bare_call_target", *_COLLISION_KEYS):
+                        desired.pop(key, None)
+                    desired.update({"ember_resolved": True, _RAW: raw})
+                    if target != row["endpoint"] or desired != extra:
+                        self.conn.execute(
+                            f"UPDATE edges SET {column} = ?, extra = ? WHERE id = ?",  # noqa: S608
+                            (target, json.dumps(desired), row["id"]))
+                    if edge_kind == "CALLS":
+                        self.stats[stat] += 1
+                elif _RAW in extra:
+                    # The member is gone: back to what a fresh parse writes.
+                    restored = dict(extra)
+                    restored.pop(_RAW, None)
+                    restored.pop("ember_resolved", None)
+                    self.conn.execute(
+                        f"UPDATE edges SET {column} = ?, extra = ? WHERE id = ?",  # noqa: S608
+                        (raw, json.dumps(restored), row["id"]))
 
     def bind_placeholders(self, index: _ModuleIndex, reexports: dict[str, list[str]]) -> None:
         rows = self.conn.execute(
@@ -547,6 +754,7 @@ def resolve_ember(store: "GraphStore") -> dict:
     index.follow = lambda path: resolver._follow_reexport(path, reexports)
     injection_map = resolver.bind_injections(index, reexports)
     resolver.bind_calls(injection_map)
+    resolver.bind_members(index, reexports)
     resolver.bind_placeholders(index, reexports)
     resolver.link_component_templates(index)
     resolver.link_routes(index, reexports)
