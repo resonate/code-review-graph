@@ -22,6 +22,8 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
+from .inherits_binder import spelled_name
+
 if TYPE_CHECKING:
     from .graph import GraphStore
 
@@ -106,11 +108,19 @@ def resolve_temporal_calls(store: GraphStore) -> dict:
     # -----------------------------------------------------------------------
     implementors: dict[str, list[str]] = {}
     for row in conn.execute(
-        "SELECT e.source_qualified, e.target_qualified FROM edges e "
+        "SELECT e.source_qualified, e.target_qualified, e.extra FROM edges e "
         "JOIN nodes n ON n.qualified_name = e.source_qualified "
-        "WHERE e.kind = 'INHERITS' AND n.language IN ('java', 'kotlin', 'scala')"
+        "WHERE e.kind = 'INHERITS' AND n.language IN ('java', 'kotlin', 'scala') "
+        # ``interface A extends B``: ``A`` is not an implementation of ``B``.
+        "AND NOT (n.language = 'java' AND json_valid(n.extra) "
+        "AND IFNULL(json_extract(n.extra, '$.java_kind'), '') = 'interface')"
     ).fetchall():
-        iface = row["target_qualified"]
+        # A bound edge names the class node; the map is keyed by the name written.
+        try:
+            edge_extra = json.loads(row["extra"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            edge_extra = {}
+        iface = spelled_name(row["target_qualified"], edge_extra)
         impl = row["source_qualified"]
         implementors.setdefault(iface, []).append(impl)
 

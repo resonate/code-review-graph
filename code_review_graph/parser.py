@@ -19161,7 +19161,12 @@ class CodeParser:
         for base in bases:
             inheritance_extra = {}
             if language == "java" and import_map is not None:
-                inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
+                # ``Base<Long>``: the import names ``Base``, so the type
+                # arguments are cut before the lookup. With them the name
+                # matched no import and was put in the file's own package.
+                inheritance_extra["java_type"] = self._spring_java_type(
+                    base.split("<", 1)[0], import_map,
+                )
             edges.append(EdgeInfo(
                 kind="INHERITS",
                 source=self._qualify(
@@ -26500,12 +26505,14 @@ class CodeParser:
             # (extends/implements) around type_identifier children.
             # Taking .text would include the keyword (e.g. "implements Foo").
             # Drill into the children to extract bare type names.
+            # ``interface A extends B, C`` keeps its supertypes in
+            # extends_interfaces, with the same type_list inside.
             for child in node.children:
                 if child.type == "superclass":
                     for sub in child.children:
                         if sub.type in ("type_identifier", "generic_type"):
                             bases.append(sub.text.decode("utf-8", errors="replace"))
-                elif child.type == "super_interfaces":
+                elif child.type in ("super_interfaces", "extends_interfaces"):
                     for sub in child.children:
                         if sub.type == "type_list":
                             for ident in sub.children:
