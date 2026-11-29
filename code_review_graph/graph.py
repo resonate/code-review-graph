@@ -755,7 +755,10 @@ _IMPACT_AOP_DIRECTION_CASE = (
 )
 
 
-def _impact_candidate_sql(resolution_guard: str) -> str:
+_IMPACT_PIN_INDEXES = ("idx_edges_source_kind", "idx_edges_target_kind")
+
+
+def _impact_candidate_sql(resolution_guard: str, pin_indexes: bool = True) -> str:
     """One hop of the impact relaxation.
 
     *resolution_guard* is either the empty string or a fixed predicate chosen
@@ -776,7 +779,32 @@ def _impact_candidate_sql(resolution_guard: str) -> str:
     on ``kind`` alone and rescanned every IMPORTS_FROM row once per
     directory: 18 seconds of a 19-second kubernetes traversal, against 1.5
     with the plan pinned. ``tests/test_import_scope.py`` asserts the plan.
+
+    The first two branches are pinned the same way when *pin_indexes* is
+    true (the default): joined plainly they scanned the whole edges table on
+    every hop (``SCAN e``). The pin only fixes the join order and index, so
+    the rows are identical. The caller passes false when either index is
+    missing, which drops every ``INDEXED BY`` (the directory branch too, which
+    would otherwise raise "no such index") and gives plain joins.
     """
+    out_join = "JOIN edges e ON e.source_qualified = f.node_qn"
+    dir_join = (
+        "JOIN edges e ON e.target_qualified = d.dir AND e.kind = 'IMPORTS_FROM'"
+    )
+    in_join = "JOIN edges e ON e.target_qualified = f.node_qn"
+    if pin_indexes:
+        out_join = (
+            "CROSS JOIN edges e INDEXED BY idx_edges_source_kind "
+            "ON e.source_qualified = f.node_qn"
+        )
+        in_join = (
+            "CROSS JOIN edges e INDEXED BY idx_edges_target_kind "
+            "ON e.target_qualified = f.node_qn"
+        )
+        dir_join = (
+            "CROSS JOIN edges e INDEXED BY idx_edges_target_kind "
+            "ON e.target_qualified = d.dir AND e.kind = 'IMPORTS_FROM'"
+        )
     return f"""
     INSERT INTO _impact_next (node_qn, score)
     SELECT node_qn, MAX(score)
@@ -784,22 +812,21 @@ def _impact_candidate_sql(resolution_guard: str) -> str:
         SELECT e.target_qualified AS node_qn,
                f.score * COALESCE(p.weight, ?) * ? AS score
         FROM _impact_frontier f
-        JOIN edges e ON e.source_qualified = f.node_qn
+        {out_join}
         LEFT JOIN _impact_policies p ON p.kind = e.kind
         WHERE {_IMPACT_AOP_DIRECTION_CASE} = ?{resolution_guard}
         UNION ALL
         SELECT e.source_qualified AS node_qn,
                f.score * COALESCE(p.weight, ?) * ? AS score
         FROM _impact_frontier f
-        JOIN edges e ON e.target_qualified = f.node_qn
+        {in_join}
         LEFT JOIN _impact_policies p ON p.kind = e.kind
         WHERE {_IMPACT_AOP_DIRECTION_CASE} = ?{resolution_guard}
         UNION ALL
         SELECT e.source_qualified AS node_qn,
                d.score * COALESCE(p.weight, ?) * ? AS score
         FROM _impact_frontier_dirs d
-        CROSS JOIN edges e INDEXED BY idx_edges_target_kind
-          ON e.target_qualified = d.dir AND e.kind = 'IMPORTS_FROM'
+        {dir_join}
         LEFT JOIN _impact_policies p ON p.kind = e.kind
         WHERE COALESCE(p.direction, ?) = ?
     ) candidates
@@ -4901,7 +4928,17 @@ class GraphStore:
             "SELECT qn, 1.0 FROM _impact_seeds"
         )
 
-        candidate_sql = _impact_candidate_sql(resolution_guard)
+        present = {
+            row[0]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND name IN (?, ?)",
+                _IMPACT_PIN_INDEXES,
+            )
+        }
+        candidate_sql = _impact_candidate_sql(
+            resolution_guard, pin_indexes=present == set(_IMPACT_PIN_INDEXES)
+        )
         candidate_params = (
             IMPACT_DEFAULT_EDGE_WEIGHT,
             IMPACT_DEPTH_DECAY,
