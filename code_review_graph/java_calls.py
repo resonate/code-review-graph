@@ -16,6 +16,7 @@ Round 12 (task 8).
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import threading
@@ -166,7 +167,10 @@ def _block_declarations(block, kind: str) -> dict:
         for sibling in block.named_children:
             statements = list(sibling.named_children) if kind == "switch_block" else [sibling]
             for statement in statements:
-                if statement.type != "local_variable_declaration":
+                if statement.type != (
+                    "field_declaration" if kind == "class_body"
+                    else "local_variable_declaration"
+                ):
                     continue
                 for declarator in statement.named_children:
                     if declarator.type != "variable_declarator":
@@ -185,35 +189,33 @@ def _block_declarations(block, kind: str) -> dict:
     return table
 
 
-def _local_type(node, name: str) -> Optional[str]:
-    """The declared type of the parameter or local variable *name* at *node*.
+def _local_lookup(node, name: str) -> tuple[bool, Optional[str]]:
+    """(is *name* a parameter or local at *node*, its declared type if modelled).
 
-    Walks out through the enclosing scopes. None when the name is not found
-    before the method ends (a field, which a local of the same name may shadow)
-    or its type is ``var``, inferred or not modelled. Java forbids a local of
-    the same name inside another, so the first hit is the visible one.
+    Walks out through the enclosing scopes. Java forbids a local of the same
+    name inside another, so the first hit is the visible one.
     """
     child = node
     parent = node.parent
     while parent is not None:
         kind = parent.type
         if kind in _TYPE_BODY_NODES:
-            return None
+            return False, None
         found, declared = False, None
         if kind in ("method_declaration", "constructor_declaration"):
             parameters = parent.child_by_field_name("parameters")
             if parameters is not None:
                 found, declared = _declared_in_parameters(parameters, name)
-            return declared if found else None
+            return found, declared
         if kind == "lambda_expression":
             parameters = parent.child_by_field_name("parameters")
             if parameters is not None:
                 if parameters.type == "identifier":
                     if _text(parameters) == name:
-                        return None
+                        return True, None
                 elif parameters.type == "inferred_parameters":
                     if any(_text(c) == name for c in parameters.named_children):
-                        return None
+                        return True, None
                 elif parameters.type == "formal_parameters":
                     found, declared = _declared_in_parameters(parameters, name)
         elif kind in ("block", "constructor_body", "switch_block"):
@@ -245,10 +247,10 @@ def _local_type(node, name: str) -> Optional[str]:
                     if ident is not None and _text(ident) == name:
                         found, declared = True, _type_name(resource.child_by_field_name("type"))
         if found:
-            return declared
+            return True, declared
         child = parent
         parent = parent.parent
-    return None
+    return False, None
 
 
 def _argument_type(node) -> Optional[str]:
@@ -285,17 +287,104 @@ def _argument_type(node) -> Optional[str]:
             return None
         return _type_name(node.child_by_field_name("type"))
     if kind == "identifier":
-        return _local_type(node, _text(node))
+        name = _text(node)
+        found, declared = _local_lookup(node, name)
+        return declared if found else _field_type(node, name)
+    if kind == "field_access":
+        receiver = node.child_by_field_name("object")
+        field = node.child_by_field_name("field")
+        if receiver is not None and receiver.type == "this" and field is not None:
+            return _field_type(node, _text(field))
+        return None
+    if kind == "binary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is not None and _text(operator) == "+" and any(
+            side is not None and side.type in ("string_literal", "text_block")
+            for side in (node.child_by_field_name("left"), node.child_by_field_name("right"))
+        ):
+            # String concatenation: one operand is a string literal.
+            return "String"
+        return None
+    if kind == "method_invocation":
+        return _factory_result_type(node)
     return None
+
+
+#: ``Receiver.method`` -> the simple type a JDK static factory returns. Only
+#: java.lang and java.util classes that need no import or that no repository
+#: redefines in practice; a local variable of the receiver's name voids it.
+_FACTORY_RESULTS = {
+    ("List", "of"): "List", ("List", "copyOf"): "List",
+    ("Set", "of"): "Set", ("Set", "copyOf"): "Set",
+    ("Map", "of"): "Map", ("Map", "copyOf"): "Map", ("Map", "ofEntries"): "Map",
+    ("Arrays", "asList"): "List",
+    ("Collections", "emptyList"): "List", ("Collections", "singletonList"): "List",
+    ("Collections", "unmodifiableList"): "List",
+    ("Collections", "emptySet"): "Set", ("Collections", "singleton"): "Set",
+    ("Collections", "unmodifiableSet"): "Set",
+    ("Collections", "emptyMap"): "Map", ("Collections", "singletonMap"): "Map",
+    ("Collections", "unmodifiableMap"): "Map",
+    ("String", "valueOf"): "String", ("String", "format"): "String",
+    ("String", "join"): "String",
+    ("Long", "valueOf"): "Long", ("Long", "parseLong"): "long",
+    ("Integer", "valueOf"): "Integer", ("Integer", "parseInt"): "int",
+    ("Boolean", "valueOf"): "Boolean", ("Boolean", "parseBoolean"): "boolean",
+    ("Double", "valueOf"): "Double", ("Double", "parseDouble"): "double",
+}
+
+
+def _factory_result_type(node) -> Optional[str]:
+    """The type of ``List.of(...)``, ``String.valueOf(x)`` and the like, or None.
+
+    Also ``x.toString()`` with no argument, which returns ``String`` on any
+    receiver. Any other call result is unknown to a one-file reader.
+    """
+    receiver = node.child_by_field_name("object")
+    name = node.child_by_field_name("name")
+    if receiver is None or name is None:
+        return None
+    method = _text(name)
+    if method == "toString" and argument_count(node) == 0:
+        return "String"
+    if receiver.type != "identifier":
+        return None
+    owner = _text(receiver)
+    result = _FACTORY_RESULTS.get((owner, method))
+    if result is None:
+        return None
+    found, _ = _local_lookup(receiver, owner)
+    if found or _field_type(receiver, owner) is not None:
+        return None
+    return result
+
+
+def _field_type(node, name: str) -> Optional[str]:
+    """The declared type of the field *name* of the class body around *node*.
+
+    Only the nearest class body is read: there a field hides every outer name.
+    None when that class declares no such field (inherited, an outer class's,
+    a captured local), or its type is an array or not modelled.
+    """
+    body = node.parent
+    while body is not None and body.type not in (
+        "class_body", "interface_body", "enum_body", "annotation_type_body",
+    ):
+        body = body.parent
+    if body is None:
+        return None
+    hit = _block_declarations(body, "class_body").get(name)
+    return hit[1] if hit is not None else None
 
 
 def argument_types(call_node) -> list[Optional[str]]:
     """One entry per argument: its declared simple type name, or None.
 
-    Filled only from literals, ``new T(...)``, simple casts and identifiers
-    bound to a typed parameter or local variable of the enclosing method. A
-    method-call result, a field, ``var``, a ternary, a lambda or anything else
-    is None: the overload chooser must not guess from it.
+    Filled only from literals, ``new T(...)``, simple casts, identifiers bound
+    to a typed parameter, local variable or field of the enclosing class, a
+    string concatenation, and the JDK factories of ``_FACTORY_RESULTS``
+    (``List.of(...)``). Any other method-call result, an inherited field,
+    ``var``, a ternary, a lambda or anything else is None: the overload chooser
+    must not guess from it.
     """
     arguments = call_node.child_by_field_name("arguments")
     if arguments is None:
@@ -317,6 +406,53 @@ def call_extra(call_node, receiver: Optional[str]) -> dict:
     types = argument_types(call_node)
     if any(item is not None for item in types):
         extra["arg_types"] = types
+    extra.update(chain_extra(call_node))
+    return extra
+
+
+#: On a call made on another call's result (``a.b().c()`` for ``c``): where the
+#: inner call's method name starts, which is what that call's edge carries
+#: under ``CHAIN_LINK_KEY``.
+CHAIN_RECEIVER_KEY = "java_chain_receiver"
+#: On a call whose result another call is made on: where its method name starts.
+CHAIN_LINK_KEY = "java_chain_link"
+#: Set on a call edge ``resolve_call_chains`` bound, with the name it replaced.
+CHAIN_BOUND_KEY = "java_chain_resolved"
+
+
+def _unwrapped(node):
+    while (
+        node is not None and node.type == "parenthesized_expression"
+        and len(node.named_children) == 1
+    ):
+        node = node.named_children[0]
+    return node
+
+
+def chain_extra(call_node) -> dict:
+    """The links that tie ``a.b().c()``'s two call edges together.
+
+    The declared return type of ``b`` says which class answers ``c``, but only
+    the graph knows which ``b`` was called. Each edge of the pair records the
+    byte the inner method name starts at, so a later pass can find one from the
+    other without parsing again.
+    """
+    extra: dict = {}
+    if call_node.type != "method_invocation":
+        return extra
+    receiver = _unwrapped(call_node.child_by_field_name("object"))
+    if receiver is not None and receiver.type == "method_invocation":
+        inner_name = receiver.child_by_field_name("name")
+        if inner_name is not None:
+            extra[CHAIN_RECEIVER_KEY] = inner_name.start_byte
+    outer = call_node.parent
+    while outer is not None and outer.type == "parenthesized_expression":
+        outer = outer.parent
+    if outer is not None and outer.type == "method_invocation":
+        if _unwrapped(outer.child_by_field_name("object")) == call_node:
+            name = call_node.child_by_field_name("name")
+            if name is not None:
+                extra[CHAIN_LINK_KEY] = name.start_byte
     return extra
 
 
@@ -523,6 +659,31 @@ _COLLECTIONS = frozenset({
 })
 
 
+_ITERABLE = ("Collection", "Iterable")
+#: JDK collection type -> the other names in ``_COLLECTIONS`` it is a subtype of.
+_COLLECTION_SUPERTYPES: dict[str, tuple[str, ...]] = {
+    "Iterable": (),
+    "Collection": ("Iterable",),
+    "List": _ITERABLE,
+    "ArrayList": ("List", *_ITERABLE),
+    "LinkedList": ("List", "Deque", "Queue", *_ITERABLE),
+    "Set": _ITERABLE,
+    "HashSet": ("Set", *_ITERABLE),
+    "LinkedHashSet": ("HashSet", "Set", *_ITERABLE),
+    "SortedSet": ("Set", *_ITERABLE),
+    "TreeSet": ("SortedSet", "Set", *_ITERABLE),
+    "Queue": _ITERABLE,
+    "Deque": ("Queue", *_ITERABLE),
+    "ArrayDeque": ("Deque", "Queue", *_ITERABLE),
+    "Map": (),
+    "HashMap": ("Map",),
+    "LinkedHashMap": ("HashMap", "Map"),
+    "SortedMap": ("Map",),
+    "TreeMap": ("SortedMap", "Map"),
+    "ConcurrentHashMap": ("Map",),
+}
+
+
 def split_parameters(params: Optional[str]) -> Optional[list[str]]:
     """The text of each parameter of a stored Java parameter list, or None."""
     if parameter_count(params) is None or params is None:
@@ -568,26 +729,41 @@ def parameter_type(parameter: str) -> Optional[str]:
     return declared if re.fullmatch(r"[A-Za-z_]\w*", declared) else None
 
 
-def _kind(name: str, declared: Callable[[str], bool]) -> str:
-    """``prim:int``, ``box:int``, ``string``, ``coll``, ``null``, ``repo`` or ``other``."""
+#: What ``declared`` answers for a name only nested classes carry.
+NESTED_ONLY = "nested"
+
+
+def _kinds(name: str, declared: Callable[[str], object]) -> tuple[str, ...]:
+    """Every kind *name* may be: ``prim:int``, ``box:int``, ``string``, ``coll``,
+    ``null``, ``repo`` or ``other``.
+
+    One kind, except for a JDK name the repository also gives a top-level class
+    (its own ``Collection``): one file may mean either, so both are returned
+    and a caller must hold for both. A nested class (``Dto.List``) carries its
+    simple name only inside its outer class, so it leaves the JDK name alone
+    (round 16).
+    """
     if name == "null":
-        return "null"
+        return ("null",)
     if name in _PRIMITIVES:
-        return f"prim:{name}"
-    if declared(name):
-        # The repository declares a class of this name: it is not the JDK's.
-        return "repo"
+        return (f"prim:{name}",)
     if name in _BOXES:
-        return f"box:{_BOXES[name]}"
-    if name == "String":
-        return "string"
-    if name in _COLLECTIONS:
-        return "coll"
-    return "other"
+        jdk = f"box:{_BOXES[name]}"
+    elif name == "String":
+        jdk = "string"
+    elif name in _COLLECTIONS:
+        jdk = "coll"
+    else:
+        # The repository declares a class of this name: it is not the JDK's.
+        return ("repo",) if declared(name) else ("other",)
+    known = declared(name)
+    if known and known != NESTED_ONLY:
+        return (jdk, "repo")
+    return (jdk,)
 
 
 def provably_inapplicable(
-    arg: str, parameter: Optional[str], declared: Callable[[str], bool],
+    arg: str, parameter: Optional[str], declared: Callable[[str], object],
 ) -> bool:
     """Whether an argument of type *arg* can never be passed for *parameter*.
 
@@ -595,15 +771,21 @@ def provably_inapplicable(
     argument against a parameter type it cannot convert to (another primitive
     it does not widen to, a different box, ``String``, a collection or a class
     the repository declares), a collection against a primitive, box or
-    ``String``, and a class of the repository against a primitive, box or
-    ``String``. Widening and boxing keep the candidate. Anything else (a
+    ``String``, and any other class against a primitive, box or ``String``.
+    Widening and boxing keep the candidate. Anything else (a parameter of a
     supertype such as ``Object`` or ``Collection``, a type variable, a type the
     graph does not know) is applicable.
     """
     if parameter is None:
         return False
-    a = _kind(arg, declared)
-    p = _kind(parameter, declared)
+    return all(
+        _inapplicable(a, p, arg, parameter)
+        for a in _kinds(arg, declared) for p in _kinds(parameter, declared)
+    )
+
+
+def _inapplicable(a: str, p: str, arg: str, parameter: str) -> bool:
+    """``provably_inapplicable`` for one reading of each name's kind."""
     if p == "other":
         return False
     if a == "null":
@@ -621,10 +803,17 @@ def provably_inapplicable(
     if a == "string":
         return p != "string"
     if a == "coll":
+        if p == "coll":
+            # Both are JDK collection types, whose hierarchy is fixed: a
+            # ``Map`` is never a ``List``, nor a ``Collection`` a ``Set``.
+            return parameter != arg and parameter not in _COLLECTION_SUPERTYPES.get(arg, ())
         return jdk_value or p == "repo"
     if a == "repo":
         return jdk_value
-    return False
+    # Any other declared class (``Properties``, ``LocalDate``): never a
+    # ``String``, a primitive or a box. A name in capitals may be a type
+    # variable, and ``Object`` is left unjudged as the type that says nothing.
+    return jdk_value and not arg.isupper() and arg != "Object"
 
 
 class OverloadChooser:
@@ -651,15 +840,22 @@ class OverloadChooser:
         self._conn = conn
         self._inheritance = inheritance
         self._chosen: dict[tuple[object, ...], Optional[str]] = {}
-        self._declared: dict[str, bool] = {}
+        self._declared: dict[str, object] = {}
 
-    def _is_declared(self, name: str) -> bool:
-        """Whether the repository declares a Java class of this simple name."""
+    def _is_declared(self, name: str) -> object:
+        """Whether the repository declares a Java class of this simple name.
+
+        ``NESTED_ONLY`` when every such class is nested in another.
+        """
         if name not in self._declared:
-            self._declared[name] = self._conn.execute(
-                "SELECT 1 FROM nodes WHERE kind = 'Class' AND name = ? "
-                "AND language = 'java' LIMIT 1", (name,),
-            ).fetchone() is not None
+            row = self._conn.execute(
+                "SELECT MIN(parent_name IS NOT NULL AND parent_name != '') FROM nodes "
+                "WHERE kind = 'Class' AND name = ? AND language = 'java'", (name,),
+            ).fetchone()
+            self._declared[name] = (
+                False if row is None or row[0] is None
+                else NESTED_ONLY if row[0] else True
+            )
         return self._declared[name]
 
     def choose(self, extra: Mapping[str, Any], candidates: Sequence[str]) -> Optional[str]:
@@ -745,12 +941,13 @@ class OverloadChooser:
     ) -> Optional[str]:
         """Among overloads of the call's arity, the one no argument rules out.
 
-        Every argument type must be known, or the call stays ambiguous. A
-        candidate goes only when some argument provably cannot be passed for
-        its parameter (see ``provably_inapplicable``); the call binds when one
-        candidate is left.
+        A candidate goes only when some argument of known type provably cannot
+        be passed for its parameter (see ``provably_inapplicable``); the call
+        binds when one candidate is left. An argument of unknown type rules
+        nothing out, and it cannot make the one candidate left inapplicable in
+        code that compiles (round 16; every type had to be known before).
         """
-        if arg_types is None or any(item is None for item in arg_types):
+        if arg_types is None or all(item is None for item in arg_types):
             return None
         parameters: dict[str, list[Optional[str]]] = {}
         for qualified, params in declarations.items():
@@ -772,3 +969,229 @@ class OverloadChooser:
             )
         ]
         return remaining[0] if len(remaining) == 1 else None
+
+
+_NO_CHAIN_TYPES = frozenset({
+    "void", "var", "Object", "String", *_PRIMITIVES, *_BOXES,
+})
+
+
+def _returned_class(return_type: Optional[str]) -> Optional[str]:
+    """The class name a stored Java return type states, or None.
+
+    ``Feed`` and ``Feed.Builder`` are classes. A primitive, an array, a type
+    variable (``T``, ``PK``: all capitals) and a package-qualified name are not
+    followed, and a generic type gives its raw class (``Page<Feed>`` is a
+    ``Page``; nothing is said about what a ``List`` holds).
+    """
+    if not return_type:
+        return None
+    text = return_type.strip()
+    if text.endswith("]") or "..." in text:
+        return None
+    text = re.sub(r"@\w+(\([^)]*\))?\s*", "", text)
+    text = text.split("<", 1)[0].strip()
+    if not re.fullmatch(r"[A-Z]\w*(\.[A-Z]\w*)*", text):
+        return None
+    last = text.rpartition(".")[2]
+    if last in _NO_CHAIN_TYPES or last.isupper():
+        return None
+    return text
+
+
+#: On a bare call in a file whose ``import static pkg.Cls.*`` of repository
+#: classes may answer it: those classes' qualified names.
+STATIC_SCOPE_KEY = "static_import_scope"
+
+
+def static_import_candidates(
+    extra: Mapping[str, Any], name: str, caller_class: str, inheritance: Any,
+) -> list[str]:
+    """The methods a wildcard static import gives a bare ``name()`` call.
+
+    Java looks a bare call up in the calling class, the classes around it and
+    everything they inherit before any static import. So the import answers
+    only when none of those can hold the name: each must be known to the graph
+    all the way up, interfaces included, and declare no such method. Then the
+    one imported class that has the name answers, with its own declarations of
+    it or the one it inherits. Empty when unsure, or when two imported classes
+    have the name.
+    """
+    imported = extra.get(STATIC_SCOPE_KEY)
+    if not isinstance(imported, list) or not imported:
+        return []
+    scope = caller_class
+    while inheritance.is_class(scope):
+        if inheritance.method_of(scope, name) or inheritance.may_inherit(scope, name):
+            return []
+        scope = scope.rpartition(".")[0]
+    answers: list[list[str]] = []
+    for owner in imported:
+        if not isinstance(owner, str) or not inheritance.is_class(owner):
+            return []
+        found = inheritance.overloads_of(owner, name)
+        if not found:
+            inherited = inheritance.inherited_method(owner, name)
+            found = [inherited] if inherited else []
+        if found:
+            answers.append(found)
+    return answers[0] if len(answers) == 1 else []
+
+
+#: An edge carrying one of these belongs to another pass, which decides it
+#: again from its own facts; a chain binding there would be undone or fought.
+_OTHER_OWNER_KEYS = (
+    "spring_resolved", "jooq_resolved", "collision_endpoint", "claimed_endpoint",
+    "inherited_endpoint", "overload_by_arity",
+)
+#: What an unbound edge carries about candidates it could not choose between.
+_SPENT_ON_BIND_KEYS = (
+    "ambiguous_targets", "ambiguous_target_count", "ambiguous_targets_truncated",
+    "unresolved_targets", "unresolved_target_count", "unresolved_targets_truncated",
+    "bare_call_target",
+)
+
+
+def chain_call_updates(
+    conn: sqlite3.Connection, inheritance: Any,
+) -> list[tuple[str, str, int]]:
+    """Bind ``a.b().c()``'s ``c`` through the return type ``b`` declares.
+
+    For each Java call made on another call's result: when the inner call is
+    bound to a method node whose declared return type names one class of the
+    repository (read where that method is declared), the outer call means that
+    class's method of the name, or the one it inherits. Overloads are told
+    apart by argument count, then by argument types; an unsure choice binds
+    nothing. Chains settle link by link, so ``x.a().b().c()`` follows through.
+
+    Every pass decides each chained call again from the stored facts and takes
+    back a binding that no longer holds. The return type outranks a method that
+    merely shares the name and the file (``feeds.latest().title()`` inside a
+    class with its own ``title``), so such a binding is replaced; an edge
+    another resolver owns is left alone.
+
+    Returns ``(target, extra, edge id)`` for each edge to rewrite.
+    """
+    rows = conn.execute(
+        "SELECT id, target_qualified, file_path, extra FROM edges "
+        "WHERE kind = 'CALLS' AND (extra LIKE ? OR extra LIKE ?)",
+        (f'%"{CHAIN_RECEIVER_KEY}"%', f'%"{CHAIN_LINK_KEY}"%'),
+    ).fetchall()
+    if not rows:
+        return []
+    edges: dict[int, dict] = {}
+    by_link: dict[tuple[str, int], int] = {}
+    outers: list[int] = []
+    for row in rows:
+        try:
+            extra = json.loads(row["extra"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(extra, dict):
+            continue
+        edges[row["id"]] = {
+            "target": row["target_qualified"], "file": row["file_path"], "extra": extra,
+            "changed": False,
+        }
+        link = extra.get(CHAIN_LINK_KEY)
+        if isinstance(link, int):
+            key = (row["file_path"], link)
+            # Two edges for one call site would make the link say nothing.
+            by_link[key] = -1 if key in by_link else row["id"]
+        if isinstance(extra.get(CHAIN_RECEIVER_KEY), int):
+            outers.append(row["id"])
+
+    methods: dict[str, Optional[tuple[str, Optional[str], Optional[str]]]] = {}
+
+    def method(qualified: str) -> Optional[tuple[str, Optional[str], Optional[str]]]:
+        """(file, return type, params) of a Java method node, None otherwise."""
+        if qualified not in methods:
+            found = conn.execute(
+                "SELECT file_path, return_type, params FROM nodes WHERE qualified_name = ? "
+                "AND kind IN ('Function', 'Test') AND language = 'java'",
+                (qualified,),
+            ).fetchone()
+            methods[qualified] = (
+                (found["file_path"], found["return_type"], found["params"])
+                if found is not None else None
+            )
+        return methods[qualified]
+
+    def owner_class(type_name: str, context_file: str) -> Optional[str]:
+        head, _, rest = type_name.partition(".")
+        owner = inheritance.resolve_type(head, context_file, "java")
+        if owner is None or not rest:
+            return owner
+        nested = f"{owner}.{rest}"
+        return nested if inheritance.is_class(nested) else None
+
+    def member(owner: str, name: str, extra: Mapping[str, Any]) -> Optional[str]:
+        declared = inheritance.overloads_of(owner, name)
+        if not declared:
+            inherited = inheritance.inherited_method(owner, name)
+            if inherited is None:
+                return None
+            declared = inheritance.overloads_of(inherited.rpartition(".")[0], name) or [
+                inherited
+            ]
+        declarations = {q: (method(q) or ("", None, None))[2] for q in declared}
+        if len(declarations) == 1:
+            only = next(iter(declarations))
+            return None if _wrong_arity(declarations[only], extra) else only
+        return chooser.choose_declared(extra, declarations)
+
+    chooser = OverloadChooser(conn, lambda: inheritance)
+
+    def bare_name(edge: dict) -> str:
+        kept = edge["extra"].get(CHAIN_BOUND_KEY)
+        if isinstance(kept, str) and kept:
+            return kept
+        return re.split(r"::|\.", edge["target"])[-1]
+
+    def decide(edge: dict) -> Optional[str]:
+        inner_id = by_link.get((edge["file"], edge["extra"][CHAIN_RECEIVER_KEY]), -1)
+        inner = edges.get(inner_id)
+        if inner is None:
+            return None
+        called = method(inner["target"])
+        if called is None:
+            return None
+        type_name = _returned_class(called[1])
+        if type_name is None:
+            return None
+        owner = owner_class(type_name, called[0])
+        if owner is None:
+            return None
+        return member(owner, bare_name(edge), edge["extra"])
+
+    # A chain binds from its first call outwards; each round can settle one
+    # more link, and a round that changes nothing ends the pass.
+    for _ in range(32):
+        moved = False
+        for edge_id in outers:
+            edge = edges[edge_id]
+            mine = CHAIN_BOUND_KEY in edge["extra"]
+            if not mine and any(key in edge["extra"] for key in _OTHER_OWNER_KEYS):
+                continue
+            name = bare_name(edge)
+            target = decide(edge)
+            if target is not None:
+                if edge["target"] != target or not mine:
+                    extra = dict(edge["extra"])
+                    extra[CHAIN_BOUND_KEY] = name
+                    for key in _SPENT_ON_BIND_KEYS:
+                        extra.pop(key, None)
+                    edge["target"], edge["extra"] = target, extra
+                    edge["changed"] = moved = True
+            elif mine:
+                extra = dict(edge["extra"])
+                del extra[CHAIN_BOUND_KEY]
+                edge["target"], edge["extra"] = name, extra
+                edge["changed"] = moved = True
+        if not moved:
+            break
+
+    return [
+        (edge["target"], json.dumps(edge["extra"]), edge_id)
+        for edge_id, edge in edges.items() if edge["changed"]
+    ]

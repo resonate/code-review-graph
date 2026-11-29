@@ -137,7 +137,8 @@ def test_arg_types_are_none_for_var_fields_calls_and_other_expressions() -> None
         "} }"
     )
     (types,) = _types(source)
-    assert types[:4] == [None, None, None, None]
+    # Round 16: a field of the enclosing class states its type like a local does.
+    assert types[:4] == [None, "int", "int", None]
     assert types[4:8] == [None, None, None, None]
     assert types[9:] == [None, None, None]
 
@@ -157,7 +158,7 @@ def test_arg_types_see_loop_catch_resource_and_lambda_scopes() -> None:
 
 def test_arg_types_ignore_a_local_declared_after_the_call_or_in_another_block() -> None:
     source = (
-        "class A { String name; void m() {\n"
+        "class A { int name; void m() {\n"
         "  { String name = \"a\"; }\n"
         "  f(name);\n"
         "  String later = \"b\";\n"
@@ -165,7 +166,8 @@ def test_arg_types_ignore_a_local_declared_after_the_call_or_in_another_block() 
         "  f(later);\n"
         "} }"
     )
-    assert _types(source) == [[None], ["String"], ["String"]]
+    # Round 16: the block's local is out of scope, so ``name`` is the field.
+    assert _types(source) == [["int"], ["String"], ["String"]]
 
 
 def test_arg_types_stop_at_an_anonymous_class_body() -> None:
@@ -215,7 +217,7 @@ def test_widening_and_boxing_keep_the_candidate() -> None:
         ("Integer", "Integer"), ("int", "Object"), ("int", "Number"), ("int", "T"),
         ("String", "Object"), ("String", "CharSequence"), ("List", "Collection"),
         ("List", "Object"), ("ArrayList", "List"), ("null", "String"), ("null", "Foo"),
-        ("Foo", "Object"), ("Foo", "Bar"), ("Foo", "Collection"), ("Mystery", "long"),
+        ("Foo", "Object"), ("Foo", "Bar"), ("Foo", "Collection"), ("Object", "long"),
     ):
         assert not provably_inapplicable(argument, parameter, declared), (argument, parameter)
 
@@ -229,6 +231,8 @@ def test_provably_unrelated_types_drop_the_candidate() -> None:
         ("String", "List"), ("String", "Account"), ("List", "long"), ("List", "Integer"),
         ("List", "String"), ("Set", "int"), ("Account", "long"), ("Account", "String"),
         ("null", "int"),
+        # Round 16: a class that is no box is never a primitive, a box or a String.
+        ("Mystery", "long"), ("Properties", "String"), ("LocalDate", "Integer"),
     ):
         assert provably_inapplicable(argument, parameter, declared), (argument, parameter)
 
@@ -346,7 +350,8 @@ def test_a_method_result_a_field_and_an_unknown_type_stay_ambiguous(tmp_path):
     finally:
         store.close()
 
-    assert [row["line"] for row in rows] == [10, 11, 12]
+    # Round 16: line 11 passes a field declared ``List<String>``, which now binds.
+    assert [row["line"] for row in rows] == [10, 12]
 
 
 def test_a_supertype_parameter_keeps_both_candidates(tmp_path):
@@ -510,3 +515,138 @@ def test_an_unreadable_overload_parameter_list_keeps_the_call_ambiguous(tmp_path
         store.close()
 
     assert row["tier"] == "AMBIGUOUS"
+
+
+# -- Round 16: more places an argument states its type ---------------------------
+
+
+def test_arg_types_read_fields_factories_and_string_expressions() -> None:
+    source = (
+        "class A { List<String> stored; long[] raw; void m(long id, Object o) {\n"
+        "  f(stored, this.stored, raw, List.of(\"a\"), Arrays.asList(1), String.valueOf(id),\n"
+        "    o.toString(), \"n=\" + id, id + 1, Set.of(), Long.parseLong(\"1\"), other.stored);\n"
+        "} }"
+    )
+    (types,) = _types(source)
+    assert types == [
+        "List", "List", None, "List", "List", "String", "String", "String", None, "Set",
+        "long", None,
+    ]
+
+
+def test_a_local_or_field_named_like_a_factory_class_voids_the_factory() -> None:
+    source = (
+        "class A { Helper Arrays; void m(Helper List) {\n"
+        "  f(List.of(1), Arrays.asList(2));\n"
+        "} }"
+    )
+    assert _types(source) == [[None, None]]
+
+
+def test_a_field_is_read_from_the_nearest_class_body_only() -> None:
+    source = (
+        "class A { String name; void m() {\n"
+        "  new Object() { void g() { f(name); } };\n"
+        "  String name = null;\n"
+        "} class B { void h() { f(name); } } }"
+    )
+    assert _types(source) == [[None], [None]]
+
+
+def test_a_factory_result_binds_the_collection_overload(tmp_path):
+    store = _build(tmp_path, {
+        "src/p/RefreshMgr.java": MGR,
+        "src/p/Controller.java": _caller(
+            "        mgr.refresh(List.of(String.valueOf(id)));\n"
+        ),
+    })
+    try:
+        row = _call_to(store, "Controller.run", "refresh")
+        params = _params(store, row["target"])
+    finally:
+        store.close()
+
+    assert params == "(List<String> accountIdStrings)"
+    assert row["extra"]["arg_types"] == ["List"]
+
+
+def test_jdk_collection_families_are_told_apart() -> None:
+    declared = _declared()
+    for argument, parameter in (
+        ("Map", "List"), ("List", "Map"), ("HashMap", "Collection"), ("List", "Set"),
+        ("Collection", "List"), ("Set", "ArrayList"), ("ArrayList", "LinkedList"),
+    ):
+        assert provably_inapplicable(argument, parameter, declared), (argument, parameter)
+    for argument, parameter in (
+        ("ArrayList", "Collection"), ("TreeMap", "Map"), ("LinkedHashSet", "Set"),
+        ("List", "List"), ("LinkedList", "Queue"), ("Set", "Iterable"),
+    ):
+        assert not provably_inapplicable(argument, parameter, declared), (argument, parameter)
+
+
+def test_one_known_argument_is_enough_to_rule_an_overload_out(tmp_path):
+    store = _build(tmp_path, {
+        "src/p/Mgr.java": (
+            "package p;\n\n"
+            "import java.util.List;\n"
+            "import java.util.Map;\n\n"
+            "public class Mgr {\n"
+            "    public void load(Map<String, String> byName, long account) {\n"
+            "    }\n\n"
+            "    public void load(List<String> names, long account) {\n"
+            "    }\n"
+            "}\n"
+        ),
+        "src/p/Controller.java": (
+            "package p;\n\n"
+            "import java.util.Map;\n\n"
+            "public class Controller {\n"
+            "    private Mgr mgr;\n\n"
+            "    public void run(Map<String, String> byName) {\n"
+            "        mgr.load(byName, current());\n"
+            "        mgr.load(lookup(), current());\n"
+            "    }\n"
+            "}\n"
+        ),
+    })
+    try:
+        rows = {
+            row["line"]: row for row in store._conn.execute(
+                "SELECT e.line, n.params FROM edges e LEFT JOIN nodes n "
+                "ON n.qualified_name = e.target_qualified WHERE e.kind = 'CALLS' "
+                "AND e.file_path LIKE '%Controller.java' AND (e.target_qualified LIKE '%load%')"
+            )
+        }
+    finally:
+        store.close()
+
+    # ``current()`` is of unknown type; the ``Map`` argument alone decides.
+    assert rows[9]["params"] == "(Map<String, String> byName, long account)"
+    # With no argument type known, nothing is ruled out.
+    assert rows[10]["params"] is None
+
+
+def test_a_repository_class_under_a_jdk_name_proves_nothing_about_that_name() -> None:
+    # The repository has its own ``Collection``: a parameter of that name may be
+    # either, so a ``List`` argument is not ruled out for it.
+    declared = _declared("Collection")
+    assert not provably_inapplicable("List", "Collection", declared)
+    assert not provably_inapplicable("Collection", "List", declared)
+    assert provably_inapplicable("Collection", "long", declared)
+
+
+def test_a_nested_class_named_like_a_jdk_type_leaves_the_jdk_type_alone(tmp_path):
+    store = _build(tmp_path, {
+        "src/q/Dto.java": (
+            "package q;\n\npublic class Dto {\n    public static class List {\n    }\n}\n"
+        ),
+        "src/p/RefreshMgr.java": MGR,
+        "src/p/Controller.java": _caller("        mgr.refresh(accountIds);\n"),
+    })
+    try:
+        row = _call_to(store, "Controller.run", "refresh")
+        params = _params(store, row["target"])
+    finally:
+        store.close()
+
+    assert params == "(List<String> accountIdStrings)"
