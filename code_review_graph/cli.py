@@ -3551,6 +3551,7 @@ def _dispatch() -> None:
                             normalize_file_path(repo_root / fp) for fp in changed
                         ],
                         churn_counts=churn_counts,
+                        repo_root=repo_root,
                     )
                 original_tokens = estimate_file_tokens(repo_root, changed)
                 attach_context_savings(

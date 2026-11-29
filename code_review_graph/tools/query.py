@@ -1626,19 +1626,21 @@ def _attach_impact_units(
         )[:300]
 
 
-def impact_unit_fields(
-    store: GraphStore, root: Path, abs_files: list[str], max_depth: int = 2,
-) -> tuple[dict[str, Any], str]:
-    """What ``get_impact_radius_tool`` adds for *abs_files* beyond the edge traversal.
+def extend_impact_with_units(
+    store: GraphStore, root: Path, abs_files: list[str], found: dict[str, Any] | None,
+    max_depth: int = 2, max_nodes: int = MAX_IMPACT_NODES,
+) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
+    """*found* plus the dependents ``get_impact_radius_tool`` adds beyond the edge traversal.
 
-    For the tools that report a change without running that traversal
-    (``pr_blast_radius_tool``, ``detect_changes_tool``): a changed ``.tf`` file of a module
-    folder that is used through another of its files, and a changed GitHub Actions workflow
-    or action, have dependents their own walk never reaches. Returns the reply fields
-    (``terraform_module_units``, ``workflow_users``, and ``impact_risk``: the ``risk`` band
-    ``get_impact_radius_tool`` gives the same files at this depth) and the summary lines
-    that go with them; ``({}, "")`` when no changed file is of either kind, in which case
-    nothing is traversed.
+    A changed ``.tf`` file of a module folder that is used through another of its files,
+    and a changed GitHub Actions workflow or action, have dependents no edge leads to.
+    *found* is the radius of *abs_files* at *max_depth* the caller already has, or
+    ``None`` to have it traversed here, which happens only when a changed file is of one
+    of the two kinds. Returns the radius with those dependents added, the reply fields
+    (``terraform_module_units``, ``workflow_users``, and ``impact_risk``: the ``risk``
+    band ``get_impact_radius_tool`` gives the same files at this depth) and the summary
+    lines that go with them. With no such file the radius comes back as given, with
+    ``{}`` and ``""``.
     """
     workflow_targets = _workflow_targets(abs_files, root)
     try:
@@ -1647,21 +1649,22 @@ def impact_unit_fields(
         logger.debug("Could not read Terraform module folders", exc_info=True)
         module_links = {}
     if not workflow_targets and not module_links:
-        return {}, ""
-    found = store.get_impact_radius(abs_files, max_depth=max_depth, max_nodes=MAX_IMPACT_NODES)
+        return found, {}, ""
+    if found is None:
+        found = store.get_impact_radius(abs_files, max_depth=max_depth, max_nodes=max_nodes)
     found = extend_with_module_units(
-        store, found, abs_files, max_depth, MAX_IMPACT_NODES, RESOLUTION_ALL,
+        store, found, abs_files, max_depth, max_nodes, RESOLUTION_ALL,
     )
     if workflow_targets:
         found = extend_with_workflow_users(
-            store, found, workflow_targets, {root.name}, MAX_IMPACT_NODES,
+            store, found, workflow_targets, {root.name}, max_nodes,
         )
     workflow_users = _workflow_users(root, workflow_targets, found)
     fields: dict[str, Any] = {"summary": ""}
     _attach_impact_units(fields, found, root, workflow_users)
     del fields["summary"]
     if not fields:
-        return {}, ""
+        return found, {}, ""
     lines: list[str] = []
     units = fields.get(MODULE_UNITS_KEY)
     if units:
@@ -1674,7 +1677,20 @@ def impact_unit_fields(
     if note:
         lines.append("  - Workflow users: " + note)
     fields["impact_risk"] = _impact_risk(abs_files, found["total_impacted"], workflow_users)
-    return fields, "\n".join(lines)
+    return found, fields, "\n".join(lines)
+
+
+def impact_unit_fields(
+    store: GraphStore, root: Path, abs_files: list[str], max_depth: int = 2,
+) -> tuple[dict[str, Any], str]:
+    """The reply fields and summary lines of :func:`extend_impact_with_units`.
+
+    For the tools that report a change without running the impact traversal
+    (``pr_blast_radius_tool``, ``detect_changes_tool``); ``({}, "")`` when no changed file
+    is a module ``.tf`` file or a workflow or action, in which case nothing is traversed.
+    """
+    _found, fields, lines = extend_impact_with_units(store, root, abs_files, None, max_depth)
+    return fields, lines
 
 
 @scoped
