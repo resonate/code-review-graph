@@ -92,6 +92,8 @@ class InheritanceIndex:
         self._by_name: dict[str, list[str]] = {}
         self._java_fqcn: dict[str, Optional[str]] = {}
         self._java_package: dict[str, str] = {}
+        # Java class -> {field name: declared type} of its non-private fields.
+        self._fields: dict[str, dict] = {}
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, parent_name, language, extra "
             "FROM nodes WHERE kind = 'Class'"
@@ -104,6 +106,9 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
+            fields = extra.get("java_fields")
+            if language == "java" and isinstance(fields, dict) and fields:
+                self._fields[qualified] = fields
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
                 self._java_package.setdefault(row["file_path"], package)
@@ -318,6 +323,46 @@ class InheritanceIndex:
         if key not in self._inherited:
             self._inherited[key] = self._walk(class_name, method)
         return self._inherited[key]
+
+    def class_file(self, qualified_name: str) -> str:
+        """The file that declares a class the index holds."""
+        return self._classes[qualified_name][1]
+
+    def inherited_field(self, class_name: str, field: str) -> Optional[tuple[str, str]]:
+        """(declaring ancestor, declared type) of a field a Java class inherits.
+
+        The nearest superclass declaring a non-private field of the name, when
+        every superclass up to it is a class the graph holds. The class itself
+        is not consulted. None when no known ancestor has it;
+        ``field_lookup_unsure`` then says whether an unknown one might.
+        """
+        return self._field_walk(class_name, field)[0]
+
+    def field_lookup_unsure(self, class_name: str, field: str) -> bool:
+        """Did the walk for *field* stop at a superclass the graph cannot name?"""
+        return self._field_walk(class_name, field)[1]
+
+    def _field_walk(
+        self, class_name: str, field: str,
+    ) -> tuple[Optional[tuple[str, str]], bool]:
+        current = class_name
+        seen = {current}
+        for _ in range(_MAX_DEPTH):
+            if self._classes[current][2] != "java":
+                return None, True
+            parents, unknown = self._parents_of(current)
+            if not parents:
+                # No class parent the graph knows: an unresolved supertype may
+                # be the superclass, and it may declare the field.
+                return None, unknown
+            if len(parents) > 1 or parents[0] in seen:
+                return None, True
+            current = parents[0]
+            seen.add(current)
+            declared = self._fields.get(current, {}).get(field)
+            if isinstance(declared, str) and declared:
+                return (current, declared), False
+        return None, True
 
     def ancestor_declares(self, class_name: str, method: str) -> bool:
         """Does any ancestor the graph can name declare *method* itself?

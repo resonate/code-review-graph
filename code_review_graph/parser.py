@@ -9286,6 +9286,8 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            if language == "java" and node.type in _java_calls.NAME_DECLARING_TYPES:
+                java_declared_names.update(_java_calls.declared_names(node))
             if node.type in class_types:
                 fields = self._collect_class_typed_fields(
                     node, language, function_types, class_types,
@@ -9508,11 +9510,27 @@ class CodeParser:
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
+                    elif (
+                        language == "java"
+                        and receiver.isidentifier()
+                        and not receiver[:1].isupper()
+                        and _java_calls.may_use_inherited_field(node)
+                    ):
+                        java_undeclared_candidates.append(
+                            ((node.start_point[0] + 1, receiver, method), receiver),
+                        )
 
             for child in node.children:
                 walk(child, bindings, class_fields, depth + 1)
 
+        java_declared_names: set[str] = set()
+        java_undeclared_candidates: list[tuple[tuple[int, str, str], str]] = []
         walk(root, {}, {})
+        for key, receiver in java_undeclared_candidates:
+            # No declaration anywhere in the file: the name can only be a field
+            # the class inherits (or one of a class around it does).
+            if receiver not in java_declared_names:
+                targets.setdefault(key, (None, "", _java_calls.UNDECLARED_RECEIVER))
         for (line, method), count in unnamed_calls.items():
             if count > 1:
                 targets.pop((line, _JAVA_EXPRESSION_RECEIVER, method), None)
@@ -10292,10 +10310,13 @@ class CodeParser:
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
                 extra = dict(edge.extra)
-                extra.update({
-                    "receiver_type": type_name,
-                    "receiver_resolution": evidence_kind,
-                })
+                if evidence_kind == _java_calls.UNDECLARED_RECEIVER:
+                    extra[_java_calls.UNDECLARED_RECEIVER_KEY] = True
+                else:
+                    extra.update({
+                        "receiver_type": type_name,
+                        "receiver_resolution": evidence_kind,
+                    })
                 resolved_target = target
                 if target is None:
                     # Only the type is known; the target stays as written.
@@ -19449,6 +19470,10 @@ class CodeParser:
                 ]
                 if components:
                     extra["record_components"] = components
+            if child.type == "class_declaration":
+                inheritable = _java_calls.inheritable_fields(child)
+                if inheritable:
+                    extra[_java_calls.FIELDS_KEY] = inheritable
             class_annotations = self._get_java_annotations(child)
             spring_stereotypes = [
                 a for a in class_annotations if a in _SPRING_STEREOTYPE_ANNOTATIONS
