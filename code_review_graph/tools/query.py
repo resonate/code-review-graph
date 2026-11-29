@@ -49,6 +49,16 @@ from ..graph import (
 )
 from ..graph_counts import graph_stamp
 from ..hints import generate_hints, get_session
+from ..impact_units import (
+    MODULE_UNIT_NODES_KEY,
+    MODULE_UNITS_KEY,
+    WORKFLOW_USERS_KEY,
+    extend_with_module_units,
+    extend_with_workflow_users,
+    module_unit_sentence,
+    uses_path_of,
+    workflow_users_in_registry,
+)
 from ..incremental import (
     discover_review_changes,
     followed_files,
@@ -57,6 +67,7 @@ from ..incremental import (
 )
 from ..paging import CursorError, Page, make_scope, paginate, shown_range
 from ..parser import (
+    _TEST_RUNNER_NAMES,
     EXTENSION_TO_LANGUAGE,
     is_dockerfile_name,
     is_test_file,
@@ -404,6 +415,67 @@ def _cursor_offset(cursor: str | None, scope: str, stamp: str) -> int:
     if not cursor:
         return 0
     return _window_page([], 2**62, 0, 1, 1, cursor, scope, stamp).offset
+
+
+def _member_name(qualified: str) -> str:
+    """The last name of a qualified name: ``run`` of ``a/b.py::Job.run``."""
+    return qualified.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+
+
+#: Members of a class or file whose callers ``tests_for`` reads, at most.
+_MAX_TEST_CALLER_TARGETS = 200
+
+
+def _test_file_callers(
+    store: GraphStore, root: Path, node: GraphNode | None, qn: str, seen: set[str],
+) -> list[tuple[GraphNode, list[GraphEdge]]]:
+    """Test files that call *qn* outside any function, not in *seen*, with their call sites.
+
+    Only ``CALLS`` edges bound to the node count (a bare name proves nothing). A class or
+    file target also answers for the functions it holds. A caller that is itself one of the
+    targets is left out. Rows are ordered by file and first call line.
+    """
+    targets = [qn]
+    if node is not None and node.kind in ("Class", "File"):
+        pending = [qn]
+        known = {qn}
+        while pending and len(targets) < _MAX_TEST_CALLER_TARGETS:
+            for edge in store.iter_edges_by_source(pending.pop()):
+                if edge.kind != "CONTAINS" or edge.target_qualified in known:
+                    continue
+                known.add(edge.target_qualified)
+                targets.append(edge.target_qualified)
+                pending.append(edge.target_qualified)
+    target_set = set(targets)
+    by_caller: dict[str, list[GraphEdge]] = {}
+    for target_qn in targets[:_MAX_TEST_CALLER_TARGETS]:
+        # ``test("name") { ... }`` in a suite is the test framework's call. Where the graph
+        # bound it to a production function that happens to be called ``test`` (through a
+        # wildcard import), the row would be wrong, so such a name gets no rows here.
+        if _member_name(target_qn) in _TEST_RUNNER_NAMES:
+            continue
+        for edge in store.iter_edges_by_target(target_qn):
+            if (
+                edge.kind != "CALLS"
+                or edge.target_resolution == RESOLUTION_UNRESOLVED
+                or edge.source_qualified in seen
+                or edge.source_qualified in target_set
+                or not is_test_file(edge.file_path, root)
+            ):
+                continue
+            by_caller.setdefault(edge.source_qualified, []).append(edge)
+    rows: list[tuple[GraphNode, list[GraphEdge]]] = []
+    for source, sites in by_caller.items():
+        caller = store.get_node(source)
+        # Only the file itself: a call written at file level, or in a suite body the
+        # parser gives no node of its own. A helper function of a test file is not a
+        # test; the tests that call it are found through it already.
+        if caller is None or caller.kind != "File" or not is_test_file(caller.file_path, root):
+            continue
+        sites.sort(key=lambda e: (e.file_path, e.line))
+        rows.append((caller, sites))
+    rows.sort(key=lambda row: (row[1][0].file_path, row[1][0].line, row[0].qualified_name))
+    return rows
 
 
 def _attach_call_site(
@@ -1440,6 +1512,111 @@ def _query_route(
     return response
 
 
+def _workflow_targets(abs_files: list[str], root: Path) -> dict[str, str]:
+    """Changed GitHub Actions workflow and action files -> the ``uses:`` path that names each."""
+    targets: dict[str, str] = {}
+    for path in abs_files:
+        relative = repo_relative_path(path, root)
+        uses_path = uses_path_of(relative) if relative else None
+        if uses_path is not None:
+            targets[path] = uses_path
+    return targets
+
+
+def _workflow_users(
+    root: Path, targets: dict[str, str], result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Who uses the changed workflows and actions: here, and in the other registered repos."""
+    if not targets:
+        return None
+    users: dict[str, Any] = {"in_this_repo": len(result.get(WORKFLOW_USERS_KEY) or ())}
+    try:
+        others = workflow_users_in_registry(root, sorted(set(targets.values())))
+    except Exception:  # the count is an extra; the radius must still be answered
+        logger.debug("Could not count workflow users in other repos", exc_info=True)
+        others = None
+    if others is None:
+        users["other_repos"] = None
+        users["note"] = (
+            "this repo is not in the multi-repo registry, so users in other repos are "
+            "not counted; a `uses:` reference from another repo is never in this graph"
+        )
+        return users
+    target_repo = _sanitize_name(str(others.pop("target_repo")))
+    for row in others["repos"]:
+        row["repo"] = _sanitize_name(str(row["repo"]))
+    users["other_repos"] = others
+    if others["total"]:
+        users["note"] = (
+            f"{others['total']} reference(s) in {others['repo_count']} other registered "
+            "repo(s) use a changed workflow or action"
+            + ("" if others["complete"] else " (at least: the time budget ran out)")
+            + f'; list them with cross_repo_requests_tool origin="workflow" '
+            f'target_repo="{target_repo}"'
+        )
+    return users
+
+
+def _impact_risk(
+    abs_files: list[str], total_impacted: int, workflow_users: dict[str, Any] | None,
+) -> str:
+    """The risk band of a radius; users of a changed workflow in other repos count too."""
+    if not abs_files:
+        return "unknown"
+    others = (workflow_users or {}).get("other_repos") or {}
+    total = total_impacted + int(others.get("total") or 0)
+    return "high" if total > 20 else "medium" if total > 5 else "low"
+
+
+def _attach_impact_units(
+    reply: dict[str, Any], result: dict[str, Any], root: Path,
+    workflow_users: dict[str, Any] | None,
+) -> None:
+    """Report the dependents found outside the edge traversal, and correct the all-clear.
+
+    ``terraform_module_units`` names each module folder whose users were added;
+    ``workflow_users`` counts the ``uses:`` references to a changed workflow or action. A
+    ``confidence`` that calls the empty radius a real absence is replaced when other repos
+    use the file, or when that could not be checked.
+    """
+    def shown(path: str) -> str:
+        relative = repo_relative_path(path, root)
+        return _sanitize_name(path if relative is None else relative)
+
+    notes = result.get(MODULE_UNITS_KEY)
+    if notes:
+        reply[MODULE_UNITS_KEY] = [
+            {
+                "module": shown(note["module"]),
+                "linked_through": [shown(path) for path in note["linked_through"]],
+                "dependents_added": note["dependents_added"],
+                "files_added": note["files_added"],
+            }
+            for note in notes
+        ]
+        reply["summary"] += "\n" + module_unit_sentence(notes)
+    if workflow_users is None:
+        return
+    reply["workflow_users"] = dict(workflow_users)
+    references = result.get(WORKFLOW_USERS_KEY) or []
+    if references:
+        rows, total, _cut = _bounded(references, 10, 10)
+        reply["workflow_users"]["references"] = [
+            {"file": shown(r["file"]), "line": r["line"], "uses": shown(r["uses"])}
+            for r in rows
+        ]
+        reply["workflow_users"]["references_omitted"] = total - len(rows)
+    note = workflow_users.get("note")
+    if not note:
+        return
+    reply["summary"] += "\n  - Workflow users: " + note
+    others = workflow_users.get("other_repos")
+    if "confidence" in reply and (others is None or others.get("total")):
+        reply["confidence"] = (
+            "the impacted count covers this repo only: " + note
+        )[:300]
+
+
 @scoped
 def get_impact_radius(
     changed_files: list[str] | None = None,
@@ -1493,6 +1670,13 @@ def get_impact_radius(
         that calls or references the changed code directly also carries the
         ``call_site`` it does so at, and ``unresolved_call_sites`` counts the
         call sites that name a changed symbol but were never bound to it.
+        ``terraform_module_units`` is present when a changed ``.tf`` file's module
+        folder is used through another of its files: the users of that file are in
+        the radius (``reached_through`` on their nodes). ``workflow_users`` is
+        present when a changed file is a GitHub Actions workflow or action: the
+        ``uses:`` references to it in this repo (also in the radius) and, when the
+        repo is registered, their count in the other registered repos, which also
+        raises ``risk``.
     """
     if max_results is not None and (isinstance(max_results, bool) or max_results < 1):
         raise ValueError("max_results must be an integer greater than or equal to 1")
@@ -1610,6 +1794,7 @@ def get_impact_radius(
             )
 
         traverse_ms: dict[str, int] = {}
+        workflow_targets = _workflow_targets(abs_files, root)
 
         def traverse() -> tuple[dict[str, Any], int]:
             t0 = time.perf_counter()
@@ -1617,6 +1802,17 @@ def get_impact_radius(
                 abs_files, max_depth=max_depth, max_nodes=node_cap,
                 resolution=resolution,
             )
+            # Dependents no edge leads to: users of a Terraform module folder that is linked
+            # through another of its files, and files of this repo whose ``uses:`` string
+            # names a changed workflow or action. Graph reads only, so they are kept with
+            # the traversal.
+            found = extend_with_module_units(
+                store, found, abs_files, max_depth, node_cap, resolution,
+            )
+            if workflow_targets:
+                found = extend_with_workflow_users(
+                    store, found, workflow_targets, {root.name}, node_cap,
+                )
             t1 = time.perf_counter()
             unresolved = store.count_unresolved_call_sites({
                 n.name for n in found["changed_nodes"] if n.kind != "File"
@@ -1636,6 +1832,9 @@ def get_impact_radius(
         # Parts of the call that computed the answer; empty on a repeat call served from
         # the cache.
         stage_ms.update(traverse_ms)
+        workflow_users = _workflow_users(root, workflow_targets, result)
+        if workflow_targets:
+            lap("workflow_users")
 
         if detail_level == "compact":
             compact_response = _compact_impact_response(
@@ -1661,6 +1860,7 @@ def get_impact_radius(
                 )
                 if confidence:
                     compact_response["confidence"] = confidence
+            _attach_impact_units(compact_response, result, root, workflow_users)
             _flag_pr_files(
                 compact_response, unmatched_files, pr is not None or bool(head), added_info,
                 detail_level,
@@ -1686,6 +1886,7 @@ def get_impact_radius(
             ):
                 direct_sites.setdefault(edge.source_qualified, []).append(edge)
         impacted_dicts = []
+        module_unit_nodes = result.get(MODULE_UNIT_NODES_KEY) or ()
         impact_page = _window_page(
             result["impacted_nodes"], result["total_impacted"], 0,
             max_results, _MAX_IMPACT_NODES_SHOWN, cursor, scope, stamp,
@@ -1696,6 +1897,8 @@ def get_impact_radius(
             score = impact_scores.get(node.qualified_name)
             if score is not None:
                 node_dict["impact_score"] = score
+            if node.qualified_name in module_unit_nodes:
+                node_dict["reached_through"] = "terraform_module_folder"
             node_sites = direct_sites.get(node.qualified_name)
             if node_sites:
                 # One site per node, plus a count: the blast radius is a list
@@ -1741,11 +1944,7 @@ def get_impact_radius(
             or files_omitted > 0
         )
         total_impacted = result["total_impacted"]
-        risk = (
-            "unknown" if not abs_files else
-            "high" if total_impacted > 20 else
-            "medium" if total_impacted > 5 else "low"
-        )
+        risk = _impact_risk(abs_files, total_impacted, workflow_users)
 
         summary_parts = [
             f"Blast radius for {len(changed_files)} changed file(s):",
@@ -1806,6 +2005,7 @@ def get_impact_radius(
             }
             if confidence:
                 minimal_response["confidence"] = confidence
+            _attach_impact_units(minimal_response, result, root, workflow_users)
             _flag_pr_files(
                 minimal_response, unmatched_files, pr is not None or bool(head), added_info,
                 detail_level,
@@ -1839,6 +2039,7 @@ def get_impact_radius(
         }
         if confidence:
             response["confidence"] = confidence
+        _attach_impact_units(response, result, root, workflow_users)
         _flag_pr_files(
             response, unmatched_files, pr is not None or bool(head), added_info,
             detail_level,
@@ -2785,6 +2986,19 @@ def query_graph(
                 result["inferred_by"] = "ambiguous_call"
                 add_result(result)
                 seen.add(test_qn)
+            # A test does not have to be a Test node: a Scala suite body, a spec
+            # written at file level and a test script are the File node of a test
+            # file. A bound call from one is a test of the target, named with its
+            # call site and labelled, since the graph did not parse it as a test.
+            for caller, sites in _test_file_callers(store, root, node, qn, seen):
+                result = node_to_dict(caller)
+                result["indirect"] = False
+                result["inferred_by"] = "test_file_caller"
+                _attach_call_site(result, sites[0])
+                if len(sites) > 1:
+                    result["call_site_count"] = len(sites)
+                add_result(result)
+                seen.add(caller.qualified_name)
             # Also search by naming convention
             name = node.name if node else target
             cpp_overload_set = bool(
