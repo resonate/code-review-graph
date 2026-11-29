@@ -31,9 +31,10 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .constants import env_int
+from .query_cache import register as register_cache
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +129,12 @@ def in_memory_snapshot(store: Any) -> Iterator[bool]:
         _slots.release()
 
 
+class CacheInfo(NamedTuple):
+    hits: int
+    misses: int
+    currsize: int
+
+
 class ResultCache:
     """A small LRU of finished results, keyed by what was asked and the graph file's state.
 
@@ -142,6 +149,17 @@ class ResultCache:
         self._lock = threading.Lock()
         self._data: OrderedDict[Any, Any] = OrderedDict()
         self._building: dict[Any, threading.Event] = {}
+        self._hits = 0
+        self._misses = 0
+
+    def cache_info(self) -> CacheInfo:
+        """Hits, misses and size, in the shape the tool timing log reads (``_cost.cache``).
+
+        A key that is never cached (it holds ``None``) was not asked of the cache, so it counts
+        as neither.
+        """
+        with self._lock:
+            return CacheInfo(self._hits, self._misses, len(self._data))
 
     def clear(self) -> None:
         with self._lock:
@@ -155,10 +173,12 @@ class ResultCache:
             with self._lock:
                 if key in self._data:
                     self._data.move_to_end(key)
+                    self._hits += 1
                     return copy.deepcopy(self._data[key]), True
                 waiting = self._building.get(key)
                 if waiting is None:
                     self._building[key] = threading.Event()
+                    self._misses += 1
                     break
             waiting.wait()
         try:
@@ -175,6 +195,10 @@ class ResultCache:
 
 
 RESULTS = ResultCache(max_entries=env_int("CRG_ANALYSIS_CACHE_ENTRIES", 8))
+
+# ``_cost.cache`` reads the registered caches; without this the analysis results (dead code,
+# suggested questions, impact radius, graph stats) answered from here reported "none".
+register_cache("analysis_results", RESULTS)
 
 
 def cached_on_snapshot(
