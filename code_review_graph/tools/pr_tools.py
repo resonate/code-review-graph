@@ -14,6 +14,7 @@ from ..errors import ChangeDiscoveryError
 from ..graph import _sanitize_name
 from ..incremental import get_changed_files
 from ..paging import CursorError, Page, content_stamp, make_scope, paginate_groups, shown_range
+from ..pr_scope_cache import cached_pull_request
 from ._common import _error_response, _get_store, _validate_positive_int
 from .change_scope import (
     KIND_LAST_COMMIT,
@@ -362,14 +363,24 @@ def load_pull_request(
     *added_only* is for a caller that needs the changed paths and the files the pull request
     adds, not the symbol comparison (``get_impact_radius_tool``): files of other statuses are
     not parsed and the graph is not walked. *added_limit* caps how many added files are parsed.
+
+    The result is cached per head and base commit and graph state (:mod:`pr_scope_cache`); a
+    hit reports ``timings["fetch"] == 0``.
     """
     if pr is None and not head:
         raise pbr.PullRequestError("give a pull request number (pr) or a head ref (head)")
-    try:
+
+    def load() -> dict[str, Any]:
         with pbr.scratch_session(repo):
             return _load_pull_request(
                 store, repo, pr, head, base, depth, added_only, added_limit,
             )
+
+    try:
+        # Round 14: a repeat for the same head, base and graph skips the fetch and the parse.
+        return cached_pull_request(
+            store, repo, pr, head, base, depth, added_only, added_limit, load,
+        )
     except pbr.PullRequestError as exc:
         logger.warning(
             "pull request load failed repo=%r pr=%r head=%r base=%r error=%r",

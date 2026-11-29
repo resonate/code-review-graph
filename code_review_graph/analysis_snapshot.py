@@ -220,8 +220,43 @@ class ResultCache:
         key, _ = self._data.popitem(last=False)
         self._bytes -= self._sizes.pop(key, 0)
 
-    def get_or_compute(self, key: Any, compute: Callable[[], Any]) -> tuple[Any, bool]:
-        """``(result, was_cached)``. A key containing ``None`` is never cached."""
+    def _store(self, key: Any, value: Any) -> None:
+        """Keep a deep copy of *value* under *key* while both bounds hold (see the class)."""
+        stored = copy.deepcopy(value)
+        size = deep_size(stored) if self._max_bytes else 0
+        if self._max_bytes and size > self._max_bytes:
+            logger.info(
+                "analysis result not cached: about %.1f MB is over the %.1f MB bound",
+                size / 1048576, self._max_bytes / 1048576,
+            )
+            return
+        with self._lock:
+            if key in self._data:
+                self._bytes -= self._sizes.pop(key, 0)
+            self._data[key] = stored
+            self._sizes[key] = size
+            self._bytes += size
+            self._data.move_to_end(key)
+            while len(self._data) > self._max or (
+                self._max_bytes and self._bytes > self._max_bytes and len(self._data) > 1
+            ):
+                self._evict_one()
+
+    def put(self, key: Any, value: Any) -> None:
+        """Store *value* under *key* without a computation (no hit or miss is counted)."""
+        if key is None or (isinstance(key, tuple) and None in key):
+            return
+        self._store(key, value)
+
+    def get_or_compute(
+        self, key: Any, compute: Callable[[], Any],
+        store_if: Callable[[Any], bool] | None = None,
+    ) -> tuple[Any, bool]:
+        """``(result, was_cached)``. A key containing ``None`` is never cached.
+
+        *store_if*, when given, is asked about a fresh result and keeps it out of the cache
+        when it answers False (the caller then files it under the right key itself).
+        """
         if key is None or (isinstance(key, tuple) and None in key):
             return compute(), False
         while True:
@@ -240,25 +275,8 @@ class ResultCache:
             waiting.wait()
         try:
             value = compute()
-            stored = copy.deepcopy(value)
-            size = deep_size(stored) if self._max_bytes else 0
-            if self._max_bytes and size > self._max_bytes:
-                logger.info(
-                    "analysis result not cached: about %.1f MB is over the %.1f MB bound",
-                    size / 1048576, self._max_bytes / 1048576,
-                )
-                return value, False
-            with self._lock:
-                if key in self._data:  # pragma: no cover - single-flight makes this rare
-                    self._bytes -= self._sizes.pop(key, 0)
-                self._data[key] = stored
-                self._sizes[key] = size
-                self._bytes += size
-                self._data.move_to_end(key)
-                while len(self._data) > self._max or (
-                    self._max_bytes and self._bytes > self._max_bytes and len(self._data) > 1
-                ):
-                    self._evict_one()
+            if store_if is None or store_if(value):
+                self._store(key, value)
             return value, False
         finally:
             with self._lock:
