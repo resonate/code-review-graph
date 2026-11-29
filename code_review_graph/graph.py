@@ -56,7 +56,15 @@ from .constants import (
 )
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
-from .java_calls import OverloadChooser, drop_wrong_arity_candidates, self_call_impossible
+from .java_calls import (
+    CHAIN_BOUND_KEY,
+    CHAIN_RECEIVER_KEY,
+    OverloadChooser,
+    chain_call_updates,
+    drop_wrong_arity_candidates,
+    self_call_impossible,
+    static_import_candidates,
+)
 from .java_synthesized import EXPRESSION_RECEIVER_KEY, SYNTHESIZED_KEY
 from .migrations import (
     LATEST_VERSION,
@@ -587,6 +595,7 @@ _RESOLVER_BOUND_KEYS = (
     "ember_resolved",
     "jooq_resolved",
     INHERITED_ENDPOINT_KEY,
+    CHAIN_BOUND_KEY,
     OVERLOAD_BY_ARITY_KEY,
     "rescript_open_module",
     "scala_resolved",
@@ -3221,7 +3230,10 @@ class GraphStore:
             # declares it. ``this.ping()`` is read the same way.
             scope = inheritance.scope_methods(caller_class, bare_name)
             if not scope:
-                return None
+                imported = static_import_candidates(
+                    edge_extra, bare_name, caller_class, inheritance,
+                )
+                return (imported, None) if imported else None
             declared_in = scope[0].rpartition(".")[0]
             return scope, (None if declared_in == caller_class else declared_in)
         if edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
@@ -3397,7 +3409,35 @@ class GraphStore:
         # context. Fill it fresh here so a write that bypassed the store's
         # invalidation (a resolver using the raw connection) is never missed.
         self._drop_bare_endpoint_context()
-        return self._resolve_bare_endpoints("CALLS", "target_qualified")
+        resolved = self._resolve_bare_endpoints("CALLS", "target_qualified")
+        return resolved + self._resolve_java_call_chains()
+
+    def _resolve_java_call_chains(self) -> int:
+        """Bind Java calls made on another call's result (see ``java_calls``)."""
+        conn = self._conn
+        if not conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM edges WHERE kind = 'CALLS' AND extra LIKE ?)",
+            (f'%"{CHAIN_RECEIVER_KEY}"%',),
+        ).fetchone()[0]:
+            return 0
+        import_targets, _, raw_imports = self._import_evidence()
+        updates = chain_call_updates(
+            conn, InheritanceIndex(conn, import_targets, raw_imports),
+        )
+        if not updates:
+            return 0
+        self._begin_immediate()
+        try:
+            for start in range(0, len(updates), _UPDATE_BATCH):
+                conn.executemany(
+                    "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?",
+                    updates[start:start + _UPDATE_BATCH],
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return len(updates)
 
     # -- Target-resolution certainty --------------------------------------
 

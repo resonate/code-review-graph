@@ -341,6 +341,34 @@ class InheritanceIndex:
             frontier = next_frontier
         return True
 
+    def may_inherit(self, class_name: str, method: str) -> bool:
+        """Could *class_name* inherit a method named *method* from anywhere?
+
+        True when an ancestor declares it, interfaces included (a default
+        method is inherited too), and when any ancestor is one the graph cannot
+        name, since that one may declare it. False only when every ancestor is
+        known and none has the name.
+        """
+        seen = {class_name}
+        frontier = [class_name]
+        for _ in range(_MAX_DEPTH):
+            if not frontier:
+                return False
+            next_frontier: list[str] = []
+            for current in frontier:
+                for raw, extra in self._raw_parents.get(current, ()):
+                    parent = self._resolve_parent(current, raw, extra)
+                    if parent is None:
+                        return True
+                    if parent in seen:
+                        continue
+                    seen.add(parent)
+                    if (parent, method) in self._methods:
+                        return True
+                    next_frontier.append(parent)
+            frontier = next_frontier
+        return True
+
     # -- Internals ------------------------------------------------------------
 
     @staticmethod
