@@ -168,7 +168,42 @@ def function_extra(node) -> dict:
                 extra["scala_private"] = True
             elif modifier.type == "override":
                 extra["scala_override"] = True
+    extra.update(_return_facts(node))
     return extra
+
+
+def _is_this(node) -> bool:
+    return node is not None and node.type == "identifier" and _text(node) == "this"
+
+
+def _return_facts(node) -> dict:
+    """What a ``def`` returns, when the source says so.
+
+    ``scala_return`` is the declared type's dotted name. ``scala_returns_this``
+    is ``"type"`` for ``: this.type`` and ``"body"`` for a ``def`` with no
+    declared type whose body ends in ``this`` (the compiler then infers the
+    declaring type). Anything else is left out: nothing is guessed from a body.
+    """
+    declared = node.child_by_field_name("return_type")
+    if declared is not None:
+        if declared.type == "singleton_type":
+            inner = [c for c in declared.children if c.is_named]
+            return {"scala_returns_this": "type"} if (
+                len(inner) == 1 and _is_this(inner[0])
+            ) else {}
+        path = type_path(declared)
+        return {"scala_return": path} if path else {}
+    body = node.child_by_field_name("body")
+    if body is None:
+        return {}
+    last = body
+    if body.type in ("block", "indented_block"):
+        statements = [
+            c for c in body.children
+            if c.is_named and c.type not in ("comment", "block_comment")
+        ]
+        last = statements[-1] if statements else None
+    return {"scala_returns_this": "body"} if _is_this(last) else {}
 
 
 def import_specs(node) -> list[dict]:
@@ -298,6 +333,41 @@ def _pattern_identifiers(node, found: list) -> None:
         stack.extend(current.children)
 
 
+_MAX_CHAIN_CALLS = 8
+
+
+def _new_chain(node) -> Optional[tuple[str, list[str]]]:
+    """``new Foo(..).a().b()``: the built type and the methods called on it, in order.
+
+    Only calls written with an argument list count (``.a`` alone may read a
+    value), and only on a plain ``new`` with no anonymous body.
+    """
+    names: list[str] = []
+    current = node
+    while current is not None and current.type == "call_expression":
+        callee = current.child_by_field_name("function")
+        while callee is not None and callee.type == "generic_function":
+            callee = callee.child_by_field_name("function")
+        if callee is None or callee.type != "field_expression":
+            return None
+        field = callee.child_by_field_name("field")
+        if field is None or field.type != "identifier":
+            return None
+        names.append(_text(field))
+        if len(names) > _MAX_CHAIN_CALLS:
+            return None
+        current = callee.child_by_field_name("value")
+    if not names or current is None or current.type != "instance_expression":
+        return None
+    if _has_child(current, "template_body"):
+        return None
+    built = _instantiated_type(current)
+    if not built:
+        return None
+    names.reverse()
+    return built, names
+
+
 def _value_binder(definition) -> list[tuple[str, dict]]:
     """Names a val/var definition binds, with what is known of each."""
     pattern = definition.child_by_field_name("pattern")
@@ -323,6 +393,10 @@ def _value_binder(definition) -> list[tuple[str, dict]]:
             callee = value.child_by_field_name("function")
             if callee is not None and callee.type == "identifier":
                 info["apply"] = _text(callee)
+            else:
+                chained = _new_chain(value)
+                if chained is not None:
+                    info["new"], info["chain"] = chained
     return [(_text(pattern), info)]
 
 
@@ -351,6 +425,18 @@ def _parameter_binders(parameters) -> list[tuple[str, dict]]:
     return found
 
 
+def _lambda_binders(scope) -> list[tuple[str, dict]]:
+    found: list[tuple[str, dict]] = []
+    for child in scope.children:
+        if child.type == "bindings":
+            found.extend(_parameter_binders(child))
+        elif child.type == "identifier":
+            found.append((_text(child), {"local": True}))
+        elif child.type == "=>":
+            break
+    return found
+
+
 def _scope_table(scope) -> dict[str, list[tuple[int, dict]]]:
     """Names a scope node binds, each with the byte offset where it starts."""
     cache = _cache()
@@ -375,7 +461,14 @@ def _scope_table(scope) -> dict[str, list[tuple[int, dict]]]:
                     info = {"local": True}
                     if kind == "template_body":
                         info["member_def"] = True
+                        if scope.parent is not None and scope.parent.type in _TYPE_KINDS:
+                            info["type_member"] = True
                     add(_text(name_node), -1, info)
+            elif stmt.type == "lambda_expression" and kind != "compilation_unit":
+                # ``{ (x, c) => c.a = x; c }``: the grammar ends the lambda at
+                # the ``;``, but its parameters bind to the end of the block.
+                for name, info in _lambda_binders(stmt):
+                    add(name, stmt.start_byte, info)
             elif stmt.type == "given_definition":
                 name_node = next(
                     (c for c in stmt.children if c.type == "identifier"), None,
@@ -393,14 +486,8 @@ def _scope_table(scope) -> dict[str, list[tuple[int, dict]]]:
                 for name, info in _parameter_binders(child):
                     add(name, -1, info)
     elif kind == "lambda_expression":
-        for child in scope.children:
-            if child.type == "bindings":
-                for name, info in _parameter_binders(child):
-                    add(name, -1, info)
-            elif child.type == "identifier":
-                add(_text(child), -1, {"local": True})
-            elif child.type == "=>":
-                break
+        for name, info in _lambda_binders(scope):
+            add(name, -1, info)
     elif kind == "case_clause":
         found: list = []
         for child in scope.children:
@@ -523,7 +610,11 @@ def call_extra(node, name: str) -> dict:
         return extra
     if callee.type == "identifier":
         extra["scala_form"] = "bare"
-        if lookup_binding(node, _text(callee)) is not None:
+        bound = lookup_binding(node, _text(callee))
+        # A ``def`` of an enclosing class, trait or object is a member the
+        # resolver can read (it picks the overload that takes this many
+        # arguments); every other binding hides the name.
+        if bound is not None and not bound.get("type_member"):
             extra["scala_shadowed"] = True
         return extra
     if callee.type != "field_expression":
@@ -537,6 +628,10 @@ def call_extra(node, name: str) -> dict:
             built = _instantiated_type(receiver)
             if built and not _has_child(receiver, "template_body"):
                 extra["scala_receiver_expr_new"] = built
+        elif receiver is not None and receiver.type == "call_expression":
+            chained = _new_chain(receiver)
+            if chained is not None:
+                extra["scala_receiver_expr_new"], extra["scala_receiver_expr_chain"] = chained
         return extra
     extra["scala_receiver"] = path
     head = path.split(".", 1)[0]
@@ -546,7 +641,7 @@ def call_extra(node, name: str) -> dict:
     extra["scala_receiver_local"] = True
     if "." in path:
         return extra  # A field of a value: nothing here types it.
-    for key in ("type", "new", "apply"):
+    for key in ("type", "new", "apply", "chain"):
         if key in binding:
             extra[f"scala_receiver_{key}"] = binding[key]
     return extra
@@ -605,8 +700,17 @@ def value_references(call_node) -> list[tuple[str, dict, int]]:
         arguments = next((c for c in call_node.children if c.type == "arguments"), None)
     if arguments is None:
         return []
+    if arguments.type == "arguments":
+        operands = _argument_operands(arguments)
+    else:
+        # ``f { a; b }`` passes the value of the block, its last expression.
+        last = [
+            c for c in arguments.named_children
+            if c.type not in ("comment", "block_comment")
+        ][-1:]
+        operands = [o for o in map(_value_operand, last) if o is not None]
     references: list[tuple[str, dict, int]] = []
-    for operand in _argument_operands(arguments):
+    for operand in operands:
         if len(references) >= _MAX_VALUE_REFERENCES:
             break
         path = _path_text(operand)
@@ -632,8 +736,55 @@ def value_references(call_node) -> list[tuple[str, dict, int]]:
                 extra["scala_receiver_local"] = True
                 if "." in receiver_path:
                     continue
-                for key in ("type", "new", "apply"):
+                for key in ("type", "new", "apply", "chain"):
                     if key in binding:
                         extra[f"scala_receiver_{key}"] = binding[key]
         references.append((name, extra, operand.start_point[0] + 1))
     return references
+
+
+# ---------------------------------------------------------------------------
+# Names a file binds itself
+# ---------------------------------------------------------------------------
+
+
+def local_capitalised_names(root) -> frozenset[str]:
+    """Capitalised names this file binds to something that is not a class.
+
+    Type parameters, ``type`` aliases and members, values, parameters and
+    pattern variables. A use of such a name (``T``, ``Repr``, ``MaxSize.x``)
+    must not be read as a class of the same name elsewhere. Scope is ignored:
+    one binding anywhere in the file covers every use in it.
+    """
+    names: set[str] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        kind = node.type
+        if kind == "type_parameters":
+            for child in node.children:
+                target = child
+                if child.type in (
+                    "covariant_type_parameter", "contravariant_type_parameter",
+                ):
+                    target = next(
+                        (c for c in child.children if c.type == "identifier"), None,
+                    )
+                if target is not None and target.type == "identifier":
+                    names.add(_text(target))
+        elif kind == "type_definition":
+            name = node.child_by_field_name("name")
+            if name is not None:
+                names.add(_text(name))
+        elif kind in ("val_definition", "var_definition", "val_declaration", "var_declaration"):
+            pattern = node.child_by_field_name("pattern") or node.child_by_field_name("name")
+            if pattern is not None:
+                found: list = []
+                _pattern_identifiers(pattern, found)
+                names.update(_text(n) for n in found)
+        elif kind in ("parameter", "class_parameter", "binding"):
+            name = next((c for c in node.children if c.type == "identifier"), None)
+            if name is not None:
+                names.add(_text(name))
+        stack.extend(node.children)
+    return frozenset(n for n in names if n[:1].isupper())

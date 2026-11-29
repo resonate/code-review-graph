@@ -512,6 +512,7 @@ def test_non_scala_repository_is_untouched(tmp_path):
             "calls_resolved": 0,
             "calls_ambiguous": 0,
             "calls_restored": 0,
+            "type_uses_resolved": 0,
         }
 
 

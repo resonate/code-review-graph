@@ -38,6 +38,18 @@ Calls, in this order of evidence (each rule needs a unique answer):
   the repository the walk stops there, because that parent could declare the
   name.
 
+A bare type name the parser could not place in its file (``new Foo``, ``x: Foo``,
+``Foo.member``; the ``use_form`` references) resolves by the same order. A class
+and its companion object are one answer: a type position means the class or
+trait, ``Foo.member`` the object. A name the file binds itself (a type
+parameter, an alias, a capitalised value) is left alone.
+
+``val w = new Foo(..).a().b()`` types ``w`` by following what each chained method
+says it returns: a declared in-repository class, ``this.type``, or a body that
+ends in ``this`` with no declared type. ``import Obj.{bar}`` binds a bare
+``bar(...)`` even under a parent outside the repository, at the lower
+confidence, because the import names the member.
+
 Several candidates (overloads, an object declared twice, a member inherited from
 two parents) are recorded as ``ambiguous_targets`` and never linked. A name is
 never matched by itself alone. Edges this pass binds carry
@@ -71,6 +83,7 @@ _OBJECT_KINDS = frozenset({"object", "case_object"})
 _FLOWS_DIRTY_KEY = "scala_flows_dirty"
 
 _RESOLVED_KEYS = ("scala_resolved", "scala_via", "scala_ambiguous", "scala_outside_parent")
+_TYPE_USE_RULE = "type_use"
 # Written by the store when a name is shared by several definitions; a bound
 # call must not carry them, and neither must one handed back to its raw name.
 _COLLISION_KEYS = (
@@ -206,6 +219,9 @@ class _Index:
         self.overrides: set[str] = set()  # members declared with ``override``
         self._open_cache: dict[str, bool] = {}
         self.arity: dict[str, tuple[int, float]] = {}  # qn -> (min, max) arguments
+        # qn -> ("type", declared name), ("receiver", "") for ``this.type`` or
+        # ("holder", "") for an undeclared ``def`` whose body ends in ``this``.
+        self.returns: dict[str, tuple[str, str]] = {}
         self.members: dict[tuple[str, str], list[str]] = {}
         self.nested: dict[tuple[str, str], list[_Type]] = {}
         self.contained_by: dict[str, str] = {}
@@ -217,6 +233,7 @@ class _Index:
         self._parents_cache: dict[str, tuple[list[_Type], bool]] = {}
         self._member_cache: dict[tuple[str, str], tuple[list[str], bool]] = {}
 
+        spans: dict[str, list[tuple[int, int, str]]] = {}
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, kind, line_start, line_end, extra, params "
             "FROM nodes WHERE language = 'scala' AND kind IN ('Class', 'Function', 'Test') "
@@ -226,6 +243,9 @@ class _Index:
             extra = _extra(row["extra"])
             if row["kind"] != "Class":
                 self.functions[row["qualified_name"]] = (row["name"], row["file_path"])
+                spans.setdefault(row["file_path"], []).append((
+                    row["line_start"] or 0, row["line_end"] or 0, row["qualified_name"],
+                ))
                 if extra.get("scala_private"):
                     self.private.add(row["qualified_name"])
                 if extra.get("scala_override"):
@@ -233,6 +253,14 @@ class _Index:
                 bounds = _arity_bounds(row["params"])
                 if bounds is not None:
                     self.arity[row["qualified_name"]] = bounds
+                declared = extra.get("scala_return")
+                returns_this = extra.get("scala_returns_this")
+                if returns_this == "type":
+                    self.returns[row["qualified_name"]] = ("receiver", "")
+                elif returns_this == "body":
+                    self.returns[row["qualified_name"]] = ("holder", "")
+                elif isinstance(declared, str) and declared:
+                    self.returns[row["qualified_name"]] = ("type", declared)
                 continue
             kind = extra.get("scala_kind")
             if not isinstance(kind, str):
@@ -251,18 +279,25 @@ class _Index:
             self.types[node.qn] = node
             self.file_types.setdefault(node.file, []).append(node)
 
-        for row in conn.execute(
+        contains = conn.execute(
             "SELECT e.source_qualified, e.target_qualified FROM edges e "
             "JOIN nodes f ON f.kind = 'File' AND f.file_path = e.file_path "
             "AND f.language = 'scala' WHERE e.kind = 'CONTAINS' "
             "ORDER BY e.source_qualified, e.target_qualified",
-        ).fetchall():
+        ).fetchall()
+        for row in contains:
             source, target = row["source_qualified"], row["target_qualified"]
             if target in self.types and source in self.types:
                 self.types[target].owner = source
             if target in self.functions or target in self.types:
                 self.contained_by.setdefault(target, source)
-            if source in self.types and target in self.functions:
+        self.local_defs = self._local_defs(spans)
+        for row in contains:
+            source, target = row["source_qualified"], row["target_qualified"]
+            if (
+                source in self.types and target in self.functions
+                and target not in self.local_defs
+            ):
                 self.members.setdefault((source, self.functions[target][0]), []).append(target)
         for node in self.types.values():
             if node.owner:
@@ -308,6 +343,33 @@ class _Index:
                 parts = node.scopes[0].split(".")
                 for end in range(1, len(parts) + 1):
                     self.prefixes.add(".".join(parts[:end]))
+
+    def _local_defs(self, spans: dict[str, list[tuple[int, int, str]]]) -> set[str]:
+        """Functions written inside another function of the same type.
+
+        The parser stores a ``def`` nested in a method, and a member of an
+        anonymous class, under the enclosing type. Neither is a member a call
+        elsewhere in that type can mean.
+        """
+        local: set[str] = set()
+        for rows in spans.values():
+            rows.sort(key=lambda r: (r[0], -r[1], r[2]))
+            stack: list[tuple[int, int, str]] = []
+            for start, end, qn in rows:
+                while stack and stack[-1][1] <= start:
+                    stack.pop()
+                owner = self.contained_by.get(qn)
+                for outer_start, outer_end, outer in reversed(stack):
+                    # Strictly inside: a stored end line can run on to the
+                    # line the next member starts on.
+                    if (
+                        outer_start < start and end < outer_end
+                        and self.contained_by.get(outer) == owner
+                    ):
+                        local.add(qn)
+                        break
+                stack.append((start, end, qn))
+        return local
 
     # -- identity ---------------------------------------------------------
 
@@ -618,12 +680,68 @@ def _receiver_objects(index: _Index, path: str, ctx: _Context) -> list[_Type]:
     return _objects(nodes) if status == "found" else []
 
 
+def _follow_chain(index: _Index, owner: _Type, chain: list) -> Optional[_Type]:
+    """The type of ``value.a().b()`` for a value of type *owner*, or ``None``.
+
+    Each step needs one declaration of the method (overloads must agree) and a
+    return type the source states: a declared in-repository class, ``this.type``
+    (the receiver's type is kept), or a body that ends in ``this`` with no
+    declared type (the declaring type). Nothing else is assumed.
+    """
+    current = owner
+    for name in chain:
+        if not isinstance(name, str):
+            return None
+        hits, _unknown = index.find_members(current, name)
+        if not hits:
+            return None
+        results: set[str] = set()
+        for qn in hits:
+            if qn not in index.returns:
+                return None
+            how, declared = index.returns[qn]
+            holder = index.types.get(index.contained_by.get(qn, ""))
+            if holder is None:
+                return None
+            if how == "receiver":
+                results.add(current.qn)
+                continue
+            if how == "holder":
+                # An inherited method gives the type that declares it.
+                results.add(holder.qn)
+                continue
+            chain_types: list[_Type] = []
+            walk: Optional[_Type] = holder
+            for _ in range(_MAX_CHAIN_DEPTH):
+                if walk is None:
+                    break
+                chain_types.append(walk)
+                walk = index.types.get(walk.owner) if walk.owner else None
+            ctx = _Context(holder.file, chain_types, holder.scopes)
+            status, nodes = index.resolve_type_path(declared, ctx)
+            classes = _classes(nodes) if status == "found" else []
+            if len(classes) != 1:
+                return None
+            results.add(classes[0].qn)
+        if len(results) != 1:
+            return None
+        current = index.types[next(iter(results))]
+    return current
+
+
 def _declared_type(index: _Index, extra: dict, ctx: _Context) -> list[_Type]:
     """In-repository classes a receiver value was declared (or built) as."""
     declared = extra.get("scala_receiver_type") or extra.get("scala_receiver_new")
     if isinstance(declared, str):
         status, nodes = index.resolve_type_path(declared, ctx)
-        return _classes(nodes) if status == "found" else []
+        classes = _classes(nodes) if status == "found" else []
+        chain = extra.get("scala_receiver_chain")
+        if chain is None or "scala_receiver_type" in extra:
+            return classes
+        if len(classes) != 1 or not isinstance(chain, list):
+            return []
+        ended = _follow_chain(index, classes[0], chain)
+        return [ended] if ended is not None else []
     applied = extra.get("scala_receiver_apply")
     if isinstance(applied, str):
         status, nodes = index.lookup(applied, ctx)
@@ -689,7 +807,10 @@ def _resolve_call(index: _Index, extra: dict, ctx: _Context) -> Optional[_Outcom
     if not isinstance(receiver, str) or not receiver:
         built = extra.get("scala_receiver_expr_new")
         if isinstance(built, str):
-            owners = _declared_type(index, {"scala_receiver_new": built}, ctx)
+            built_extra = {"scala_receiver_new": built}
+            if "scala_receiver_expr_chain" in extra:
+                built_extra["scala_receiver_chain"] = extra["scala_receiver_expr_chain"]
+            owners = _declared_type(index, built_extra, ctx)
             if owners:
                 return _members_outcome(
                     index, owners, name, "typed_receiver",
@@ -769,8 +890,6 @@ def _resolve_bare(
             # inherited member beats anything imported.
             chain_unknown = True
             break
-    if chain_unknown:
-        return None
     imports = index.imports.get(ctx.file, ())
     for imp in imports:
         if imp.wildcard or imp.given or imp.bound_name != name:
@@ -779,10 +898,17 @@ def _resolve_bare(
         owners = _objects(index.resolve_path(prefix, ctx.scopes)) if prefix else []
         if not owners:
             return None  # Imported from outside the repository.
-        return _members_outcome(
+        outcome = _members_outcome(
             index, owners, imp.path.rsplit(".", 1)[-1], "imported_member",
             ",".join(sorted(o.qn for o in owners)), argc,
         )
+        if outcome is not None and chain_unknown and not outcome.ambiguous:
+            # ``import Obj.{name}`` names the member, but an enclosing type has
+            # a parent outside the repository that could declare ``name`` too.
+            outcome.low = True
+        return outcome
+    if chain_unknown:
+        return None
     owners_by_import: dict[str, _Type] = {}
     for imp in imports:
         if not imp.wildcard or imp.given:
@@ -796,6 +922,29 @@ def _resolve_bare(
         index, list(owners_by_import.values()), name, "wildcard_member",
         ",".join(sorted(owners_by_import)), argc,
     )
+
+
+def _resolve_type_use(
+    index: _Index, name: str, form: object, ctx: _Context,
+) -> Optional[str]:
+    """The one type a bare ``Name`` (a type position, or ``Name.member``) denotes.
+
+    The name resolves by the scope order of the module docstring. A class and
+    its companion object are one answer: a type position means the class or
+    trait, ``Name.member`` means the object. Two declarations of the same
+    full name, or an imported name the repository does not declare, bind
+    nothing.
+    """
+    status, nodes = index.lookup(name, ctx)
+    if status != "found" or len({n.fqn or n.qn for n in nodes}) != 1:
+        return None
+    classes = _classes(nodes)
+    objects = _objects(nodes)
+    if len(classes) > 1 or len(objects) > 1:
+        return None
+    first, second = (objects, classes) if form == "member" else (classes, objects)
+    chosen = first or second
+    return chosen[0].qn if chosen else None
 
 
 def _resolve_import(index: _Index, imp: _Import, scopes: tuple[str, ...]) -> Optional[str]:
@@ -837,6 +986,7 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
         "calls_resolved": 0,
         "calls_ambiguous": 0,
         "calls_restored": 0,
+        "type_uses_resolved": 0,
     }
     if not files:
         return stats
@@ -889,7 +1039,17 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
         parser_direct = not owned and not is_reference and current in index.all_qns
         form = extra.get("scala_form")
         if parser_direct and form != "member":
-            continue
+            # The parser binds a bare name to the same-named ``def`` of the
+            # file, also the enclosing one. When that ``def`` cannot take this
+            # many arguments the call means another overload: read it here.
+            argc = extra.get("scala_argc")
+            bounds = index.arity.get(current)
+            if not (
+                form == "bare" and not extra.get("scala_shadowed")
+                and isinstance(argc, int) and bounds is not None
+                and not bounds[0] <= argc <= bounds[1]
+            ):
+                continue
         ctx_key = (row["file_path"], row["line"], row["source_qualified"])
         ctx = contexts.get(ctx_key)
         if ctx is None:
@@ -942,6 +1102,53 @@ def resolve_scala_calls(store: GraphStore) -> dict[str, int]:
                 target, json.dumps(mirror_extra, sort_keys=True), current,
                 row["source_qualified"], row["file_path"], row["line"], row["extra"],
             ))
+
+    # Bare type names the parser could not place in the file (``use_form``):
+    # one edge per file and name, from the File node.
+    use_rows = conn.execute(
+        "SELECT e.id, e.target_qualified, e.file_path, e.line, e.extra "
+        "FROM edges e JOIN nodes f ON f.kind = 'File' AND f.file_path = e.file_path "
+        "AND f.language = 'scala' WHERE e.kind = 'REFERENCES' "
+        "AND e.extra LIKE '%\"use_form\"%' ORDER BY e.id",
+    ).fetchall()
+    for row in use_rows:
+        extra = _extra(row["extra"])
+        if "scala_form" in extra:
+            continue
+        current = row["target_qualified"]
+        owned = extra.get("scala_resolved") == _TYPE_USE_RULE
+        raw_name = extra.get("scala_name") if owned else current
+        if not isinstance(raw_name, str) or not raw_name.isidentifier():
+            continue  # The parser placed it in this file already.
+        target = None
+        if not extra.get("scala_local_name"):
+            ctx_key = (row["file_path"], row["line"], row["file_path"])
+            ctx = contexts.get(ctx_key)
+            if ctx is None:
+                ctx = index.context_for(*ctx_key)
+                contexts[ctx_key] = ctx
+            if not ctx.unknown_enclosing:
+                target = _resolve_type_use(index, raw_name, extra.get("use_form"), ctx)
+        desired_extra = {
+            k: v for k, v in extra.items()
+            if k not in _RESOLVED_KEYS and k != "scala_name"
+        }
+        if owned or target is not None:
+            # A class and its companion share a name in one file: the store
+            # lists both, and the rule above has now chosen (or let go).
+            for key in _COLLISION_KEYS:
+                desired_extra.pop(key, None)
+        if target is not None:
+            desired_extra["scala_name"] = raw_name
+            desired_extra["scala_resolved"] = _TYPE_USE_RULE
+            stats["type_uses_resolved"] += 1
+        else:
+            target = raw_name
+        if target == current and desired_extra == extra:
+            continue
+        call_updates.append((
+            target, json.dumps(desired_extra, sort_keys=True), row["id"],
+        ))
 
     if updates or call_updates:
         store._begin_immediate()

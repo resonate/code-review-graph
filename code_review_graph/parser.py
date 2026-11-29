@@ -5090,6 +5090,7 @@ class CodeParser:
             and not e.extra.get("scala_value_reference")
         }
         bare_type_names: set[str] = set()
+        scala_local_names: Optional[frozenset[str]] = None
         for name, line, form in candidates:
             if name in self._VALUE_REF_SKIP_NAMES or len(name) <= 1 or name.isupper():
                 continue
@@ -5122,13 +5123,21 @@ class CodeParser:
                 # says. The dead-code check accepts it for a class that is
                 # unique, or whose file this one imports.
                 bare_type_names.add(name)
+                bare_extra: dict = {"use_form": form}
+                if language == "scala":
+                    if scala_local_names is None:
+                        scala_local_names = _scala_parse.local_capitalised_names(root)
+                    if name in scala_local_names:
+                        # A type parameter, alias or value of this file: the
+                        # Scala resolver must not read it as a class elsewhere.
+                        bare_extra["scala_local_name"] = True
                 edges.append(EdgeInfo(
                     kind="REFERENCES",
                     source=file_path,
                     target=name,
                     file_path=file_path,
                     line=line,
-                    extra={"use_form": form},
+                    extra=bare_extra,
                 ))
             for target in targets:
                 if (target, line) in seen:
