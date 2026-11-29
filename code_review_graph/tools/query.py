@@ -392,7 +392,7 @@ _MAX_TEST_CALLER_TARGETS = 200
 def _test_file_callers(
     store: GraphStore, root: Path, node: GraphNode | None, qn: str, seen: set[str],
 ) -> list[tuple[GraphNode, list[GraphEdge]]]:
-    """Callers of *qn* that live in a test file and are not in *seen*, with their call sites.
+    """Test files that call *qn* outside any function, not in *seen*, with their call sites.
 
     Only ``CALLS`` edges bound to the node count (a bare name proves nothing). A class or
     file target also answers for the functions it holds. A caller that is itself one of the
@@ -430,7 +430,10 @@ def _test_file_callers(
     rows: list[tuple[GraphNode, list[GraphEdge]]] = []
     for source, sites in by_caller.items():
         caller = store.get_node(source)
-        if caller is None or not is_test_file(caller.file_path, root):
+        # Only the file itself: a call written at file level, or in a suite body the
+        # parser gives no node of its own. A helper function of a test file is not a
+        # test; the tests that call it are found through it already.
+        if caller is None or caller.kind != "File" or not is_test_file(caller.file_path, root):
             continue
         sites.sort(key=lambda e: (e.file_path, e.line))
         rows.append((caller, sites))
@@ -1437,7 +1440,6 @@ def _query_route(
     return response
 
 
-@scoped
 def _workflow_targets(abs_files: list[str], root: Path) -> dict[str, str]:
     """Changed GitHub Actions workflow and action files -> the ``uses:`` path that names each."""
     targets: dict[str, str] = {}
@@ -1543,6 +1545,7 @@ def _attach_impact_units(
         )[:300]
 
 
+@scoped
 def get_impact_radius(
     changed_files: list[str] | None = None,
     max_depth: int = 2,
@@ -1595,6 +1598,13 @@ def get_impact_radius(
         that calls or references the changed code directly also carries the
         ``call_site`` it does so at, and ``unresolved_call_sites`` counts the
         call sites that name a changed symbol but were never bound to it.
+        ``terraform_module_units`` is present when a changed ``.tf`` file's module
+        folder is used through another of its files: the users of that file are in
+        the radius (``reached_through`` on their nodes). ``workflow_users`` is
+        present when a changed file is a GitHub Actions workflow or action: the
+        ``uses:`` references to it in this repo (also in the radius) and, when the
+        repo is registered, their count in the other registered repos, which also
+        raises ``risk``.
     """
     if max_results is not None and (isinstance(max_results, bool) or max_results < 1):
         raise ValueError("max_results must be an integer greater than or equal to 1")
@@ -2878,9 +2888,9 @@ def query_graph(
                 add_result(result)
                 seen.add(test_qn)
             # A test does not have to be a Test node: a Scala suite body, a spec
-            # written at file level and a test script are File or helper nodes in a
-            # test file. A bound call from one is a test of the target, named with
-            # its call site and labelled, since the graph did not parse it as a test.
+            # written at file level and a test script are the File node of a test
+            # file. A bound call from one is a test of the target, named with its
+            # call site and labelled, since the graph did not parse it as a test.
             for caller, sites in _test_file_callers(store, root, node, qn, seen):
                 result = node_to_dict(caller)
                 result["indirect"] = False
