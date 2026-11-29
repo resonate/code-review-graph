@@ -1078,6 +1078,17 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
     return removed
 
 
+
+def _identity_return_type(language: Optional[str], return_type: Optional[str]) -> Optional[str]:
+    """The return type as it counts towards a definition's ``:S`` identity.
+
+    Java overloads differ by their parameters, never by the return type alone,
+    so the type adds nothing there. Leaving it out keeps the identity of every
+    overloaded Java method what it was before Java return types were stored
+    (round 16), so an identity cited earlier still names the same method.
+    """
+    return None if language == "java" else return_type
+
 class GraphStore:
     """SQLite-backed code knowledge graph."""
 
@@ -1376,7 +1387,7 @@ class GraphStore:
             node.parent_name,
             node.language,
             node.params,
-            node.return_type,
+            _identity_return_type(node.language, node.return_type),
             node.modifiers,
             node.is_test,
         )
@@ -1390,7 +1401,7 @@ class GraphStore:
             row["parent_name"],
             row["language"] or "",
             row["params"],
-            row["return_type"],
+            _identity_return_type(row["language"], row["return_type"]),
             row["modifiers"],
             bool(row["is_test"]),
         )
