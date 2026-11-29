@@ -661,7 +661,10 @@ class Plain:
             encoding="utf-8",
         )
 
-        _, edges = self.parser.parse_file(source)
+        # A parser with no repository root walks up past ``tmp_path`` and would bind
+        # ``import b`` to any ``b.py`` that sits in the system temp folder. Rooting it
+        # at ``tmp_path`` keeps the lookup inside this test's own files.
+        _, edges = CodeParser(tmp_path).parse_file(source)
 
         import_targets = {e.target for e in edges if e.kind == "IMPORTS_FROM"}
         assert import_targets == {"a.b", "b", "x", "y"}
