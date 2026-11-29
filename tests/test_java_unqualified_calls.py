@@ -156,12 +156,17 @@ def test_the_nearest_class_that_declares_the_method_wins(tmp_path):
 
 
 def test_overloaded_ancestor_method_is_ambiguous_not_bound(tmp_path):
+    """Two overloads with the same arity: only argument types could choose.
+
+    Overloads of different arity are chosen by the call's argument count; see
+    ``test_java_super_and_overload_calls.py`` (round 12).
+    """
     store = _build(tmp_path, {
         "src/base/Base.java": (
             "package base;\n\n"
             "public abstract class Base {\n"
             "    protected void send(String a) {}\n"
-            "    protected void send(String a, int b) {}\n"
+            "    protected void send(int a) {}\n"
             "}\n"
         ),
         "src/web/Leaf.java": (

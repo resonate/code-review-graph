@@ -41,6 +41,7 @@ from . import (
     py_http_clients,
 )
 from . import dead_code_evidence as _dead_code_evidence
+from . import java_calls as _java_calls
 from . import scala_parse as _scala_parse
 from .aws_sdk_calls import aws_sdk_edges
 from .config_keys import (
@@ -19787,6 +19788,8 @@ class CodeParser:
                     call_extra["receiver_form"] = "expression"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
+                if language == "java" and child.type == "method_invocation":
+                    call_extra.update(_java_calls.call_extra(child, receiver))
 
             if language == "scala":
                 call_extra.update(_scala_parse.call_extra(child, call_name))
@@ -21228,6 +21231,10 @@ class CodeParser:
             # ``this.ping()``: the object's own class, or the ancestor that
             # declares ``ping``.
             receiver_name = "this"
+        elif method_name and children[0].type == "super" and children[1].type == ".":
+            # ``super.ping()``: the nearest ancestor that declares ``ping``,
+            # never the calling class itself.
+            receiver_name = "super"
 
         return method_name, receiver_name
 
