@@ -74,6 +74,11 @@ from .migrations import (
     run_migrations,
     target_resolution_expr,
 )
+from .python_resolver import (
+    PYTHON_SCOPED_BINDING_KEY,
+    python_module_attribute_target,
+    python_related_directory_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -4312,6 +4317,19 @@ class GraphStore:
             "source_qualified" if endpoint == "target_qualified" else "target_qualified"
         )
 
+        # Python member calls with no usable receiver evidence (round 16).
+        python_scoped = kind == "CALLS" and endpoint == "target_qualified"
+        repo_root = self.get_repo_root() if python_scoped else None
+        test_file_cache: dict[str, bool] = {}
+
+        def is_python_test(path: str) -> bool:
+            from .parser import is_test_file
+
+            known = test_file_cache.get(path)
+            if known is None:
+                known = test_file_cache[path] = is_test_file(path, repo_root)
+            return known
+
         resolved = 0
         # Collect every mutation, then apply them in one transaction at the
         # end of the loop (see below).
@@ -4327,6 +4345,7 @@ class GraphStore:
                     continue
                 edge_extra = {}
                 receiver_constant = False
+                named_candidates = []
             else:
                 try:
                     edge_extra = json.loads(raw_extra)
@@ -4356,6 +4375,7 @@ class GraphStore:
                     candidates = [
                         candidate for candidate in candidates if candidate[0] in ruby_nodes
                     ]
+                named_candidates = candidates
                 if "receiver_binding" in edge_extra:
                     candidates = self._receiver_backed_candidates(
                         candidates, edge_extra, parent_lookup,
@@ -4363,6 +4383,31 @@ class GraphStore:
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
+            scoped_target: Optional[str] = None
+            scoped_rule = ""
+            if (
+                python_scoped
+                and not candidates
+                and named_candidates
+                and context_file.endswith(".py")
+            ):
+                # The file does not say what the receiver is, or says it is a
+                # symbol no class answers to (round 16).
+                scoped_target = python_module_attribute_target(
+                    bare_name, edge_extra, context_file, named_candidates,
+                    parent_lookup, language_lookup,
+                    import_targets.get(context_file, set()),
+                    raw_imports.get(context_file, {}),
+                )
+                scoped_rule = "module_attribute"
+                if scoped_target is None:
+                    scoped_target = python_related_directory_target(
+                        bare_name, edge_extra, context_file, caller,
+                        named_candidates, parent_lookup, language_lookup,
+                        import_targets.get(context_file, set()),
+                        repo_root, is_python_test,
+                    )
+                    scoped_rule = "related_directory"
             caller_language = language_lookup.get(caller, "")
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
@@ -4457,6 +4502,8 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+                if scoped_target is not None:
+                    supported = [scoped_target]
             if (
                 kind == "CALLS"
                 and endpoint == "target_qualified"
@@ -4500,6 +4547,10 @@ class GraphStore:
                 desired_extra[OVERLOAD_BY_ARITY_KEY] = True
             else:
                 desired_extra.pop(OVERLOAD_BY_ARITY_KEY, None)
+            if scoped_target is not None and supported == [scoped_target]:
+                desired_extra[PYTHON_SCOPED_BINDING_KEY] = scoped_rule
+            else:
+                desired_extra.pop(PYTHON_SCOPED_BINDING_KEY, None)
             if inherited_through and len(supported) == 1:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:
