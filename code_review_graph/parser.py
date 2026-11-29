@@ -119,6 +119,8 @@ from .method_references import (
 )
 from .module_constants import python_resource_constants, python_url_constants
 from .npm_alias_resolver import NpmAliasResolver
+from .object_literal_members import pair_member as literal_pair_member
+from .object_literal_members import this_method_references as literal_this_references
 from .terragrunt_static import DYNAMIC_REASONS, TerragruntEvaluator
 
 try:
@@ -4647,6 +4649,16 @@ class CodeParser:
         edges = keep_declared_method_refs(
             nodes, edges, self._node_qualified, tree.root_node, language,
         )
+        if ember_enabled:
+            edges.extend(literal_this_references(
+                tree.root_node, file_path_str, nodes,
+                lambda source_q, target_q, line: EdgeInfo(
+                    kind="REFERENCES", source=source_q, target=target_q,
+                    file_path=file_path_str, line=line,
+                    extra={METHOD_VALUE_KEY: True},
+                ),
+                lambda name: self._qualify(name, file_path_str, None),
+            ))
 
         # Resolve bare call targets to qualified names using same-file definitions
         edges = self._resolve_call_targets(nodes, edges, file_path_str)
@@ -13861,6 +13873,20 @@ class CodeParser:
             ):
                 continue
 
+            # --- Ember ``Foo.extend({ key: function () {} })`` members ---
+            if (
+                node_type == "pair"
+                and language in ("javascript", "typescript", "tsx")
+                and import_map is not None
+                and import_map.get(ember_extract.EMBER_EVIDENCE_KEY)
+                and self._extract_js_literal_member(
+                    child, source, language, file_path, nodes, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names, _depth,
+                )
+            ):
+                continue
+
             # --- JS/TS member-assigned functions (app.handle = function () {}) ---
             if (
                 language in ("javascript", "typescript", "tsx")
@@ -17058,6 +17084,60 @@ class CodeParser:
             func_node, source, language, file_path, nodes, edges,
             enclosing_class=enclosing_class,
             enclosing_func=prop_name,
+            import_map=import_map,
+            defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
+
+    def _extract_js_literal_member(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """``key: function () {}`` in an Ember ``extend`` / ``create`` / ``reopen`` literal.
+
+        Same node shape as a shorthand method of that literal (no parent, CONTAINS
+        from the file). Rules: :mod:`object_literal_members` (round 14).
+        """
+        if enclosing_class or enclosing_func:
+            return False
+        member = literal_pair_member(child)
+        if member is None:
+            return False
+        name, func_node = member
+        is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
+        nodes.append(NodeInfo(
+            kind="Test" if is_test else "Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=None,
+            params=self._get_params(func_node, language, source),
+            is_test=is_test,
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=file_path,
+            target=self._qualify(name, file_path, None),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        self._extract_from_tree(
+            func_node, source, language, file_path, nodes, edges,
+            enclosing_class=None,
+            enclosing_func=name,
             import_map=import_map,
             defined_names=defined_names,
             _depth=_depth + 1,
