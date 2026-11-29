@@ -108,6 +108,13 @@ from .messaging_edges import (
     emit_messaging_edges,
     trigger_edge,
 )
+from .method_references import (
+    EXTRA_KEY as METHOD_VALUE_KEY,
+)
+from .method_references import (
+    keep_declared_method_refs,
+    method_value_names,
+)
 from .module_constants import python_resource_constants, python_url_constants
 from .npm_alias_resolver import NpmAliasResolver
 from .terragrunt_static import DYNAMIC_REASONS, TerragruntEvaluator
@@ -4632,6 +4639,10 @@ class CodeParser:
                 edges, python_receiver_evidence,
             )
             edges.extend(python_property_read_edges)
+
+        edges = keep_declared_method_refs(
+            nodes, edges, self._node_qualified, tree.root_node, language,
+        )
 
         # Resolve bare call targets to qualified names using same-file definitions
         edges = self._resolve_call_targets(nodes, edges, file_path_str)
@@ -21439,6 +21450,19 @@ class CodeParser:
             caller = self._qualify(enclosing_func, file_path, enclosing_class)
         else:
             caller = file_path
+
+        # --- ``self.run`` / ``this.onClick`` / ``this::process`` passed as a value ---
+        for method_name, method_line in method_value_names(
+            child, node_type, language, enclosing_class,
+        ):
+            edges.append(EdgeInfo(
+                kind="REFERENCES",
+                source=caller,
+                target=self._qualify(method_name, file_path, enclosing_class),
+                file_path=file_path,
+                line=method_line,
+                extra={METHOD_VALUE_KEY: True},
+            ))
 
         # --- JS/TS/Python: object literal pair values  { key: fnRef } ---
         if node_type in self._PAIR_TYPES:
