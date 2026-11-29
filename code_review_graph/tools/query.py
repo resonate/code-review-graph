@@ -55,6 +55,7 @@ from ..impact_units import (
     WORKFLOW_USERS_KEY,
     extend_with_module_units,
     extend_with_workflow_users,
+    module_link_files,
     module_unit_sentence,
     uses_path_of,
     workflow_users_in_registry,
@@ -1625,6 +1626,57 @@ def _attach_impact_units(
         )[:300]
 
 
+def impact_unit_fields(
+    store: GraphStore, root: Path, abs_files: list[str], max_depth: int = 2,
+) -> tuple[dict[str, Any], str]:
+    """What ``get_impact_radius_tool`` adds for *abs_files* beyond the edge traversal.
+
+    For the tools that report a change without running that traversal
+    (``pr_blast_radius_tool``, ``detect_changes_tool``): a changed ``.tf`` file of a module
+    folder that is used through another of its files, and a changed GitHub Actions workflow
+    or action, have dependents their own walk never reaches. Returns the reply fields
+    (``terraform_module_units``, ``workflow_users``, and ``impact_risk``: the ``risk`` band
+    ``get_impact_radius_tool`` gives the same files at this depth) and the summary lines
+    that go with them; ``({}, "")`` when no changed file is of either kind, in which case
+    nothing is traversed.
+    """
+    workflow_targets = _workflow_targets(abs_files, root)
+    try:
+        module_links = module_link_files(store, abs_files)
+    except sqlite3.Error:
+        logger.debug("Could not read Terraform module folders", exc_info=True)
+        module_links = {}
+    if not workflow_targets and not module_links:
+        return {}, ""
+    found = store.get_impact_radius(abs_files, max_depth=max_depth, max_nodes=MAX_IMPACT_NODES)
+    found = extend_with_module_units(
+        store, found, abs_files, max_depth, MAX_IMPACT_NODES, RESOLUTION_ALL,
+    )
+    if workflow_targets:
+        found = extend_with_workflow_users(
+            store, found, workflow_targets, {root.name}, MAX_IMPACT_NODES,
+        )
+    workflow_users = _workflow_users(root, workflow_targets, found)
+    fields: dict[str, Any] = {"summary": ""}
+    _attach_impact_units(fields, found, root, workflow_users)
+    del fields["summary"]
+    if not fields:
+        return {}, ""
+    lines: list[str] = []
+    units = fields.get(MODULE_UNITS_KEY)
+    if units:
+        lines.append(
+            f"  - Terraform module users: {sum(u['dependents_added'] for u in units)} node(s) "
+            f"in {sum(u['files_added'] for u in units)} file(s) depend on the module folder "
+            "of a changed file through another file of that folder (terraform_module_units)"
+        )
+    note = (workflow_users or {}).get("note")
+    if note:
+        lines.append("  - Workflow users: " + note)
+    fields["impact_risk"] = _impact_risk(abs_files, found["total_impacted"], workflow_users)
+    return fields, "\n".join(lines)
+
+
 @scoped
 def get_impact_radius(
     changed_files: list[str] | None = None,
@@ -1853,11 +1905,7 @@ def get_impact_radius(
             # The file projection used to drop the two facts a reader acts on first:
             # the risk band and how many nodes the change itself touches.
             compact_total = result["total_impacted"]
-            compact_response["risk"] = (
-                "unknown" if not abs_files else
-                "high" if compact_total > 20 else
-                "medium" if compact_total > 5 else "low"
-            )
+            compact_response["risk"] = _impact_risk(abs_files, compact_total, workflow_users)
             compact_response["changed_node_count"] = len(result["changed_nodes"])
             if not result["impacted_nodes"]:
                 language = next(
