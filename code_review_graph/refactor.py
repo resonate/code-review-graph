@@ -1958,6 +1958,15 @@ _EMBER_TOOLING_PATH = re.compile(
 )
 _EMBER_ROUTE_PATH = re.compile(r"^app/routes/(.+)\.(?:js|ts)$")
 _ROUTE_IMPLICIT = {"application", "index", "loading", "error"}
+#: Hooks and events Ember calls on a route (round 15). A route file that ``app/router.js``
+#: does not name is an abstract base other routes extend, so the file stays visible, but
+#: these members of it are still run by the framework.
+_EMBER_ROUTE_HOOKS = frozenset({
+    "model", "beforeModel", "afterModel", "setupController", "resetController",
+    "redirect", "activate", "deactivate", "renderTemplate", "serialize", "queryParams",
+    "init", "willDestroy", "willTransition", "didTransition", "error", "loading",
+    "buildRouteInfoMetadata", "resolvedModelFor",
+})
 _ANTLR_HEADER = re.compile(r"Generated from\b.*\bby ANTLR\b|ANTLR.*Generated from\b", re.I)
 
 
@@ -1998,7 +2007,7 @@ def _make_ember_checker(root: Optional[Union[str, Path]]):
     left to the normal checks so a truly dead route stays visible.
     """
     if root is None or not (Path(root) / "ember-cli-build.js").is_file():
-        return lambda file_path, kind: False
+        return lambda file_path, kind, name=None: False
     router: list[Optional[str]] = []
 
     def route_declared(name: str) -> bool:
@@ -2010,9 +2019,18 @@ def _make_ember_checker(root: Optional[Union[str, Path]]):
         segment = name.rsplit("/", 1)[-1]
         if segment in _ROUTE_IMPLICIT or segment.endswith(("-loading", "-error")):
             return True
-        return re.search(rf"(?<![\w-]){re.escape(segment)}(?![\w-])", src) is not None
+        if re.search(rf"(?<![\w-]){re.escape(segment)}(?![\w-])", src) is not None:
+            return True
+        # ``res-gpt.js`` is the route written ``this.route('resGPT')``.
+        flat = segment.replace("-", "").lower()
+        return any(
+            m.group(1).replace("-", "").lower() == flat
+            for m in re.finditer(r"""route\(\s*['"]([\w-]+)['"]""", src)
+        )
 
-    def is_ember_wired(file_path: str, language: Optional[str]) -> bool:
+    def is_ember_wired(
+        file_path: str, language: Optional[str], name: Optional[str] = None,
+    ) -> bool:
         if language not in ("javascript", "typescript"):
             return False
         rel = _repo_relative(file_path, root)
@@ -2023,7 +2041,11 @@ def _make_ember_checker(root: Optional[Union[str, Path]]):
         if not _EMBER_CONVENTION_PATH.match(rel):
             return False
         m = _EMBER_ROUTE_PATH.match(rel)
-        return route_declared(m.group(1)) if m else True
+        if not m:
+            return True
+        if route_declared(m.group(1)):
+            return True
+        return name in _EMBER_ROUTE_HOOKS
 
     return is_ember_wired
 
@@ -2552,7 +2574,7 @@ def find_dead_code(
     # Per-file checks are pure in the path, and a file holds many candidates.
     test_file_memo: dict[str, bool] = {}
     generated_memo: dict[str, bool] = {}
-    ember_memo: dict[tuple[str, Optional[str]], bool] = {}
+    ember_memo: dict[tuple[str, Optional[str], Optional[str]], bool] = {}
     # Written call targets already folded into ``member_call_names``.
     folded_targets: set[str] = set()
 
@@ -2895,10 +2917,12 @@ def find_dead_code(
             continue
 
         # Generated parser code (ANTLR) and Ember convention-resolved files.
-        ember_key = (node.file_path, node.language)
+        ember_key = (node.file_path, node.language, node.name)
         ember_hit = ember_memo.get(ember_key)
         if ember_hit is None:
-            ember_hit = ember_memo[ember_key] = bool(ember_wired(node.file_path, node.language))
+            ember_hit = ember_memo[ember_key] = bool(
+                ember_wired(node.file_path, node.language, node.name)
+            )
         if _is_antlr_generated(node.file_path, antlr_cache) or ember_hit:
             continue
 
