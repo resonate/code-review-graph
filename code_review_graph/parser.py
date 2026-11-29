@@ -2097,6 +2097,15 @@ _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
 _JAVA_WILDCARD_PACKAGES_KEY = "__crg_java_wildcard_packages__"
 #: ``Outer.Inner`` written as a type: capitalised segments only, no package.
 _JAVA_NESTED_TYPE = re.compile(r"[A-Z][\w$]*(?:\.[A-Z][\w$]*)+")
+#: Receiver slot of the typed-call evidence for a Java call whose receiver is an
+#: expression that states its type (``new X()``, a cast), not a name.
+_JAVA_EXPRESSION_RECEIVER = "\0expression"
+#: Methods every class, enum or record has without declaring them; a bare call
+#: of one is never answered by a static import.
+_JAVA_IMPLICIT_MEMBERS = frozenset({
+    "getClass", "hashCode", "equals", "toString", "clone", "notify", "notifyAll",
+    "wait", "finalize", "values", "valueOf", "name", "ordinal", "compareTo",
+})
 _SPRING_REQUEST_PREFIX_KEY = "__crg_spring_request_prefix__:"
 # Spring Cloud OpenFeign declares an HTTP client as an annotated interface.
 # Its request mappings describe calls the service makes, not routes it serves.
@@ -9189,6 +9198,9 @@ class CodeParser:
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
+        # Java calls with no named receiver, per (line, method): evidence for
+        # ``new X().m()`` is kept only where it can mean one call (round 16).
+        unnamed_calls: dict[tuple[int, str], int] = {}
 
         def type_parameters() -> set[str]:
             """Every generic parameter name declared in the file, read once."""
@@ -9253,6 +9265,25 @@ class CodeParser:
                     walk(child, scoped, class_fields, depth + 1)
                 return
 
+            if language == "java" and node.type == "enhanced_for_statement":
+                # ``for (Pet pet : pets)``: the variable is typed in the body
+                # only, and hides an outer name there whatever its type.
+                loop_name = node.child_by_field_name("name")
+                body = node.child_by_field_name("body")
+                in_body = dict(bindings)
+                if loop_name is not None:
+                    in_body.pop(loop_name.text.decode("utf-8", errors="replace"), None)
+                    if node.child_by_field_name("dimensions") is None:
+                        self._store_java_typed_binding(
+                            in_body, loop_name, node.child_by_field_name("type"),
+                        )
+                for child in node.children:
+                    walk(
+                        child, in_body if child == body else bindings,
+                        class_fields, depth + 1,
+                    )
+                return
+
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
                 self._php_assigned_variables(node)
@@ -9280,6 +9311,31 @@ class CodeParser:
                 receiver, method = self._get_member_call_receiver_method(
                     node, language,
                 )
+                if language == "java" and method and not receiver:
+                    line_key = (node.start_point[0] + 1, method)
+                    # A call another call is made on carries where its name
+                    # starts, which tells it from its neighbours on the line.
+                    link = _java_calls.chain_extra(node).get(_java_calls.CHAIN_LINK_KEY)
+                    if link is None:
+                        unnamed_calls[line_key] = unnamed_calls.get(line_key, 0) + 1
+                    stated = self._java_stated_receiver_type(node)
+                    if stated:
+                        target = self._resolve_typed_method_target(
+                            stated, method, file_path, language, import_map,
+                            defined_names,
+                        )
+                        slot = _JAVA_EXPRESSION_RECEIVER + (
+                            "" if link is None else f"@{link}"
+                        )
+                        key = (line_key[0], slot, method)
+                        if target:
+                            targets[key] = (target, stated, "typed_receiver")
+                        else:
+                            base_type = self._base_type_name(stated)
+                            if base_type and base_type not in type_parameters():
+                                targets[key] = (
+                                    None, base_type, "typed_receiver_unresolved",
+                                )
                 if receiver and method:
                     # ``this.field`` is the field even where a parameter or a
                     # local of that name hides it.
@@ -9358,6 +9414,9 @@ class CodeParser:
                                 and base_type != "var"
                                 and base_type not in type_parameters()
                             ):
+                                # A container name the file cannot place
+                                # (``java.util.List``) fails ``_base_type_name``
+                                # here, as it did before Java kept such names.
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
@@ -9366,7 +9425,44 @@ class CodeParser:
                 walk(child, bindings, class_fields, depth + 1)
 
         walk(root, {}, {})
+        for (line, method), count in unnamed_calls.items():
+            if count > 1:
+                targets.pop((line, _JAVA_EXPRESSION_RECEIVER, method), None)
         return targets
+
+    def _java_stated_receiver_type(self, call_node) -> Optional[str]:
+        """The type a Java call's receiver expression states outright, if any.
+
+        ``new Cart().total()`` is called on a ``Cart`` and ``((Cart) x).total()``
+        on what the cast names. An anonymous class body may declare the method
+        itself, and an inner-class creation (``outer.new Inner()``) names a type
+        this file cannot place, so both give None.
+        """
+        if call_node.type != "method_invocation":
+            return None
+        receiver = call_node.child_by_field_name("object")
+        while (
+            receiver is not None
+            and receiver.type == "parenthesized_expression"
+            and len(receiver.named_children) == 1
+        ):
+            receiver = receiver.named_children[0]
+        if receiver is None:
+            return None
+        if receiver.type == "object_creation_expression":
+            if receiver.child_by_field_name("object") is not None or any(
+                child.type == "class_body" for child in receiver.children
+            ):
+                return None
+        elif receiver.type != "cast_expression":
+            return None
+        type_node = receiver.child_by_field_name("type")
+        if type_node is None:
+            return None
+        stated: dict[str, str] = {}
+        # The type node stands in for the name: only its text is the key.
+        self._store_java_typed_binding(stated, type_node, type_node)
+        return next(iter(stated.values()), None)
 
     def _collect_class_typed_fields(
         self,
@@ -9627,6 +9723,7 @@ class CodeParser:
     @classmethod
     def _store_typed_binding(
         cls, result: dict[str, str], name_node, type_node, *, csharp: bool = False,
+        java: bool = False,
     ) -> None:
         if name_node is None:
             return
@@ -9639,7 +9736,7 @@ class CodeParser:
             return
         name = name_node.text.decode("utf-8", errors="replace")
         type_name = cls._base_type_name(
-            type_node.text.decode("utf-8", errors="replace"),
+            type_node.text.decode("utf-8", errors="replace"), keep_containers=java,
         )
         if name and type_name:
             result[name] = type_name
@@ -9650,8 +9747,11 @@ class CodeParser:
 
         ``com.acme.other.Cart`` is not the ``Cart`` in this file's package, so
         cutting it to ``Cart`` would let the package fallback pick the wrong one.
+        A repository may declare its own ``Tuple``, ``Union`` or ``Collection``,
+        so the names Python's typing module gives containers are kept here; the
+        call site drops one the file cannot place (round 16).
         """
-        cls._store_typed_binding(result, name_node, type_node)
+        cls._store_typed_binding(result, name_node, type_node, java=True)
         if name_node is None or type_node is None:
             return
         name = name_node.text.decode("utf-8", errors="replace")
@@ -9677,8 +9777,14 @@ class CodeParser:
             result[name] = nested.group(0)
 
     @classmethod
-    def _base_type_name(cls, annotation: str) -> Optional[str]:
-        """Return the receiver class from a generic/nullable annotation."""
+    def _base_type_name(
+        cls, annotation: str, *, keep_containers: bool = False,
+    ) -> Optional[str]:
+        """Return the receiver class from a generic/nullable annotation.
+
+        ``keep_containers`` keeps ``List``, ``Tuple`` and the other container
+        names, for a language where a repository class may carry one.
+        """
         current = annotation.strip()
         for _ in range(4):
             match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
@@ -9697,7 +9803,7 @@ class CodeParser:
                     return None
                 current = current[min(openings) + 1:].lstrip()
                 continue
-            if outer in cls._NON_RECEIVER_TYPE_NAMES:
+            if outer in cls._NON_RECEIVER_TYPE_NAMES and not keep_containers:
                 return None
             if outer in (
                 "None", "bool", "boolean", "float", "int", "number", "str",
@@ -9745,7 +9851,7 @@ class CodeParser:
             outer = self._java_class_symbol(head, file_path, import_map, defined_names)
             return f"{outer}.{chain}.{method}" if outer else None
 
-        base_type = self._base_type_name(type_name)
+        base_type = self._base_type_name(type_name, keep_containers=language == "java")
         if not base_type:
             return None
         if base_type in import_map:
@@ -9785,8 +9891,17 @@ class CodeParser:
         class hides a static import of the same name). A constant needs no edge
         of its own. Imports that resolve to no file in the repository (JDK,
         libraries) are left as they are.
+
+        ``import static pkg.Cls.*;`` names no member, so one file cannot know
+        whether ``Cls`` declares ``NAME``. A bare call that no method of this
+        file answers records the repository classes imported that way under
+        ``static_import_scope``; the graph binds it when exactly one of them
+        has the method and nothing the calling class inherits hides it
+        (round 16). A call inside an anonymous class body, whose parent the
+        graph has no node for, records nothing.
         """
         members: dict[str, str] = {}
+        wildcard_classes: list[str] = []
         seen_classes: set[str] = set()
         for child in root.children:
             if child.type != "import_declaration":
@@ -9818,9 +9933,13 @@ class CodeParser:
                 ))
             if member != "*":
                 members.setdefault(member, symbol)
-        if not members:
+            elif symbol not in wildcard_classes:
+                wildcard_classes.append(symbol)
+        if not members and not wildcard_classes:
             return
         declared = {n.name for n in nodes if n.kind in ("Function", "Test")}
+        if wildcard_classes:
+            anonymous, plain_calls = self._java_static_import_scan(root)
         for edge in edges:
             if (
                 edge.kind == "CALLS"
@@ -9830,6 +9949,54 @@ class CodeParser:
             ):
                 edge.extra = {**edge.extra, "static_import": True}
                 edge.target = f"{members[edge.target]}.{edge.target}"
+            elif (
+                wildcard_classes
+                and edge.kind == "CALLS"
+                and edge.target.isidentifier()
+                and edge.target[:1].islower()
+                and edge.target not in declared
+                and edge.target not in _JAVA_IMPLICIT_MEMBERS
+                and "argc" in edge.extra
+                and not any(key in edge.extra for key in (
+                    "receiver", "receiver_form", "receiver_type", "call_syntax",
+                    _java_calls.CHAIN_RECEIVER_KEY,
+                ))
+                and (edge.line, edge.target) in plain_calls
+                and not any(first <= edge.line <= last for first, last in anonymous)
+            ):
+                edge.extra = {
+                    **edge.extra, _java_calls.STATIC_SCOPE_KEY: list(wildcard_classes),
+                }
+
+    @staticmethod
+    def _java_static_import_scan(root) -> tuple[list[tuple[int, int]], set[tuple[int, str]]]:
+        """What a wildcard static import needs to know about a file's calls.
+
+        The line spans of anonymous class and enum-constant bodies, and the
+        ``(line, name)`` of every call written with no receiver at all, less
+        those a call with a receiver shares: an edge keeps only its line and
+        name, so ``new X().run()`` beside ``run()`` leaves both unclaimed.
+        """
+        spans: list[tuple[int, int]] = []
+        plain: set[tuple[int, str]] = set()
+        received: set[tuple[int, str]] = set()
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "class_body" and node.parent is not None and node.parent.type in (
+                "object_creation_expression", "enum_constant",
+            ):
+                spans.append((node.start_point[0] + 1, node.end_point[0] + 1))
+            elif node.type == "method_invocation":
+                name = node.child_by_field_name("name")
+                if name is not None:
+                    key = (node.start_point[0] + 1, name.text.decode("utf-8", "replace"))
+                    if node.child_by_field_name("object") is None:
+                        plain.add(key)
+                    else:
+                        received.add(key)
+            stack.extend(node.children)
+        return spans, plain - received
 
     def _java_class_symbol(
         self,
@@ -9883,6 +10050,14 @@ class CodeParser:
                 targets.get((position, receiver or "", method))
                 if receiver or language == "csharp" else None
             )
+            if (
+                language == "java" and not receiver and edge.kind == "CALLS"
+                and "argc" in edge.extra
+            ):
+                # ``new Cart().total()``: the receiver expression states its type.
+                link = edge.extra.get(_java_calls.CHAIN_LINK_KEY)
+                slot = _JAVA_EXPRESSION_RECEIVER + ("" if link is None else f"@{link}")
+                evidence = targets.get((position, slot, method))
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
                 extra = dict(edge.extra)
@@ -19161,7 +19336,11 @@ class CodeParser:
         for base in bases:
             inheritance_extra = {}
             if language == "java" and import_map is not None:
-                inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
+                # ``Base<Long>`` is the class ``Base``: the type arguments are no
+                # part of the name the imports are read by (round 16).
+                inheritance_extra["java_type"] = self._spring_java_type(
+                    base.split("<", 1)[0].strip(), import_map,
+                )
             edges.append(EdgeInfo(
                 kind="INHERITS",
                 source=self._qualify(
@@ -26476,6 +26655,17 @@ class CodeParser:
 
     def _get_return_type(self, node, language: str, source: bytes) -> Optional[str]:
         """Extract return type annotation if present."""
+        if language == "java":
+            # The declared type is a field, not a node type; ``void`` and a
+            # constructor return nothing a call chain can continue on.
+            declared = node.child_by_field_name("type")
+            if declared is None or declared.type == "void_type":
+                return None
+            dimensions = node.child_by_field_name("dimensions")
+            text = declared.text.decode("utf-8", errors="replace")
+            if dimensions is not None:
+                text += dimensions.text.decode("utf-8", errors="replace")
+            return text
         for child in node.children:
             if child.type in ("type", "return_type", "type_annotation", "return_type_definition"):
                 return child.text.decode("utf-8", errors="replace")
