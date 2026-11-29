@@ -290,6 +290,16 @@ def _run_scala_resolver(store: GraphStore) -> Optional[dict]:
         return None
 
 
+def _run_inherits_binder(store: GraphStore) -> Optional[dict]:
+    """Point Java and Scala INHERITS edges at the class node they name."""
+    try:
+        from .inherits_binder import bind_inherits_targets
+        return bind_inherits_targets(store)
+    except Exception as e:
+        logger.warning("Inheritance binder failed: %s", e)
+        return None
+
+
 def _run_rescript_resolver(store: GraphStore) -> Optional[dict]:
     """Run the ReScript cross-module resolver, swallowing any failure so
     build never fails because of it. Returns stats or None on error.
@@ -3270,6 +3280,7 @@ def full_build(
     )))
     # Post-processing cannot redo these, so they run while the marker still
     # says in progress: a process killed here gets a full rebuild.
+    _run_inherits_binder(store)
     python_stats = _run_python_resolver(store)
     scala_stats = _run_scala_resolver(store)
     rescript_stats = _run_rescript_resolver(store)
@@ -3794,11 +3805,18 @@ def incremental_update(
     python_changed = has_graph_changes and any(
         path.endswith(".py") for path in candidate_paths
     )
-    python_stats = _run_python_resolver(store) if python_changed else None
-
     scala_changed = has_graph_changes and any(
         path.endswith(".scala") for path in candidate_paths
     )
+    # Before the resolvers, as in a full build: every edge is decided again, so
+    # a class that was added, removed or gained a namesake moves its subtypes.
+    if scala_changed or (has_graph_changes and any(
+        path.endswith(".java") for path in candidate_paths
+    )):
+        _run_inherits_binder(store)
+
+    python_stats = _run_python_resolver(store) if python_changed else None
+
     scala_stats = _run_scala_resolver(store) if scala_changed else None
 
     rescript_changed = has_graph_changes and any(

@@ -25,6 +25,7 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
+from .inherits_binder import spelled_name
 from .parser import EdgeInfo
 
 if TYPE_CHECKING:
@@ -101,7 +102,8 @@ def resolve_java_interface_calls(store: GraphStore) -> dict[str, int]:
         impl = row["source_qualified"]
         if classes.get(impl, {}).get("test"):
             continue
-        iface = interface_of(row["target_qualified"], _loads(row["extra"]))
+        edge_extra = _loads(row["extra"])
+        iface = interface_of(spelled_name(row["target_qualified"], edge_extra), edge_extra)
         if iface is not None:
             implementors.setdefault(iface, set()).add(impl)
 
@@ -116,9 +118,23 @@ def resolve_java_interface_calls(store: GraphStore) -> dict[str, int]:
         if class_qual in interfaces:
             iface_methods[row["qualified_name"]] = (class_qual, row["name"])
 
+    # ``interface A extends B``: what implements ``A`` implements ``B`` too, so
+    # ``A`` stands for its own implementors, not for an implementation.
+    def through_subinterfaces(iface: str, seen: set[str]) -> set[str]:
+        found: set[str] = set()
+        for impl in implementors.get(iface, ()):
+            if impl not in interfaces:
+                found.add(impl)
+            elif impl not in seen:
+                seen.add(impl)
+                found |= through_subinterfaces(impl, seen)
+        return found
+
     # Interface -> its one concrete implementation, where there is exactly one.
     sole: dict[str, str] = {}
-    for iface, impls in implementors.items():
+    for iface, impls in sorted(
+        (iface, through_subinterfaces(iface, {iface})) for iface in implementors
+    ):
         if len(impls) == 1:
             impl = next(iter(impls))
             # A Kotlin or Scala implementor is not in ``classes``: it is a second one.

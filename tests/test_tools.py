@@ -989,7 +989,12 @@ class TestQueryGraphCallTargetFallbacks:
     def test_inheritors_of_caveats_java_package_matches_even_with_an_import(
         self, tmp_path, monkeypatch, with_import,
     ):
-        """Retain both candidates; an imported file does not prove type binding."""
+        """A Java subtype is listed under the base its package or import names.
+
+        The INHERITS target is bound to that class node at build time, so the
+        match is exact and carries no bare-name caveat; a child that imports
+        the other ``JBase`` is not an inheritor of this one.
+        """
         self._build_repo(tmp_path, monkeypatch, {
             "ja/JBase.java": "package ja; public class JBase {}",
             "ja/JSub.java": "package ja; public class JSub extends JBase {}",
@@ -1004,9 +1009,9 @@ class TestQueryGraphCallTargetFallbacks:
                 "inheritors_of", f"{(tmp_path / 'ja' / 'JBase.java').as_posix()}::JBase",
                 str(tmp_path), detail_level=detail_level,
             )
-            assert {item["name"]: item.get("inferred_by") for item in result["results"]} == {
-                "JSub": "bare_name", "Child": "bare_name",
-            }
+            assert {item["name"]: item.get("inferred_by") for item in result["results"]} == (
+                {"JSub": None, "Child": None} if with_import else {"JSub": None}
+            )
 
     @pytest.mark.parametrize("ambiguous", [False, True])
     def test_inheritors_of_streams_bare_matches_and_keeps_counts(

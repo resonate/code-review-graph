@@ -268,6 +268,16 @@ class InheritanceIndex:
                 ])
         return None
 
+    def parent_class(self, child: str, raw: str, extra: dict) -> Optional[str]:
+        """The class a supertype written *raw* on *child* means, if the file says.
+
+        *extra* is the INHERITS edge's own (a Java edge carries ``java_type``).
+        None for a child the graph does not hold as a class.
+        """
+        if child not in self._classes:
+            return None
+        return self._resolve_parent(child, raw, extra)
+
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.
 
@@ -317,7 +327,21 @@ class InheritanceIndex:
             java_type = extra.get("java_type")
             if isinstance(java_type, str) and "." in _strip_type(java_type):
                 # The parser read the imports and the package for us.
-                return self._java_fqcn.get(_strip_type(java_type))
+                full_name = _strip_type(java_type)
+                found = self._java_fqcn.get(full_name)
+                if found is not None or full_name in self._java_fqcn:
+                    return found
+                # No import: the parser put the name in the file's own package.
+                # A member class of the same file is written the same way and
+                # comes first in Java's scoping (``Outer.Node`` beside
+                # ``class Leaf extends Node``).
+                package, _, name = full_name.rpartition(".")
+                if package == self._java_package.get(child_file):
+                    return self._only([
+                        c for c in self._by_name.get(name, ())
+                        if self._classes[c][1] == child_file
+                    ])
+                return None
         return self.resolve_type(raw, child_file, language)
 
     def _parents_of(self, class_name: str) -> tuple[list[str], bool]:

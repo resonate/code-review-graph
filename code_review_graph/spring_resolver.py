@@ -25,6 +25,7 @@ import json
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from .inherits_binder import spelled_name
 from .java_calls import OverloadChooser
 
 if TYPE_CHECKING:
@@ -253,18 +254,25 @@ def resolve_spring_di_calls(store: GraphStore) -> dict:
     # from INHERITS edges (Java uses INHERITS for both extends and implements).
     # JVM edges without Java metadata stay keyed by their historical bare name.
     # -----------------------------------------------------------------------
+    # ``interface A extends B`` is an INHERITS edge too, but ``A`` is no bean
+    # that could be injected where a ``B`` is asked for: it is not counted.
     implementors: dict[str, set[str]] = {}
     for row in conn.execute(
         "SELECT e.source_qualified, e.target_qualified, e.extra FROM edges e "
         "JOIN nodes n ON n.qualified_name = e.source_qualified "
-        "WHERE e.kind = 'INHERITS' AND n.language IN ('java', 'kotlin', 'scala')"
+        "WHERE e.kind = 'INHERITS' AND n.language IN ('java', 'kotlin', 'scala') "
+        "AND NOT (n.language = 'java' AND json_valid(n.extra) "
+        "AND IFNULL(json_extract(n.extra, '$.java_kind'), '') = 'interface')"
     ).fetchall():
         try:
             edge_extra = json.loads(row["extra"] or "{}")
         except (json.JSONDecodeError, TypeError):
             edge_extra = {}
         java_type = edge_extra.get("java_type")
-        iface = java_type if isinstance(java_type, str) else row["target_qualified"]
+        # A bound edge names the class node; the map is keyed by the name written.
+        iface = java_type if isinstance(java_type, str) else spelled_name(
+            row["target_qualified"], edge_extra,
+        )
         impl = row["source_qualified"]
         implementors.setdefault(iface, set()).add(impl)
 
