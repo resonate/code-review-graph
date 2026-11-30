@@ -66,6 +66,12 @@ that invoke it.
    controller or route with no action `x` goes to the routes: the nearest of the route and its
    parents in `router.js`, and nothing when a deeper route also defines `x` (the URL decides).
    A call site that reaches two different handlers stays unresolved.
+   A classic component that CALLS what it was given (`this.onSave()` or `this.onSave?.()`, with no
+   member `onSave` on its `extend` chain) is followed the same way (`ember_bubbled` is
+   `closure_call`), but only through values that can be called: a closure, a route action, or a
+   property passed on that leads to one of those or to a method. A quoted name and a class default
+   name are strings and bind nothing, and a subclass with its own method of that name counts as a
+   second handler.
 
 Every pass restarts from the original placeholder (`ember:<kind>:<name>`), so adding or deleting a
 module changes the answer on the next `update`.
