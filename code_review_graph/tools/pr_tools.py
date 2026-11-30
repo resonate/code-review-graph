@@ -9,6 +9,7 @@ from typing import Any, Optional
 
 from .. import feign_links as fl
 from .. import pr_blast_radius as pbr
+from .. import pr_change_kind as pck
 from ..endpoint_index import attach as attach_endpoints
 from ..errors import ChangeDiscoveryError
 from ..graph import _sanitize_name
@@ -276,7 +277,7 @@ def pr_blast_radius_func(
             and ``scope`` says so; ``base`` then widens the range. A stacked pull request
             should name its parent branch; the result then also says how many files differ
             from the default branch.
-        depth: Hops the reach walk follows from a changed symbol (default 3, at most 6).
+        depth: Hops the reach walk follows from a changed symbol (default 4, at most 6).
         include_external: Join the affected endpoints to the client calls of the other
             registered repos (default True).
         repo_root: Repository root path. Auto-detected if omitted.
@@ -591,6 +592,12 @@ def _load_pull_request(
         read_base=None if added_only else base_reader,
         added_only=added_only, added_limit=added_limit,
     )
+    if not added_only:
+        try:
+            out["found"]["churn"] = pbr.diff_numstat(repo, base_ref, head_sha, merge_based)
+        except pbr.PullRequestError:
+            out["found"]["churn"] = None
+        out["found"]["repo_lines"] = store.code_line_total()
     out["timings"]["diff"] = int((t_diff - t_fetched) * 1000)
     out["timings"]["parse"] = int((time.perf_counter() - t_diff) * 1000)
     stacked = _stacked_note(repo, base_ref, head_sha, base)
@@ -724,6 +731,21 @@ def _build_result(
     # ``files_limit`` rows a page (the way ``detect_changes_tool`` pages its lists). The rows
     # are rebuilt on every call, so the stamp is a digest of the rows themselves: a cursor is
     # only honoured while every row of every list is still the same.
+    parsed_reports = [r for r in reports if r.parsed]
+    parsed_paths = {r.path for r in parsed_reports}
+    churn = found.get("churn")
+    size_info = pck.size_signal(
+        totals=totals,
+        churn=None if churn is None else {p: v for p, v in churn.items() if p in parsed_paths},
+        changed_file_lines=sum(r.lines for r in parsed_reports),
+        repo_lines=int(found.get("repo_lines") or 0),
+        reached_files=sum(r.same_repo_files for r in reports),
+        lower_bound=bool(found.get("reach_truncated")),
+    )
+    change_kind = pck.classify_change(
+        reports=reports, route_rows=contract, schema_rows=schema_rows, config_rows=config_rows,
+        callers_by_route=callers_by_route,
+    )
     lists = [files, contract, endpoints, same_file, config_rows, external, schema_rows]
     size = min(files_limit, _MAX_FILES_PER_PAGE)
     both = paginate_groups(
@@ -746,9 +768,12 @@ def _build_result(
                 if same_file else ""
             )
             + (f" Files{shown_range(page).lstrip(',')}." if files_more or page.offset else "")
+            + f" Size: {size_info['band']}. Change: {change_kind['kind']}."
         ),
         "depth": depth,
         "totals": totals,
+        "size": size_info,
+        "change_kind": change_kind,
         "files": page.items,
         "files_total": page.total,
         "files_truncated": files_more,

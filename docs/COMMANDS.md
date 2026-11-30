@@ -1874,7 +1874,7 @@ several machines answers `ambiguous` with their qualified names. Query-time only
 pr: int | None               # Pull request number; the server fetches refs/pull/<pr>/head from origin
 head: str | None             # A ref or commit to read the new files from, when no pr is given
 base: str | None             # The branch the PR merges into; default: the remote's default branch
-depth: int = 3               # Hops the reach walk follows from a changed symbol (max 6)
+depth: int = 4               # Hops the reach walk follows from a changed symbol (max 6)
 include_external: bool = True  # Join affected endpoints to client calls in the other registered repos
 repo_root: str | None        # Repository root; auto-detected
 files_limit: int = 50        # Rows per list per page (max 200): files and each capped list
@@ -1907,6 +1907,20 @@ by at most `files_limit` rows a page: every list has a `*_total` (its full size)
 list has more rows `next_cursor` returns the next page of all of them (a later page has `offset`, the index of its first
 file row). A cursor is refused for another `pr`, `head`, `base`, `depth` or `include_external`, or when the rows differ
 now. A later page says so in `continuation_note` and leaves out `external_info`.
+
+Two fields grade the pull request without runtime data, from this pull request alone and not from the
+repository's earlier ones. `size` has a `band` (`small`, `medium`, `large`, `very_large`) that is the largest of five
+dimensions (lines changed, files changed, symbols reached, endpoints affected, external callers), each cut at the fixed
+values in `thresholds`; `drivers` names the dimensions that set it, `fan_out` and `lines` hold the raw numbers (lines
+added, deleted and changed in the parsed files, as a share of those files and of the repo's code in the graph), and
+`lower_bound` is set when the reach walk hit its visit limit. The thresholds are starting values, not calibrated.
+`change_kind` reads the pull request as `breaking` (a route removed, a symbol removed that production code outside the
+changed files still uses, a changed function whose parameters or return type differ and that production code reaches,
+a config key removed, a migration that drops a table, column, view, index, constraint or sequence), `additive` (only
+routes, symbols, config keys, tables or indexes added) or `internal`. `breaking` and `additive` list a reason for each
+rule that fired (at most 20, with `breaking_total` and `additive_total`); a signature change nothing reaches is listed
+under `signature_changed_unreached`. Parameters and return types are compared as the parser read them, and migration
+statements other than `CREATE` and `DROP` (such as `ALTER COLUMN` and renames) are not classified.
 
 ## Result Bounds
 

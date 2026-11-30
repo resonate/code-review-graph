@@ -4711,6 +4711,13 @@ class GraphStore:
             )
         return resolved
 
+    def code_line_total(self) -> int:
+        """Lines in every file the graph holds (the sum of the File nodes' last lines)."""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(line_end), 0) FROM nodes WHERE kind = 'File'"
+        ).fetchone()
+        return int(row[0] or 0)
+
     def get_all_files(self) -> list[str]:
         # A partially failed file update can leave Function/Class nodes or
         # edges behind after their File marker is gone. Reconciliation must see
