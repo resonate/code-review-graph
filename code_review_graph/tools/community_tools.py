@@ -307,6 +307,20 @@ _CONFIG_ONLY_NOTE = (
     "documents are shown. Pass include_config=true to ask for them explicitly."
 )
 
+#: What the numbers on a cross-community row and in a coupling warning count.
+_EDGE_COUNT_NOTE_MINIMAL = (
+    "edge_count is the number of edges of every kind between the two communities (CALLS, "
+    "IMPORTS_FROM, INHERITS, REFERENCES and others; TESTED_BY is left out). call_edges is "
+    "the CALLS edges among them, the number to use for call coupling; kind_counts gives each "
+    "kind. top_kinds is the three most frequent kinds. The count in a 'High coupling (N "
+    "edges)' warning is the all-kinds count."
+)
+_EDGE_COUNT_NOTE_STANDARD = (
+    "Each cross-community row is one edge of any kind except TESTED_BY (see edge_kind); "
+    "cross_community_call_edges_total counts the CALLS rows. The count in a 'High coupling "
+    "(N edges)' warning is the all-kinds count."
+)
+
 _MINIMAL_COMMUNITY_FIELDS = ("id", "name", "size", "cohesion", "dominant_language")
 
 
@@ -318,6 +332,10 @@ def _minimal_overview(overview: dict[str, Any]) -> dict[str, Any]:
     edge. Minimal mode drops member lists and aggregates the edge list
     to one row per community pair with a count and the top edge kinds —
     enough to spot coupling smells without exploding token budgets.
+
+    ``edge_count`` counts edges of every kind in the overview (``TESTED_BY`` is
+    already left out), so an inheritance or import link counts like a call.
+    ``call_edges`` is the ``CALLS`` part of it and ``kind_counts`` the count per kind.
     """
     communities = [
         {k: c[k] for k in _MINIMAL_COMMUNITY_FIELDS if k in c}
@@ -339,7 +357,9 @@ def _minimal_overview(overview: dict[str, Any]) -> dict[str, Any]:
             "source_community": id_to_name.get(a, f"community-{a}"),
             "target_community": id_to_name.get(b, f"community-{b}"),
             "edge_count": count,
+            "call_edges": edge_pair_kinds[(a, b)].get("CALLS", 0),
             "top_kinds": [k for k, _ in edge_pair_kinds[(a, b)].most_common(3)],
+            "kind_counts": dict(edge_pair_kinds[(a, b)].most_common()),
         }
         for (a, b), count in edge_pair_counts.most_common()
     ]
@@ -396,6 +416,11 @@ def get_architecture_overview_func(
         Architecture overview with communities, cross-community edges,
         warnings, and a ``truncated`` flag. When rows remain,
         ``next_cursor`` is the ``cursor`` that returns the next ones.
+        A minimal row's ``edge_count`` counts edges of every kind except
+        ``TESTED_BY``; ``call_edges`` is the ``CALLS`` part and ``kind_counts``
+        the count per kind. ``cross_community_all_kinds_edges_total`` and
+        ``cross_community_call_edges_total`` give the same two numbers for the
+        whole repository, and ``edge_count_note`` says what they count.
     """
     _validate_positive_int(max_results, "max_results")
     _validate_positive_int(max_members, "max_members")
@@ -432,6 +457,12 @@ def get_architecture_overview_func(
                 for c in overview.get("communities", [])
             ]
         cross_total = len(overview["cross_community_edges"])
+        # Counted over every row, before the page is cut.
+        call_edges_total = sum(
+            1 for e in full_overview.get("cross_community_edges", [])
+            if e.get("edge_kind") == "CALLS"
+        )
+        all_edges_total = len(full_overview.get("cross_community_edges", []))
         warn_total = len(overview["warnings"])
         # One warning per highly-coupled community pair grows quadratically
         # with the community count, so it needs the same bound. Both lists
@@ -474,11 +505,19 @@ def get_architecture_overview_func(
                 f"Architecture: {n_communities} communities, "
                 f"{cross_total} {cross_label}"
                 + shown_range(Page(cross, cross_total, page.offset, None)) + ", "
-                f"{n_warnings} warning(s)"
+                f"{n_warnings} warning(s). "
+                f"Cross-community edges of every kind except TESTED_BY: {all_edges_total}, "
+                f"of which CALLS: {call_edges_total}"
             ),
             **overview,
             "communities_total": communities_total,
             "cross_community_edges_total": cross_total,
+            "cross_community_all_kinds_edges_total": all_edges_total,
+            "cross_community_call_edges_total": call_edges_total,
+            "edge_count_note": (
+                _EDGE_COUNT_NOTE_MINIMAL if detail_level == "minimal"
+                else _EDGE_COUNT_NOTE_STANDARD
+            ),
             "truncated": truncated,
             **page.fields(),
         }

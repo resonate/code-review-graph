@@ -1487,6 +1487,11 @@ async def get_flow_tool(
     Returns:
         The flow with its steps. When more steps remain the reply carries
         ``next_cursor``; a page after the first adds ``offset``.
+        Each step has ``depth`` (fewest edges from the flow's entry, over the flow's
+        own steps, computed from stored edges) and ``depth_source``: ``entry``,
+        ``calls`` (CALLS edges only), ``flow_edges`` (the path also needs a Step
+        Functions transition or a Terraform module edge) or ``unavailable`` (depth is
+        null; ``flow.steps_without_depth`` and the summary then say how many and why).
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
@@ -1683,6 +1688,12 @@ async def get_architecture_overview_tool(
         The overview. When more communities, cross-community rows or warnings
         remain the reply carries ``next_cursor``; a page after the first adds
         ``offset``.
+        In minimal mode each cross-community row has ``edge_count``, the edges of
+        EVERY kind between the two communities (CALLS, IMPORTS_FROM, INHERITS,
+        REFERENCES and so on; only TESTED_BY is left out), and ``call_edges``, the
+        CALLS edges among them: use ``call_edges`` for call coupling. ``kind_counts``
+        gives the count per kind. The number in a "High coupling (N edges)" warning is
+        the all-kinds count; ``edge_count_note`` repeats this in the reply.
     """
     root = _resolve_repo_root(repo_root)
     return await _offload(
