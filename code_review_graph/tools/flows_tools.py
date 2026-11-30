@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from ..analysis_snapshot import cached_on_snapshot
+from ..flow_depth import attach_step_depths
 from ..flows import ENTRY_KINDS, get_flow_by_id, get_flows, group_duplicate_flows
 from ..graph_counts import graph_stamp
 from ..hints import generate_hints, get_session
@@ -229,6 +230,17 @@ def _flow_id_for_key(store: Any, root: Path, key: str) -> int | None:
     return int(row[0]) if row else None
 
 
+def _depth_gap_sentence(flow: dict[str, Any]) -> str:
+    """Say in the summary how many steps have no depth, and why."""
+    missing = flow.get("steps_without_depth")
+    if not missing:
+        return ""
+    return (
+        f". Depth could not be computed for {missing} of {flow.get('node_count')} steps: "
+        f"{flow.get('step_depth_unavailable_reason')}"
+    )
+
+
 def get_flow(
     flow_id: int | None = None,
     flow_name: str | None = None,
@@ -273,6 +285,14 @@ def get_flow(
         steps remain, ``next_cursor`` is the ``cursor`` that returns the next
         ones; a page after the first adds ``offset``. ``flow["path"]`` lists
         every step's node id on each page, so it is not paged.
+        Each step carries ``depth``, the fewest edges from the flow's entry to it over
+        the flow's own steps (computed from stored edges on every call, for flows of up
+        to 5000 steps), and ``depth_source``: ``entry``, ``calls`` (CALLS edges only),
+        ``flow_edges`` (the path also needs a Step Functions transition or a Terraform
+        module edge) or ``unavailable`` (``depth`` is null). When any step has no depth,
+        ``flow["steps_without_depth"]`` counts them, ``flow["step_depth_unavailable_reason"]``
+        says why, and the summary says so too. ``flow["depth"]`` is still the stored
+        depth of the whole flow.
     """
     _validate_positive_int(max_steps, "max_steps")
     _validate_positive_int(max_source_lines, "max_source_lines")
@@ -328,6 +348,8 @@ def get_flow(
                 "summary": "No flow found matching the given criteria.",
             }
 
+        # Depths are for the whole flow, so they are worked out before it is cut into pages.
+        attach_step_depths(store, flow)
         page = paginate(
             flow.get("steps") or [], max_steps, _MAX_FLOW_STEPS, cursor,
             scope=make_scope(
@@ -388,6 +410,7 @@ def get_flow(
                 f"depth {flow['depth']}, "
                 f"criticality {flow['criticality']:.4f}"
                 + shown_range(page)
+                + _depth_gap_sentence(flow)
             ),
             "flow": flow,
             **page.fields(),

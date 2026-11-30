@@ -23,7 +23,7 @@ QUERY_ONLY = {
     # read-side analysis, review and refactor tooling
     "analysis", "analysis_snapshot", "graph_counts", "change_details", "changes", "graph_diff",
     "hints", "impact_units",
-    "neighbourhood",
+    "neighbourhood", "flow_depth",
     "new_code", "pr_blast_radius", "pr_scope_cache", "prompts", "refactor", "uncertainty",
     "exports",
     "visualization", "memory", "http_access_log", "http_origin_guard",

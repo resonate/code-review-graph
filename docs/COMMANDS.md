@@ -895,6 +895,13 @@ max_steps: int = 50          # Steps per page (max 200); flow.total_steps report
 max_source_lines: int = 400  # Per reply, shared across its steps; capped at 2000
 cursor: str | None           # next_cursor of the previous reply (see Paging)
 ```
+Each step carries `depth`, the fewest edges from the flow's entry to that step over the
+flow's own steps, computed from stored edges when the flow is read (flows of up to 5000
+steps), and `depth_source`: `entry`, `calls` (CALLS edges only), `flow_edges` (the
+shortest path also needs a Step Functions transition or a Terraform module edge) or
+`unavailable` (`depth` is null). When a step has no depth, `flow.steps_without_depth`
+counts them, `flow.step_depth_unavailable_reason` says why and the summary says so.
+`flow.depth` is still the stored depth of the whole flow.
 
 #### `get_affected_flows_tool`
 ```
@@ -946,7 +953,13 @@ max_members: int = 10            # Member names per community in standard mode (
 cursor: str | None               # next_cursor of the previous reply (see Paging)
 include_config: bool = False     # also include JSON/YAML-only communities and their coupling
 ```
-`cross_community_edges_total` reports the untruncated row count. Without
+`cross_community_edges_total` reports the untruncated row count. In a minimal row
+`edge_count` counts the edges of every kind between the two communities (CALLS,
+IMPORTS_FROM, INHERITS, REFERENCES and others; only TESTED_BY is left out), so it is
+not call coupling: `call_edges` is the CALLS edges among them and `kind_counts` the
+count per kind. The number in a "High coupling (N edges)" warning is the all-kinds
+count. `cross_community_all_kinds_edges_total` and `cross_community_call_edges_total`
+give both numbers for the repository, and `edge_count_note` repeats what they count. Without
 `include_config`, communities made only of JSON and YAML documents, and the coupling
 rows and warnings about them, are left out; `config_communities_hidden` reports how
 many.
