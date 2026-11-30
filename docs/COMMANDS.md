@@ -1174,6 +1174,25 @@ extends a type. The reason is read from the node and its
 edges only; a bound method passed as a value (`executor.submit(self.run)`) or a shell
 `trap handler EXIT` is not recognised and stays `no_callers`.
 
+SQL rows are counted apart, because nothing in the graph joins application code to a SQL
+object: a table or view has the reason `sql_object_check_code_usage` and the kind group
+`sql_table`, a function, procedure or trigger has `sql_routine`. `sql_objects_total` is
+their sum and `confidence_sql` says to search the code for the name. `exclude_sql=true`
+leaves them out of the rows and counts (`sql_excluded` says how many); `kind="sql"` returns
+only them. The default row set is unchanged.
+
+`check_text=true` (off by default) searches the repository's tracked files for the name of
+each row on the page, at most 50 rows, with one literal whole-word `git grep`. A row gains
+`text_mentions` (matching lines outside the symbol's own definition, and outside test files
+unless `text_include_tests=true`) and up to 3 `text_samples` (`file:line`, other files
+first). SQL names are matched without regard to case. `text_check` is `ok`, `partial` (the
+output cap was reached, so counts are lower bounds) or `unavailable` with
+`text_check_reason` (`no_git_directory`, `timeout` or `git_failed`); when unavailable the
+rest of the reply is unchanged. Names shorter than 3 characters are not searched.
+
+`group_by` (`name`, `file` or `reason`) adds `groups`, the 20 largest counts over the whole
+list after the filters, with `groups_total` and `groups_shown`.
+
 #### `apply_refactor_tool`
 ```
 refactor_id: str             # ID from a prior refactor_tool call

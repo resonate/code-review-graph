@@ -3689,6 +3689,12 @@ DEAD_CODE_CONFIDENCE = (
     "strings, or reflection. Confirm those before deleting."
 )
 
+#: Returned as ``confidence_sql`` when the list holds SQL tables, views or routines.
+DEAD_CODE_SQL_CONFIDENCE = (
+    "SQL tables and routines are not linked to the code that uses them; search the code "
+    "for the name before treating one as unused."
+)
+
 
 #: Closed set of ``reason`` values on a dead-code row.
 DEAD_CODE_REASONS = (
@@ -3704,7 +3710,15 @@ DEAD_CODE_REASONS = (
     "service_loader_provider_check_meta_inf",
     "jpa_entity_check_query_strings",
     "spring_data_impl_check_repository_interface",
+    "sql_object_check_code_usage",
 )
+
+#: The reasons a SQL row can carry. No edge joins application code to a SQL object, so
+#: "no callers" says nothing about whether one is used.
+DEAD_CODE_SQL_REASONS = frozenset({"sql_routine", "sql_object_check_code_usage"})
+
+#: The ``counts_by_kind_group`` keys that hold SQL rows.
+DEAD_CODE_SQL_KIND_GROUPS = frozenset({"sql_routine", "sql_table"})
 
 #: The suffix Spring Data looks for to find a repository's hand-written implementation.
 _SPRING_DATA_IMPL_SUFFIX = "Impl"
@@ -3715,11 +3729,20 @@ _BEAN_ACCESSOR_RE = re.compile(r"^(?:get|is|set)[A-Z]\w*$")
 _BEAN_ACCESSOR_MAX_LINES = 5
 
 
+def is_sql_dead_code_row(row: dict[str, Any]) -> bool:
+    """True for a row whose symbol a SQL file defines (table, view or routine)."""
+    return str(row.get("language") or "").lower() == "sql"
+
+
 def dead_code_kind_group(row: dict[str, Any]) -> str:
-    """``sql_routine`` for a SQL function/procedure/trigger, else the lowercase kind."""
+    """``sql_routine`` for a SQL function/procedure/trigger, ``sql_table`` for a SQL table
+    or view, else the lowercase kind."""
     kind = str(row.get("kind") or "")
-    if kind == "Function" and str(row.get("language") or "").lower() == "sql":
-        return "sql_routine"
+    if is_sql_dead_code_row(row):
+        if kind == "Function":
+            return "sql_routine"
+        if kind == "Class":
+            return "sql_table"
     return kind.lower() or "unknown"
 
 
@@ -3827,6 +3850,9 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
     """Return a short reason per dead-code row, from :data:`DEAD_CODE_REASONS`.
 
     ``sql_routine``: a SQL routine, which application code rarely calls by name.
+    ``sql_object_check_code_usage``: a SQL table or view. Nothing in the graph joins
+    application code to a SQL object, so the row means "search the code for the name",
+    not "unused".
     ``interface_method_declaration_check_implementation``: a method whose parent type
     has implementors/subtypes, so the declaration may be reached through an
     implementation. ``test_support_code``: the symbol sits in a test helper path.
@@ -3855,8 +3881,11 @@ def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str
         reason = "no_callers"
         try:
             qn = str(row.get("qualified_name") or "")
-            if dead_code_kind_group(row) == "sql_routine":
+            group = dead_code_kind_group(row)
+            if group == "sql_routine":
                 reason = "sql_routine"
+            elif group == "sql_table":
+                reason = "sql_object_check_code_usage"
             elif row.get("kind") == "Function" and "." in qn.split("::", 1)[-1]:
                 file_part, _, scoped = qn.partition("::")
                 parent_qn = f"{file_part}::{scoped.rsplit('.', 1)[0]}"

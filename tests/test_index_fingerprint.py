@@ -37,6 +37,7 @@ QUERY_ONLY = {
     "xrepo_budget", "cross_repo_warmup", "trigger_links", "external_hosts",
     "consumer_join",
     "config_values",
+    "dead_code_text",
     # MCP tool front-ends
     "tools.change_scope",
     "tools.asl_tools",
