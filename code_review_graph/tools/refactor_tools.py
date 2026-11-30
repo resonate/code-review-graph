@@ -8,16 +8,25 @@ from pathlib import Path
 from typing import Any
 
 from ..analysis_snapshot import cached_on_snapshot
+from ..dead_code_text import (
+    GROUP_BY_VALUES,
+    MAX_TEXT_CHECK_ROWS,
+    group_rows,
+)
+from ..dead_code_text import check_text as run_text_check
 from ..graph_counts import graph_stamp
 from ..hints import generate_hints, get_session
 from ..incremental import find_project_root
 from ..paging import make_scope, paginate, shown_range
 from ..refactor import (
     DEAD_CODE_CONFIDENCE,
+    DEAD_CODE_SQL_CONFIDENCE,
+    DEAD_CODE_SQL_KIND_GROUPS,
     annotate_dead_code,
     apply_refactor,
     dead_code_kind_group,
     find_dead_code,
+    is_sql_dead_code_row,
     rename_edit_list,
     rename_preview,
     source_signature,
@@ -108,7 +117,65 @@ def _dead_code_annotated(
 
 _MINIMAL_DEAD_FIELDS = (
     "name", "kind", "relative_path", "line", "test_support", "reason",
+    "text_mentions", "text_samples",
 )
+#: ``kind`` value that keeps only SQL tables, views and routines (not a node kind).
+_KIND_SQL = "sql"
+_TEXT_CHECK_NOTE = (
+    "text_mentions counts lines of tracked files that hold the name as a whole word, "
+    "outside the symbol's own definition and (unless text_include_tests) outside test "
+    "files. 0 means no text use was found, not proof that there is none."
+)
+
+
+def _count_rows(
+    rows: list[dict[str, Any]],
+) -> tuple[dict[str, int], dict[str, int], int]:
+    """Reason counts, kind-group counts and the test-support total of annotated *rows*."""
+    by_reason: dict[str, int] = {}
+    by_group: dict[str, int] = {}
+    for row in rows:
+        by_reason[row["reason"]] = by_reason.get(row["reason"], 0) + 1
+        group = dead_code_kind_group(row)
+        by_group[group] = by_group.get(group, 0) + 1
+    return by_reason, by_group, sum(1 for row in rows if row.get("test_support"))
+
+
+def _attach_text_check(
+    store: Any, root: Any, dead: list[dict[str, Any]], include_tests: bool,
+    result: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Run the text check on the page's rows; return row copies with its fields.
+
+    The reply always gets ``text_check`` (``ok``, ``partial`` or ``unavailable``). When it
+    is unavailable the rows come back unchanged.
+    """
+    try:
+        checked_root = _validate_repo_root(root)
+    except ValueError:
+        result["text_check"] = "unavailable"
+        result["text_check_reason"] = "no_git_directory"
+        return dead
+    spans: list[Any] = []
+    for row in dead[:MAX_TEXT_CHECK_ROWS]:
+        node = store.get_node(str(row.get("qualified_name") or ""))
+        spans.append(
+            (node.line_start or 0, node.line_end or node.line_start or 0) if node else None
+        )
+    outcome = run_text_check(checked_root, dead, spans, include_tests=include_tests)
+    result["text_check"] = outcome["status"]
+    if outcome.get("reason"):
+        result["text_check_reason"] = outcome["reason"]
+    if outcome["status"] == "unavailable":
+        return dead
+    result["text_rows_checked"] = outcome["checked"]
+    result["text_rows_skipped"] = outcome["skipped"] + max(len(dead) - MAX_TEXT_CHECK_ROWS, 0)
+    result["text_check_max_rows"] = MAX_TEXT_CHECK_ROWS
+    result["text_check_note"] = _TEXT_CHECK_NOTE
+    return [
+        {**row, **outcome["results"][index]} if index in outcome["results"] else row
+        for index, row in enumerate(dead)
+    ]
 # A standard dead-code page stops once its rows would pass this many characters of JSON
 # (about 40k, a few thousand tokens), whatever ``max_results`` allows. The rest comes
 # through ``next_cursor``. Minimal rows are short enough to need no such stop.
@@ -156,6 +223,10 @@ def refactor_func(
     max_results: int = 50,
     detail_level: str = "standard",
     cursor: str | None = None,
+    exclude_sql: bool = False,
+    check_text: bool = False,
+    text_include_tests: bool = False,
+    group_by: str | None = None,
 ) -> dict[str, Any]:
     """Unified refactoring entry point.
 
@@ -169,7 +240,15 @@ def refactor_func(
         mode: One of ``"rename"``, ``"dead_code"``, or ``"suggest"``.
         old_name: (rename mode) Current symbol name.
         new_name: (rename mode) Desired new name.
-        kind: (dead_code mode) Optional node kind filter.
+        kind: (dead_code mode) Optional node kind filter; ``"sql"`` keeps only SQL
+            tables, views and routines.
+        exclude_sql: (dead_code mode) Leave SQL tables, views and routines out of the
+            rows and counts. ``sql_objects_total`` still says how many there are.
+        check_text: (dead_code mode) Search the repo's tracked files for the name of each
+            row on the page (at most 50) and attach ``text_mentions`` and ``text_samples``.
+        text_include_tests: (dead_code mode) Count mentions in test files too.
+        group_by: (dead_code mode) ``name``, ``file`` or ``reason``: add the top counts of
+            the whole list as ``groups``.
         file_pattern: (dead_code mode) Optional file path substring filter.
         repo_root: Repository root path. Auto-detected if omitted.
         max_results: Maximum edits/symbols/suggestions to include in the
@@ -201,6 +280,11 @@ def refactor_func(
         }
     _validate_positive_int(max_results, "max_results")
     clamped = max_results > _MAX_REFACTOR_RESULTS
+    if mode == "dead_code" and group_by is not None and group_by not in GROUP_BY_VALUES:
+        return {
+            "status": "error",
+            "error": "Invalid group_by. Must be one of: " + ", ".join(GROUP_BY_VALUES),
+        }
 
     store, root = _get_store(repo_root)
     try:
@@ -267,14 +351,28 @@ def refactor_func(
             return result
 
         elif mode == "dead_code":
+            only_sql = isinstance(kind, str) and kind.lower() == _KIND_SQL
             all_dead, by_reason, by_group, test_support_total = _dead_code_annotated(
-                store, kind, file_pattern, root,
+                store, None if only_sql else kind, file_pattern, root,
             )
+            sql_objects_total = sum(
+                count for group, count in by_group.items()
+                if group in DEAD_CODE_SQL_KIND_GROUPS
+            )
+            if only_sql or exclude_sql:
+                # ``kind="sql"`` wins when both are given: the caller asked for SQL rows.
+                all_dead = [r for r in all_dead if is_sql_dead_code_row(r) == only_sql]
+                by_reason, by_group, test_support_total = _count_rows(all_dead)
             counts_by_reason = dict(by_reason)
             counts_by_kind_group = dict(by_group)
-            scope = make_scope(
-                "refactor_tool", mode=mode, kind=kind, file_pattern=file_pattern,
-            )
+            # The scope gains a key only for a non-default filter, so a cursor made
+            # without one stays valid.
+            scope_args: dict[str, Any] = {
+                "mode": mode, "kind": kind, "file_pattern": file_pattern,
+            }
+            if exclude_sql and not only_sql:
+                scope_args["exclude_sql"] = True
+            scope = make_scope("refactor_tool", **scope_args)
             stamp = graph_stamp(store)
             limit = max_results
             size_capped = False
@@ -290,23 +388,44 @@ def refactor_func(
                 all_dead, limit, _MAX_REFACTOR_RESULTS, cursor, scope=scope, stamp=stamp,
             )
             dead, total = page.items, page.total
+            text_fields: dict[str, Any] = {}
+            if check_text:
+                dead = _attach_text_check(store, root, dead, text_include_tests, text_fields)
             if detail_level == "minimal":
                 dead = _project(dead, _MINIMAL_DEAD_FIELDS)
+            sql_shown = sum(
+                count for group, count in counts_by_kind_group.items()
+                if group in DEAD_CODE_SQL_KIND_GROUPS
+            )
+            summary = f"Found {total} dead code symbol(s)" + shown_range(page) + "."
+            if sql_shown:
+                summary += (
+                    f" {sql_shown} are SQL tables or routines, which are not linked to the"
+                    " code that uses them: search the code for the name (exclude_sql=true"
+                    " leaves them out)."
+                )
+            elif exclude_sql and sql_objects_total and not only_sql:
+                summary += f" {sql_objects_total} SQL table(s) or routine(s) left out."
             result = {
                 "status": "ok",
-                "summary": (
-                    f"Found {total} dead code symbol(s)"
-                    + shown_range(page) + "."
-                ),
+                "summary": summary,
                 "dead_code": dead,
                 "total": total,
                 "test_support_total": test_support_total,
                 "counts_by_reason": counts_by_reason,
                 "counts_by_kind_group": counts_by_kind_group,
                 "confidence": DEAD_CODE_CONFIDENCE,
+                "sql_objects_total": sql_objects_total,
                 "truncated": page.truncated,
                 **page.fields(),
             }
+            if sql_shown:
+                result["confidence_sql"] = DEAD_CODE_SQL_CONFIDENCE
+            if exclude_sql and not only_sql:
+                result["sql_excluded"] = sql_objects_total
+            result.update(text_fields)
+            if group_by:
+                result.update(group_rows(all_dead, group_by))
             _echo_cap(result, clamped)
             if size_capped:
                 # The page ended early to stay near the size budget; say how many rows

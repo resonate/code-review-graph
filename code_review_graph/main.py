@@ -1789,6 +1789,10 @@ async def refactor_tool(
     max_results: int = 50,
     detail_level: str = "standard",
     cursor: Optional[str] = None,
+    exclude_sql: bool = False,
+    check_text: bool = False,
+    text_include_tests: bool = False,
+    group_by: Optional[str] = None,
 ) -> dict:
     """Graph-powered refactoring operations.
 
@@ -1809,7 +1813,10 @@ async def refactor_tool(
       rows probably still in use, as do three for Java classes a framework finds by name:
       ``service_loader_provider_check_meta_inf``, ``jpa_entity_check_query_strings`` and
       ``spring_data_impl_check_repository_interface``. They stay in the list;
-      ``counts_by_reason`` tallies them.
+      ``counts_by_reason`` tallies them. SQL tables and views (``sql_object_check_code_usage``)
+      and routines (``sql_routine``) are not linked to the code that uses them, so search
+      the code for the name; ``counts_by_kind_group`` has them as ``sql_table`` and
+      ``sql_routine`` and ``sql_objects_total`` is their sum.
     - suggest: Get community-driven refactoring suggestions (move misplaced
       functions, remove dead code).
 
@@ -1817,7 +1824,18 @@ async def refactor_tool(
         mode: Operation mode: "rename", "dead_code", or "suggest".
         old_name: (rename) Current symbol name to rename.
         new_name: (rename) Desired new name for the symbol.
-        kind: (dead_code) Optional filter: Function or Class.
+        kind: (dead_code) Optional filter: Function or Class, or "sql" for only SQL
+            tables, views and routines.
+        exclude_sql: (dead_code) Leave SQL tables, views and routines out of the rows
+            and counts. Default: False.
+        check_text: (dead_code) Also search the repo's tracked files (literal whole
+            word, git grep) for the name of each row on the page, at most 50 rows: rows
+            gain ``text_mentions`` and up to 3 ``text_samples`` (file:line), not counting
+            the symbol's own definition or test files. ``text_check`` says ok, partial
+            or unavailable (with ``text_check_reason``). Default: False.
+        text_include_tests: (dead_code) With check_text, count test files too.
+        group_by: (dead_code) "name", "file" or "reason": adds ``groups``, the top 20
+            counts over the whole list, and ``groups_total``.
         file_pattern: (dead_code) Filter by file path substring (same meaning as in
             find_large_functions_tool).
         repo_root: Absolute path of a registered repo (list_repos_tool). Required on the
@@ -1844,6 +1862,8 @@ async def refactor_tool(
             mode=mode, old_name=old_name, new_name=new_name,
             kind=kind, file_pattern=file_pattern, repo_root=root,
             max_results=max_results, detail_level=detail_level, cursor=cursor,
+            exclude_sql=exclude_sql, check_text=check_text,
+            text_include_tests=text_include_tests, group_by=group_by,
         ),
         root,
     )
