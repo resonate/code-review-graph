@@ -2568,7 +2568,7 @@ async def pr_blast_radius_tool(
     pr: Optional[int] = None,
     head: Optional[str] = None,
     base: Optional[str] = None,
-    depth: int = 3,
+    depth: int = 4,
     include_external: bool = True,
     repo_root: Optional[str] = None,
     files_limit: int = 50,
@@ -2617,7 +2617,7 @@ async def pr_blast_radius_tool(
             after the first page). Refused for other ``pr``, ``head``, ``base``, ``depth``
             or ``include_external``, or if the rows differ now. A later page says so in
             ``continuation_note`` and leaves out ``external_info``.
-        max_depth: Hops the reach walk follows from a changed symbol. Default: 3. Values
+        max_depth: Hops the reach walk follows from a changed symbol. Default: 4. Values
             above 6 are clamped to 6.
         max_files: Rows per list per page: ``files`` and each of ``contract_changes``,
             ``endpoints``, ``same_file_endpoints``, ``config_changes``,
@@ -2626,6 +2626,10 @@ async def pr_blast_radius_tool(
             says whether more remain.
 
     Returns the blast radius; ``next_cursor`` is present while any list has more rows.
+    ``size`` grades this pull request alone (``band`` small to very_large, its ``drivers``, the
+    raw ``fan_out`` and ``lines`` numbers with their share of the changed files and of the
+    repo's code); ``change_kind`` reads it as ``breaking``, ``additive`` or ``internal`` with a
+    reason per rule that fired. Neither is relative to the repo's history.
     ``stage_ms`` times the call (``scope_fetch``, ``scope_diff``, ``scope_parse``; a cached
     repeat reports them 0). ``files_not_indexed_read`` counts changed files the graph lacks
     that were read from Git, ``files_not_indexed`` those that could not be parsed.

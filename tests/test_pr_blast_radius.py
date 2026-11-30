@@ -552,3 +552,33 @@ def test_a_head_that_is_an_ancestor_of_the_base_says_it_is_merged(config_pull_re
 
 def test_a_head_that_differs_is_not_called_merged(config_pull_request):
     assert "already merged" not in run(config_pull_request)["summary"]
+
+
+def test_the_reply_reads_the_pull_request_as_breaking_and_says_why(pull_request):
+    result = run(pull_request)
+    kind = result["change_kind"]
+    assert kind["kind"] == "breaking"
+    removed = [r for r in kind["breaking"] if r["rule"] == "route removed"]
+    assert [r["what"] for r in removed] == ["POST /api/old"]
+    added = {(r["rule"], r["what"]) for r in kind["additive"]}
+    assert ("route added", "GET /api/fresh") in added
+    assert ("migration adds", "create table public.expression") in added
+    # a helper nothing calls is removed, but no consumer is left to break
+    assert not any(r["rule"] == "symbol removed, still used" for r in kind["breaking"])
+    assert "Change: breaking" in result["summary"]
+
+
+def test_the_reply_carries_a_size_signal_with_line_counts(pull_request):
+    size = run(pull_request)["size"]
+    # three routes are added or removed (the medium cut is 3), and nothing else is large
+    assert (size["band"], size["drivers"]) == ("medium", ["endpoints_affected"])
+    assert size["lines"]["added"] > 0 and size["lines"]["deleted"] > 0
+    assert size["lines"]["changed"] == size["lines"]["added"] + size["lines"]["deleted"]
+    assert size["lines"]["pct_of_repo_code"] > 0
+    assert size["fan_out"]["files"] == 3
+    assert "Size: medium" in run(pull_request)["summary"]
+
+
+def test_the_reach_walks_four_hops_by_default(pull_request):
+    assert run(pull_request)["depth"] == 4
+    assert run(pull_request, depth=2)["depth"] == 2

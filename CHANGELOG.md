@@ -4,6 +4,12 @@
 
 ### Changed
 
+- `pr_blast_radius_tool` walks 4 hops by default (it was 3; at most 6, as before). A call that passes
+  `depth` is unchanged; a default call can reach more symbols, so `reached` and the endpoints it lists can grow.
+- `pr_blast_radius_tool` replies carry a `size` signal (a band from `small` to `very_large`, its drivers and the
+  raw fan-out and line counts, as a share of the changed files and of the repo's code) and a `change_kind`
+  (`breaking`, `additive` or `internal`, with a reason per rule). Both describe the pull request alone, use no
+  runtime data, and the thresholds are not calibrated. Query side only; the index fingerprint does not move.
 - New opt-in warm-up entry `search` for `CRG_CROSS_REPO_WARMUP_ORIGINS`: it reads every graph's
   stamp and runs the real per-repo search for a query that matches nothing, so the pages of each
   `nodes` table (which the substring scan of a name the full-text index misses reads) are in

@@ -62,7 +62,9 @@ MAX_GIT_OUTPUT = 16_000_000
 #: Changed files looked at for one pull request; the rest are counted, not read.
 MAX_CHANGED_FILES = 5_000
 #: Hops the reach walk follows from a changed symbol.
-DEFAULT_DEPTH = 3
+DEFAULT_DEPTH = 4
+#: Edges that say a node is used by another (the rest are structure or test links).
+_NON_USE_EDGES = frozenset({"CONTAINS", "TESTED_BY"})
 #: Nodes one reach walk may visit.
 MAX_REACHED_NODES = 5_000
 #: Nodes all the reach walks of one request may visit together.
@@ -527,6 +529,33 @@ def diff_ranges(repo_root: str, base_ref: str, head: str, merge_based: bool) -> 
     return _parse_unified_diff(out)
 
 
+def diff_numstat(
+    repo_root: str, base_ref: str, head: str, merge_based: bool,
+) -> dict[str, tuple[int, int]]:
+    """``path -> (added, deleted)`` lines per file; a binary file counts as ``(0, 0)``."""
+    base_ref = resolve_commit(repo_root, base_ref, "base")
+    head = resolve_commit(repo_root, head, "head")
+    dots = "..." if merge_based else ".."
+    out = _git(
+        repo_root, "diff", "--numstat", "-z", "-M", f"{base_ref}{dots}{head}", "--",
+    )
+    parts = out.split("\0")
+    rows: dict[str, tuple[int, int]] = {}
+    index = 0
+    while index < len(parts) and parts[index]:
+        added, _tab, rest = parts[index].partition("\t")
+        deleted, _tab, path = rest.partition("\t")
+        if not path:  # a rename: the next two fields are the old and the new path
+            path = parts[index + 2] if index + 2 < len(parts) else ""
+            index += 3
+        else:
+            index += 1
+        if path:
+            rows[path] = (int(added) if added.isdigit() else 0,
+                          int(deleted) if deleted.isdigit() else 0)
+    return rows
+
+
 class BlobReader:
     """A reader of files' bytes at one commit: ``reader(path)`` is the bytes or ``None``.
 
@@ -696,6 +725,12 @@ def is_migration(path: str) -> bool:
     return bool(_MIGRATION_RE.search(path))
 
 
+def _signature(node: Any) -> tuple[str, str]:
+    """A function's parameters and return type as parsed, whitespace folded."""
+    return (" ".join((node.params or "").split()),
+            " ".join((node.return_type or "").split()))
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
 
@@ -844,6 +879,14 @@ class FileReport:
     added_is_test: bool = False
     #: For an added file: the names of the classes it extends or implements.
     added_bases: list[str] = field(default_factory=list)
+    #: Lines of the file at the head (0 when it was not read).
+    lines: int = 0
+    #: Changed functions whose parameters or return type differ from the base's.
+    signature_changed: list[str] = field(default_factory=list)
+    #: Removed symbol name to the base-graph qualified names it had.
+    removed_nodes: dict[str, list[str]] = field(default_factory=dict)
+    #: Removed symbol name to how many production symbols outside the changed files use it.
+    removed_callers: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.untested is None:
@@ -1268,6 +1311,7 @@ def analyse(
                     parsed_count += 1
                     head_nodes, head_edges = nodes, edges
                     head_text = blob.decode("utf-8", errors="replace")
+                    report.lines = head_text.count("\n") + 1
                     head_symbols = [n for n in nodes if n.kind in _SYMBOL_KINDS]
                     head_endpoints = [n for n in nodes if n.kind == "Endpoint"]
                     head_endpoint_nodes.extend(_as_graph_node(n) for n in head_endpoints)
@@ -1317,6 +1361,10 @@ def analyse(
                 sym.line_start <= end and sym.line_end >= start for start, end in file_ranges
             ):
                 report.changed.append(sym.name)
+                if sym.kind == "Function" and not sym.is_test and _signature(sym) not in {
+                    _signature(m) for m in matches
+                }:
+                    report.signature_changed.append(sym.name)
                 touched_spans.append((sym.line_start or 0, sym.line_end or 0))
                 report.seeds.extend(m.qualified_name for m in matches)
                 report.changed_qns.extend(m.qualified_name for m in matches)
@@ -1330,6 +1378,10 @@ def analyse(
             if key not in head_keys:
                 report.removed.append(key[1])
                 report.seeds.extend(n.qualified_name for n in nodes_)
+                if key[0] != "Test":
+                    report.removed_nodes.setdefault(key[1], []).extend(
+                        n.qualified_name for n in nodes_
+                    )
         report.new_symbols = collect_new_symbols(
             change.path, head_nodes, head_edges, head_text, added_keys,
         )
@@ -1384,6 +1436,21 @@ def analyse(
                 production += 1
         report.reached, report.reached_tests = production, tests
         report.same_repo_files = len(files)
+        if report.removed_nodes:
+            reads.prefetch_incoming([q for qs in report.removed_nodes.values() for q in qs])
+            users_of = {
+                name: {s for q in qs for k, s in reads.incoming(q) if k not in _NON_USE_EDGES}
+                for name, qs in report.removed_nodes.items()
+            }
+            reads.prefetch_nodes([s for users in users_of.values() for s in users])
+            for name, users in users_of.items():
+                outside = 0
+                for user in users:
+                    info = reads.node(user)
+                    if info is not None and not info[1] and info[0] not in changed_abs:
+                        outside += 1
+                if outside:
+                    report.removed_callers[name] = outside
         reads.prefetch_nodes(report.seeds)
         reads.prefetch_out(report.seeds)
         for qn in report.seeds:
