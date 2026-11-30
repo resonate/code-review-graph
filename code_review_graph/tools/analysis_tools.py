@@ -19,6 +19,7 @@ from ..analysis import (
 )
 from ..analysis_snapshot import RESULTS, cached_on_snapshot, file_state, in_memory_snapshot
 from ..graph_counts import graph_stamp
+from ..page_summary import paged_fields, paged_sentence
 from ..paging import make_scope, paginate, shown_range
 from ._common import (
     _get_store,
@@ -38,9 +39,12 @@ _MAX_BRIDGE_NODES = 100
 _MAX_SURPRISING = 100
 _MAX_GAPS_PER_CATEGORY = 50
 
+# ``parent_name`` is the class a member hub belongs to (two hubs can share a bare name) and
+# ``bare_name_edges`` the bare-name edges that touch it (an end that is no indexed node;
+# left out of ``total_degree``), the same number as ``resolution_split.bare_name``.
 _MINIMAL_HUB_FIELDS = (
-    "name", "kind", "total_degree", "ranking_degree", "resolved_degree", "resolved_share",
-    "data_type",
+    "name", "kind", "parent_name", "total_degree", "ranking_degree", "resolved_degree",
+    "resolved_share", "bare_name_edges", "data_type",
 )
 # Two rows can share a bare name, so a minimal row also says where it is.
 _MINIMAL_BRIDGE_FIELDS = ("name", "qualified_name", "file", "kind", "betweenness")
@@ -160,7 +164,9 @@ def get_hub_nodes_func(
         top_n: Number of top hubs to return (default 10, capped at 100).
         max_results: Canonical name for ``top_n``; wins when both are given.
         detail_level: "standard" (default) returns full node data;
-            "minimal" returns only name, kind, and total_degree.
+            "minimal" returns name, kind, parent_name (the owning class), the degree
+            counts and bare_name_edges (edges touching the hub whose other end is only a
+            name, left out of total_degree).
         cursor: ``next_cursor`` from the previous reply, to read the next
             page of the ranking. Omit it for the first page. A cursor is
             opaque and only valid for the same graph.
@@ -273,6 +279,7 @@ def get_hub_nodes_func(
                     "so total_degree is not strictly descending)"
                 )
                 + shown_range(page)
+                + paged_sentence(page)
                 + _generated_note(include_generated, stats)
                 + _data_types_note(exclude_data_types, stats)
             ),
@@ -283,6 +290,7 @@ def get_hub_nodes_func(
             "total": total,
             "truncated": page.truncated,
             **page.fields(),
+            **paged_fields(page),
             "next_tool_suggestions": [
                 "get_impact_radius_tool -- check blast radius of a hub",
                 "query_graph_tool callers_of -- see what calls a hub",
@@ -380,6 +388,7 @@ def get_bridge_nodes_func(
             "summary": (
                 f"{total} bridge node(s) ranked by betweenness"
                 + shown_range(page)
+                + paged_sentence(page)
                 + _generated_note(include_generated, stats)
             ),
             "generated_excluded": stats.get("generated_excluded", 0),
@@ -388,6 +397,7 @@ def get_bridge_nodes_func(
             "total": total,
             "truncated": page.truncated,
             **page.fields(),
+            **paged_fields(page),
             "next_tool_suggestions": [
                 "get_hub_nodes_tool -- find most connected nodes",
                 "get_impact_radius_tool -- check blast radius",
@@ -604,6 +614,7 @@ def get_surprising_connections_func(
                 f"{total} surprising connection(s) ranked by surprise score, ties by "
                 "combined endpoint degree"
                 + shown_range(page)
+                + paged_sentence(page)
                 + _generated_note(include_generated, stats)
             ),
             "generated_excluded": stats.get("generated_excluded", 0),
@@ -612,6 +623,7 @@ def get_surprising_connections_func(
             "total": total,
             "truncated": page.truncated,
             **page.fields(),
+            **paged_fields(page),
             "next_tool_suggestions": [
                 "get_architecture_overview_tool -- community structure",
                 "query_graph_tool callers_of -- trace the coupling",

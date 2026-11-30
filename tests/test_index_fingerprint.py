@@ -22,7 +22,7 @@ PACKAGE_ROOT = Path(code_review_graph.__file__).parent
 QUERY_ONLY = {
     # read-side analysis, review and refactor tooling
     "analysis", "analysis_snapshot", "graph_counts", "change_details", "changes", "graph_diff",
-    "hints", "impact_units",
+    "hints", "impact_units", "page_summary",
     "neighbourhood", "flow_depth",
     "new_code", "pr_blast_radius", "pr_scope_cache", "prompts", "refactor", "uncertainty",
     "exports",
