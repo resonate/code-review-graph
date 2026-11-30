@@ -664,6 +664,15 @@ class _Resolver:
                         if sent is not None:
                             target = sent[0]
                             bubbled = {"ember_bubbled": "send_action", "ember_via": sent[1]}
+                    elif (target is None and match
+                            and not isinstance(extra.get("ember_send_action"), str)
+                            and match.group(1) != "sendAction"):
+                        # ``this.onSave()`` / ``this.onSave?.()`` with no member
+                        # ``onSave`` on the chain: the closure a template passed.
+                        passed = bubbling.closure_call_target(path, match.group(1))
+                        if passed is not None:
+                            target = passed[0]
+                            bubbled = {"ember_bubbled": "closure_call", "ember_via": passed[1]}
                 elif extra.get("ember_this") == "method":
                     # A method and an action of this file share the name.
                     match = _THIS_CALL_RE.match(str(extra.get("member_call", "")))

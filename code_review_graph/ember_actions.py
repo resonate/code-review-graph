@@ -2,7 +2,7 @@
 
 :mod:`code_review_graph.ember_resolver` binds ``this.send('x')`` to the action
 ``x`` of the sender's own class, its mixins or its parent. This module answers
-the two cases that leave the class (round 17):
+the cases that leave the class (round 17):
 
 * ``this.sendAction('onSave')`` in a component runs what the template that
   invokes the component passed as ``onSave``:
@@ -19,6 +19,12 @@ the two cases that leave the class (round 17):
     that component;
   - an invocation that does not pass ``onSave`` uses the component's own
     default (``onSave: 'save'`` in the class), sent to the template's owner.
+
+* ``this.onSave()`` / ``this.onSave?.()`` in a classic component with no member
+  ``onSave`` on its chain calls what the template passed (round 19). Only a
+  value that can be called is followed: ``(action "save")``,
+  ``(route-action "save")`` or a property passed on that leads to one of those
+  or to a method; never a quoted name or a class default name.
 
 * ``this.send('x')`` in a controller or a route with no action ``x`` goes to
   the router, which asks the active routes, deepest first.
@@ -478,18 +484,24 @@ class ActionBubbling:
         return out if len(out) == 1 else None
 
     def _value_handlers(self, template: str, code: str, depth: int,
-                        sent_to: Optional[tuple]) -> Optional[set[str]]:
+                        sent_to: Optional[tuple],
+                        closures_only: bool = False) -> Optional[set[str]]:
         """Handlers an argument value written in *template* stands for; None = unknown.
 
         *sent_to* is the owner of the template that invokes the component calling
         ``sendAction``: a NAME, wherever it was first written, is sent there.
         None when that component was given another ``target``.
+
+        *closures_only*: the value is CALLED (``this.onSave()``), so a name is
+        not followed at any level: a string cannot be called.
         """
         owner = self._owner(template)
         kind, _, name = code.partition(":")
         if owner is None or not name:
             return None
         if kind == "s":
+            if closures_only:
+                return None
             return self._owner_action(sent_to, name, True) if sent_to else None
         if kind == "a":
             return self._owner_action(owner, name, False)
@@ -503,11 +515,13 @@ class ActionBubbling:
         # ``onSave=onSave``: what each class this template renders for was given.
         out: set[str] = set()
         for user in self._descendants(owner[1]):
-            out |= self._argument_handlers(user, name, depth + 1, sent_to, kind == "p")
+            out |= self._argument_handlers(
+                user, name, depth + 1, sent_to, kind == "p", closures_only)
         return out
 
     def _argument_handlers(self, component: str, attr: str, depth: int,
-                           sent_to: Optional[tuple], own_members: bool) -> set[str]:
+                           sent_to: Optional[tuple], own_members: bool,
+                           closures_only: bool = False) -> set[str]:
         """Handlers the property *attr* of *component* stands for when its template
         passes it on to a child: over the invocations of *component*.
 
@@ -521,11 +535,12 @@ class ActionBubbling:
         for template, _line, args in self._load_invocations().get(component, ()):
             code = args.get(attr)
             if code is None:
-                if state != "value" or value is None or ARGS_TRUNCATED in args:
+                if (closures_only or state != "value" or value is None
+                        or ARGS_TRUNCATED in args):
                     continue
                 # The class default, a name.
                 code = "s:" + value
-            found = self._value_handlers(template, str(code), depth, sent_to)
+            found = self._value_handlers(template, str(code), depth, sent_to, closures_only)
             if found:
                 out |= found
         return out
@@ -540,7 +555,21 @@ class ActionBubbling:
                 return False
         return True
 
-    def send_action_target(self, path: str, attr: str) -> Optional[tuple[str, str]]:
+    def closure_call_target(self, path: str, attr: str) -> Optional[tuple[str, str]]:
+        """(handler, first template) of ``this.attr()`` written in *path*, when
+        ``attr`` is no member of the class and a template passes it in.
+
+        Only a value that can be called counts: ``(action "x")``,
+        ``(route-action "x")``, or a property or an argument passed on
+        (``onSave=onSave``, ``(action onSave)``, ``@onSave``) that leads to one
+        of those or to a method. A quoted name (``onSave="save"``) and the
+        class's own default name are strings, which ``sendAction`` sends and a
+        call cannot run: they are never followed here.
+        """
+        return self.send_action_target(path, attr, closures_only=True)
+
+    def send_action_target(self, path: str, attr: str,
+                           closures_only: bool = False) -> Optional[tuple[str, str]]:
         """(handler, first template) of ``this.sendAction(attr)`` written in *path*."""
         targets: set[str] = set()
         via: list[str] = []
@@ -549,18 +578,26 @@ class ActionBubbling:
             if role is None or role[1] != "component":
                 continue
             state, value = self._prop(user, attr)
+            if closures_only and state == "method" and value is not None:
+                # A subclass has its own method of that name, which the call
+                # runs there: one more handler, so the call site stays unbound
+                # unless every other one agrees.
+                targets.add(value)
             for template, line, args in self._load_invocations().get(user, ()):
                 code = args.get(attr)
                 if code is None:
                     # Not passed: the class's own default, when it is a name.
-                    if state != "value" or value is None or ARGS_TRUNCATED in args:
+                    if (closures_only or state != "value" or value is None
+                            or ARGS_TRUNCATED in args):
                         continue
                     code = "s:" + value
-                sent_to = self._owner(template) if self._names_go_to_owner(user, args) else None
-                found = self._value_handlers(template, str(code), 0, sent_to)
+                sent_to = None if closures_only else (
+                    self._owner(template) if self._names_go_to_owner(user, args) else None)
+                found = self._value_handlers(template, str(code), 0, sent_to, closures_only)
                 if found:
                     targets |= found
                     via.append(f"{template}:{line}")
-        if len(targets) != 1:
+        if len(targets) != 1 or not via:
+            # No template passed it (a subclass method alone is not a closure).
             return None
         return next(iter(targets)), sorted(via)[0]
