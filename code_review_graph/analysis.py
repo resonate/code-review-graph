@@ -479,6 +479,7 @@ def find_hub_nodes(
             "name": _sanitize_name(n.name),
             "qualified_name": n.qualified_name,
             "kind": n.kind,
+            "parent_name": _sanitize_name(n.parent_name) if n.parent_name else None,
             "file": n.file_path,
             "in_degree": ind,
             "out_degree": outd,
@@ -491,6 +492,7 @@ def find_hub_nodes(
             ),
             "community_id": community_map.get(qn),
             "data_type": data_type,
+            "bare_name_edges": bare.get(qn, 0),
             "resolution_split": {"direct": total, "bare_name": bare.get(qn, 0)},
         })
 

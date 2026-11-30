@@ -476,6 +476,8 @@ class PullRequestScopeNotes(list):  # type: ignore[type-arg]
         self.added_limit: int | None = None
         self.added_unread: int = 0
         self.timings: dict[str, int] = {}
+        #: ``base_resolved``, ``head_resolved``, ``merge_base``, ``base_kind`` of the load.
+        self.commits: dict[str, Any] = {}
 
 
 def _pull_request_scope(
@@ -501,7 +503,10 @@ def _pull_request_scope(
         base=loaded["base_ref"], head=loaded["head_sha"],
     )
     if isinstance(notes, PullRequestScopeNotes):
+        from .pr_tools import resolved_commit_fields
+
         notes.timings = dict(loaded.get("timings") or {})
+        notes.commits = resolved_commit_fields(loaded, None if base == "HEAD~1" else base)
     if isinstance(notes, PullRequestScopeNotes) and loaded.get("found"):
         notes.added_files = [
             (r.path, r.added_calls, r.added_imports, r.added_is_test, r.added_bases)

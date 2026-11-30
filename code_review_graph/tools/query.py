@@ -66,6 +66,7 @@ from ..incremental import (
     get_db_path,
     path_within_repo,
 )
+from ..page_summary import page_row_fields, page_row_sentence, paged_fields, paged_sentence
 from ..paging import CursorError, Page, make_scope, paginate, shown_range
 from ..parser import (
     _TEST_RUNNER_NAMES,
@@ -259,23 +260,60 @@ def _ambiguity_reason(
     return reason
 
 
+#: Candidates one ambiguous ``callers_of`` summary names; the rest are counted.
+AMBIGUOUS_SUMMARY_CANDIDATES = 10
+
+
 def _ambiguous_callers_summary(
     target: str, candidate_count: int, counts: dict[str, int], ranked: list[dict[str, Any]],
-    reason: str = "",
+    reason: str = "", relative_to: Path | None = None,
 ) -> str:
-    """One sentence that cannot be read as "no callers" when the name is shared."""
+    """One sentence that cannot be read as "no callers" when the name is shared.
+
+    Names up to ``AMBIGUOUS_SUMMARY_CANDIDATES`` candidates, the ones with the most direct
+    callers first (ties keep the match-quality order), and says how many more there are.
+    With *relative_to* (the compact reply) a name is written from the repository root, which
+    a target also accepts (``path/file::name``); ``candidates`` holds the full names.
+    """
+    named = _summary_candidates(counts, ranked)
+    prefix = f"{relative_to.as_posix().rstrip('/')}/" if relative_to is not None else ""
+
+    def short(name: str) -> str:
+        return name[len(prefix):] if prefix and name.startswith(prefix) else name
+
     shown = ", ".join(
-        f"{_sanitize_name(str(row.get('qualified_name')))}: "
+        f"{_sanitize_name(short(str(row.get('qualified_name'))))}: "
         f"{counts.get(str(row.get('qualified_name')), 0)}"
-        for row in ranked[:5]
+        for row in named
     )
+    more = max(candidate_count, len(ranked)) - len(named)
     return (
         f"AMBIGUOUS, not 'no callers': '{_sanitize_name(target)}' matches {candidate_count} "
         f"node(s){f' ({reason})' if reason else ''} and no rows are returned until one is "
-        "chosen. Direct callers per candidate: "
-        f"{shown}{' ...' if len(ranked) > 5 else ''}. Re-run with a qualified_name from "
-        "candidates (or file_hint)."
+        f"chosen. Direct callers per candidate ({len(named)} of "
+        f"{max(candidate_count, len(ranked))} shown): "
+        f"{shown}{f', and {more} more' if more > 0 else ''}. Re-run with a qualified_name "
+        "from candidates (or file_hint)."
     )
+
+
+def _summary_candidates(
+    counts: dict[str, int], ranked: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The candidates an ambiguous ``callers_of`` summary names, most direct callers first."""
+    return sorted(
+        ranked, key=lambda row: -counts.get(str(row.get("qualified_name")), 0),
+    )[:AMBIGUOUS_SUMMARY_CANDIDATES]
+
+
+def _ambiguous_candidate_counts(
+    candidate_count: int, counts: dict[str, int], ranked: list[dict[str, Any]],
+) -> dict[str, int]:
+    """``candidates_total`` and ``candidates_shown`` (named in the summary) of that reply."""
+    return {
+        "candidates_total": max(candidate_count, len(ranked)),
+        "candidates_shown": len(_summary_candidates(counts, ranked)),
+    }
 
 
 def _is_well_known_call(name: str) -> bool:
@@ -1780,8 +1818,17 @@ def get_impact_radius(
         stage_ms[stage] = stage_ms.get(stage, 0) + int((now - t_lap) * 1000)
         t_lap = now
 
+    pr_commits: dict[str, Any] = {}
+
     def with_stage_ms(reply: dict[str, Any]) -> dict[str, Any]:
         lap("build_reply")
+        if pr_commits:
+            # Which commits a ``pr`` / ``head`` scope compared, so the call can be repeated.
+            from .pr_tools import compared_sentence
+
+            reply.update(pr_commits)
+            if isinstance(reply.get("summary"), str):
+                reply["summary"] += compared_sentence(pr_commits)
         stage_ms["total"] = int((time.perf_counter() - t_call) * 1000)
         reply["stage_ms"] = dict(stage_ms)
         return reply
@@ -1797,6 +1844,7 @@ def get_impact_radius(
             changed_files, base = _pull_request_scope(
                 store, root, pr, head, base, max_depth, scope_notes,
             )
+            pr_commits.update(scope_notes.commits)
             added_info = (
                 _resolve_added_files(
                     store, scope_notes.added_files, root, scope_notes.added_unread,
@@ -2643,8 +2691,12 @@ def query_graph(
                         if pattern == "callers_of":
                             counts = _direct_caller_counts(store, candidates)
                             caller_fields["total_direct_callers"] = sum(counts.values())
+                            caller_fields.update(_ambiguous_candidate_counts(
+                                candidate_count, counts, ranked,
+                            ))
                             summary_text = _ambiguous_callers_summary(
                                 target, candidate_count, counts, ranked, why_ambiguous,
+                                relative_to=root,
                             )
                         return {
                             "status": "ambiguous",
@@ -2677,6 +2729,9 @@ def query_graph(
                                     str(ranked_row.get("qualified_name")), 0,
                                 )
                             caller_fields["total_direct_callers"] = sum(counts.values())
+                            caller_fields.update(_ambiguous_candidate_counts(
+                                candidate_count, counts, ranked,
+                            ))
                             summary_text = _ambiguous_callers_summary(
                                 target, candidate_count, counts, ranked, why_ambiguous,
                             )
@@ -3422,6 +3477,10 @@ def query_graph(
             ) + f", {results_omitted} omitted"
         elif results_omitted:
             summary += f" — showing {len(results)}, {results_omitted} omitted"
+        # The same three facts as the fields: how many rows exist, how many are here, and
+        # that a cursor reads the rest.
+        row_fields = page_row_fields(len(results), total_results, page_offset, page.next_cursor)
+        summary += page_row_sentence(len(results), total_results, page_offset, page.next_cursor)
         paging_hint: str | None = None
         if size_state["cut"]:
             summary += (
@@ -3526,6 +3585,7 @@ def query_graph(
                 "results_omitted": results_omitted,
                 "results": minimal_results,
                 **page.fields(),
+                **row_fields,
             }
             if pattern == "callees_of":
                 # The same totals the standard reply carries: a minimal page cut at 5 rows
@@ -3574,6 +3634,7 @@ def query_graph(
             "results": results,
             "edges": edges_out,
             **page.fields(),
+            **row_fields,
         }
         if pattern == "callees_of":
             response["results_total"] = total_results
@@ -4330,6 +4391,7 @@ def find_large_functions(
             f"Found {total} {kind_label} node(s) with >= {min_lines} lines"
             + (f" matching '{file_path_pattern}'" if file_path_pattern else "")
             + shown_range(page)
+            + paged_sentence(page)
             + (":" if not minimal else "; see results."),
         ]
         if not minimal:
@@ -4364,6 +4426,7 @@ def find_large_functions(
             "include_tests": include_tests,
             "results": results,
             **page.fields(),
+            **paged_fields(page),
         }
     finally:
         store.close()
@@ -4501,7 +4564,15 @@ def traverse_graph_func(
             traversal, offset + len(traversal) + (1 if more else 0), offset,
             len(traversal), len(traversal), cursor, scope, stamp,
         )
+        # A cut walk has no known length, so ``rows_total`` is null then; a walk that ended
+        # on a later page knows it (the rows before this page plus this page).
+        walk_total = None if more else offset + len(traversal)
+        walk_rows = (len(traversal), walk_total, offset, page.next_cursor)
         return {
+            "summary": (
+                f"Walked {len(traversal)} node(s) from '{_sanitize_name(start_qn)}' "
+                f"({mode}, max_depth {depth})" + page_row_sentence(*walk_rows)
+            ),
             "start_node": _sanitize_name(start_qn),
             # The start node is a search answer; the embedding side is skipped without a
             # word when it is unavailable, so which paths picked it explains a changed walk.
@@ -4513,6 +4584,7 @@ def traverse_graph_func(
             "traversal": traversal,
             "truncated": approx_tokens > token_budget,
             **page.fields(),
+            **page_row_fields(*walk_rows),
             "next_tool_suggestions": [
                 "query_graph_tool callers_of"
                 " -- focused relationship query",

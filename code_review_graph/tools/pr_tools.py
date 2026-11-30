@@ -161,6 +161,56 @@ def _external_callers(
     return rows, info
 
 
+def resolved_commit_fields(
+    loaded: dict[str, Any], base_arg: str | None, last_commit: bool = False,
+) -> dict[str, Any]:
+    """The commits one comparison used, so a caller can repeat it exactly.
+
+    ``base_resolved`` and ``head_resolved`` are the full commit ids of the two sides.
+    ``merge_base`` is the commit they last share (null when Git cannot say, as in a shallow
+    clone); ``compared_from`` names the side the changed files were diffed from: the merge
+    base when Git has it, else the base itself. ``base_kind`` says what ``base`` was:
+    ``branch`` (a branch name was passed), ``commit`` (a commit id was passed, or the last
+    commit's parent was used) or ``default`` (nothing was passed: the remote's default
+    branch).
+    """
+    base_sha = loaded.get("base_ref")
+    common = loaded.get("merge_base")
+    if last_commit:
+        kind = "commit"
+    elif not base_arg:
+        kind = "default"
+    elif pbr._COMMIT_RE.fullmatch(base_arg) or pbr._ABBREVIATED_SHA.fullmatch(base_arg):
+        # The same test ``_fetch_base`` uses to read ``base`` as a commit id first.
+        kind = "commit"
+    else:
+        kind = "branch"
+    return {
+        "base_resolved": base_sha,
+        "head_resolved": loaded.get("head_sha"),
+        "merge_base": common,
+        "compared_from": "merge_base" if common and loaded.get("merge_based", True) else "base",
+        "base_kind": kind,
+    }
+
+
+def compared_sentence(fields: dict[str, Any]) -> str:
+    """One sentence naming the commits compared (short ids; the fields hold the full ones)."""
+    base, head = fields.get("base_resolved"), fields.get("head_resolved")
+    if not base or not head:
+        return ""
+    common = fields.get("merge_base")
+    kind = {
+        "default": "the default branch", "branch": "the base branch",
+        "commit": "the base commit",
+    }.get(str(fields.get("base_kind")), "the base")
+    shared = (
+        f"merge base {str(common)[:12]}" if common
+        else "no merge base known, so the two were compared directly"
+    )
+    return f"\nCompared head {str(head)[:12]} with {kind} at {str(base)[:12]} ({shared})."
+
+
 def _base_fields(loaded: dict[str, Any], base_given: bool, last_commit: bool) -> dict[str, Any]:
     """The base the pull request was compared with: ``base_sha`` and ``base_ref`` (read-only Git).
 
@@ -290,6 +340,8 @@ def pr_blast_radius_func(
                     "notes": scope_notes,
                     "base_sha": None, "base_ref": None,
                     "base_ref_reason": "there is no parent commit to compare with",
+                    "base_resolved": None, "head_resolved": None, "merge_base": None,
+                    "base_kind": "commit",
                 })
             last_commit = base is None
             base = base or parent
@@ -304,6 +356,7 @@ def pr_blast_radius_func(
         for key, value in (loaded.get("timings") or {}).items():
             stage_ms[f"scope_{key}"] = value
         base_info = _base_fields(loaded, base_given, last_commit)
+        base_info.update(resolved_commit_fields(loaded, base, last_commit))
         if last_commit:
             # The parent commit is not a branch the caller named, so the "stacked pull
             # request" comparison with the default branch does not apply.
@@ -343,6 +396,7 @@ def pr_blast_radius_func(
             files_limit=files_limit, cursor=cursor, scope=scope,
         )
         result.update(base_info)
+        result["summary"] += compared_sentence(base_info)
         result.update(_not_indexed_counts(store, root, loaded["found"]["files"]))
         if not cursor:
             _attach_unit_dependents(store, root, loaded["changes"], result)
@@ -501,6 +555,7 @@ def _load_pull_request(
         # The head is an ancestor of the base (or is it): the graph, built at the base,
         # already holds everything the pull request holds.
         "already_merged": common is not None and common == head_sha,
+        "merge_base": common, "merge_based": merge_based,
         "base_name": base_name,
         # Milliseconds: ``fetch`` (refs and objects), ``diff`` (file list, merge base),
         # ``parse`` (reads, in-memory parse, graph comparison).

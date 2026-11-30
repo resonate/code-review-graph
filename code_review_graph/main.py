@@ -1973,8 +1973,8 @@ async def get_hub_nodes_tool(
         top_n: Deprecated alias of max_results. Default: 10.
         repo_root: Absolute path of a registered repo (list_repos_tool). Required on the
             multi-repo server; otherwise auto-detected.
-        detail_level: "standard" for full node data, "minimal" for name,
-            kind, and total_degree only. Default: standard.
+        detail_level: "standard" for full node data, "minimal" for name, kind,
+            parent_name (owning class), degree counts and bare_name_edges. Default: standard.
         cursor: The ``next_cursor`` of a previous reply, to read the next page.
             Omit it for the first page.
         include_tests: Include test methods and test files. Default: false,
@@ -2571,6 +2571,9 @@ async def pr_blast_radius_tool(
             A full commit SHA, or a branch the checkout lacks, is fetched from origin first.
         base: The branch the pull request merges into. Default: the remote's default branch.
             With no ``pr`` and no ``head`` it is the start of the range ending at HEAD.
+            A commit id works too. The reply says what was compared: ``base_resolved``,
+            ``head_resolved`` and ``merge_base`` (full commit ids) and ``base_kind``
+            (``branch``, ``commit`` or ``default``).
         depth: Deprecated alias of max_depth.
         include_external: Join the affected endpoints to the client calls of the other
             registered repos. Default: True.

@@ -262,7 +262,10 @@ def test_query_graph_first_page_keeps_its_summary(repo):
     root, _ = repo
     first = query(root)(max_results=10)
     assert first["results_omitted"] == COUNT - 10 and "offset" not in first
-    assert first["summary"].endswith(f"— showing 10, {COUNT - 10} omitted")
+    assert f"— showing 10, {COUNT - 10} omitted" in first["summary"]
+    assert first["summary"].endswith(
+        f"[rows_shown=10 of rows_total={COUNT}; pass next_cursor as cursor for the next page]"
+    )
     second = query(root)(max_results=10, cursor=first["next_cursor"])
     assert second["offset"] == 10
     assert "— showing 11-20, 50 omitted" in second["summary"]
