@@ -582,3 +582,65 @@ def test_the_reply_carries_a_size_signal_with_line_counts(pull_request):
 def test_the_reach_walks_four_hops_by_default(pull_request):
     assert run(pull_request)["depth"] == 4
     assert run(pull_request, depth=2)["depth"] == 2
+
+
+# --- what is not a change other code can depend on: tooling settings and tests ------------
+
+TOOLING_BASE = {
+    "app/vendors.py": "def vendors():\n    return []\n",
+    ".claude/learning-judge.json": '{"rules": [{"id": "a", "title": "one"}]}\n',
+    ".github/workflows/ci.yml": "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-22.04\n",
+}
+TOOLING_PR = {
+    ".claude/learning-judge.json": '{"rules": [{"id": "a", "title": "two"}]}\n',
+    ".github/workflows/ci.yml": "name: ci\non: push\njobs:\n  build:\n    runs-on: ubuntu-24.04\n",
+    "tests/test_vendors.py": "def test_vendors_is_empty():\n    assert True\n",
+}
+
+
+def tooling_pull_request(tmp_path, registry, extra=None):
+    repo = (tmp_path / "tooling").resolve()
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    for rel, text in TOOLING_BASE.items():
+        write(repo, rel, text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    with GraphStore(get_db_path(repo)) as store:
+        full_build(repo, store)
+    registry.register(str(repo), alias="tooling")
+    git(repo, "checkout", "-q", "-b", "pr")
+    for rel, text in {**TOOLING_PR, **(extra or {})}.items():
+        write(repo, rel, text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "pr")
+    git(repo, "checkout", "-q", "main")
+    return repo
+
+
+def test_tooling_settings_and_added_tests_do_not_make_a_pull_request_cross_component(
+    tmp_path, registry,
+):
+    repo = tooling_pull_request(tmp_path, registry)
+    result = run(repo)
+    config_files = {row["file"] for row in result["config_changes"]}
+    assert not any(f.startswith(".claude/") for f in config_files)
+    assert ".github/workflows/ci.yml" in config_files  # a workflow is still a contract
+    assert result["change_kind"]["kind"] == "internal"
+    assert result["change_kind"]["additive_total"] == 0
+    # The test file's symbol is still reported as added; it just does not set the kind.
+    assert file_row(result, "tests/test_vendors.py")["added_symbols"] >= 1
+
+
+def test_rows_a_migration_inserts_make_the_pull_request_additive_and_are_listed(
+    tmp_path, registry,
+):
+    sql = "INSERT INTO vendor (id, name) VALUES (7, 'triton');\n"
+    repo = tooling_pull_request(
+        tmp_path, registry, {"src/main/resources/db/migration/V2__triton.sql": sql},
+    )
+    result = run(repo)
+    assert [(r["change"], r["target"]) for r in result["schema_changes"]] == [
+        ("insert into", "vendor")]
+    assert result["change_kind"]["kind"] == "additive"
+    assert [r["rule"] for r in result["change_kind"]["additive"]] == ["migration adds data"]

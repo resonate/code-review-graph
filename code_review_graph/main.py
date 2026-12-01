@@ -2640,7 +2640,7 @@ async def pr_blast_radius_tool(
         "pr_blast_radius_tool",
         lambda: pr_blast_radius_func(
             pr=pr, head=head, base=base,
-            depth=_pick(max_depth, depth, "depth", used, alias_default=3),
+            depth=_pick(max_depth, depth, "depth", used, alias_default=4),
             include_external=include_external, repo_root=root,
             files_limit=_pick(max_files, files_limit, "files_limit", used, alias_default=50),
             cursor=cursor,

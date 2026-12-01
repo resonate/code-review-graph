@@ -1895,10 +1895,13 @@ adds, removes or reaches, or whose handler it adds or changes, each with `extern
 the other endpoints of the changed files, which are not affected and whose callers are not counted. `config_changes`
 lists the YAML, JSON and Spring `.properties` paths the pull request adds, changes or removes (`change`, `kind`, `path`,
 `line`, `value_type`; values are compared by hash and never returned; at most 200 per file, 1000 in all, 50 files, with
-`config_changes_truncated`). A pull request whose head is already an ancestor of the base answers `already_merged: true`
+`config_changes_truncated`; settings files of agent and editor tooling such as `.claude/`, `.vscode/` and `.idea/` are
+left out, while `.github/` workflows and actions are listed). A pull request whose head is already an ancestor of the base answers `already_merged: true`
 and a summary saying the graph already includes it. `external_callers` lists the client calls in the other registered
 repos (Feign, JavaScript and TypeScript) that reach them, read from each repo's stored endpoint index. `schema_changes`
-lists the DDL in migration files the pull request adds or changes. `notes` states what the answer rests on: a stacked
+lists the statements in migration files the pull request adds or changes: DDL (create, alter, drop) and data statements
+(`insert into`, `update`, `delete from`, `truncate`), each target once per file. Inserted rows make the pull request
+`additive`; the other data statements are listed but not judged. A symbol added in a test file does not make it additive. `notes` states what the answer rests on: a stacked
 pull request (pass its parent as `base`; the reply then also says how many files differ from the default branch), a shallow
 clone without a merge base, Python routes whose router prefix sits in a file the pull request does not touch, and files
 that could not be parsed. At most 300 files are parsed per request. `files`, `contract_changes`, `endpoints`,

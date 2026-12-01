@@ -91,6 +91,14 @@ _SQL_STATEMENT_RE = re.compile(
     r"(?:\s+if\s+exists)?)\s+([\w.\"]+)",
     re.IGNORECASE,
 )
+#: A data statement at the start of a statement (the start of a line, or right after a ``;``),
+#: so a clause inside another statement is not read as one.
+_SQL_DATA_RE = re.compile(
+    r"(?:^|;)[ \t]*(insert\s+into|update|delete\s+from|truncate(?:\s+table)?)\s+"
+    r"(?!set\b)([\w.\"]+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]*@")
@@ -714,9 +722,24 @@ _CONTAINER_TYPES = frozenset({"mapping", "object", "array", "sequence", "mixed"}
 _TRAILING_COMMENT_RE = re.compile(r"\s+#.*$")
 
 
+#: Folders of agent and editor tooling settings. No runtime, build or pipeline reads them, so a
+#: changed key there reaches no other code. ``.github`` is not listed: a workflow or an action
+#: is a CI and deploy contract (triggers, permissions, secrets), so its paths still count.
+_TOOLING_DIRS = frozenset({
+    ".claude", ".gemini", ".qoder", ".codebuddy", ".codex", ".cursor", ".windsurf",
+    ".vscode", ".idea",
+})
+
+
 def is_config_file(path: str) -> bool:
-    """A YAML, JSON or ``.properties`` file whose paths a pull request review lists."""
-    name = path.rsplit("/", 1)[-1].lower()
+    """A YAML, JSON or ``.properties`` file whose paths a pull request review lists.
+
+    Settings files of agent and editor tooling (``.claude/``, ``.vscode/`` and the like, at
+    any depth) are left out; ``.github/`` workflows are not.
+    """
+    *folders, name = path.lower().split("/")
+    if any(folder in _TOOLING_DIRS for folder in folders):
+        return False
     return name.endswith(_CONFIG_SUFFIXES) and name not in _CONFIG_SKIP_NAMES
 
 
@@ -877,6 +900,9 @@ class FileReport:
     added_imports: list[str] = field(default_factory=list)
     #: For an added file: whether it is test code (a test path, or every symbol a test).
     added_is_test: bool = False
+    #: For any file: whether its path is a test file. Symbols added in one are test code, not
+    #: a change other code can depend on.
+    is_test_file: bool = False
     #: For an added file: the names of the classes it extends or implements.
     added_bases: list[str] = field(default_factory=list)
     #: Lines of the file at the head (0 when it was not read).
@@ -1027,11 +1053,29 @@ def reach_from(
 
 
 def sql_changes(path: str, text: str, limit: int = 25) -> list[dict[str, str]]:
-    """The DDL statements a migration file holds, as ``{"file", "change", "target"}``."""
-    rows: list[dict[str, str]] = []
+    """The statements a migration file holds, as ``{"file", "change", "target"}``.
+
+    DDL (create, alter, drop) is read anywhere in the text; data statements (insert, update,
+    delete, truncate) only where a statement starts, so ``ON DELETE CASCADE`` and
+    ``DO UPDATE SET`` are not read as one. Comments are removed first. Repeats of the same
+    statement on the same target are listed once, so a file of many inserts into one table
+    cannot push the rest out of *limit*.
+    """
+    text = _SQL_COMMENT_RE.sub(" ", text)
+    found: list[tuple[int, str, str]] = []
     for match in _SQL_STATEMENT_RE.finditer(text):
-        change = " ".join(match.group(1).lower().split())
-        rows.append({"file": path, "change": change, "target": match.group(2).strip('"')})
+        found.append((match.start(), match.group(1), match.group(2)))
+    for match in _SQL_DATA_RE.finditer(text):
+        found.append((match.start(1), match.group(1), match.group(2)))
+    rows: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for _start, statement, target in sorted(found, key=lambda item: item[0]):
+        change = " ".join(statement.lower().split())
+        target = target.strip('"')
+        if (change, target) in seen:
+            continue
+        seen.add((change, target))
+        rows.append({"file": path, "change": change, "target": target})
         if len(rows) >= limit:
             break
     return rows
@@ -1182,11 +1226,16 @@ def added_file_imports(edges: list[Any]) -> list[str]:
     return list(seen)
 
 
-def _is_test_added(absolute: str, root: Path, nodes: list[Any]) -> bool:
-    """Whether an added file is test code: a test path, or every symbol it defines a test."""
+def _is_test_path(absolute: str, root: Path) -> bool:
+    """Whether *absolute* is a test file by its path (a test directory or file name)."""
     from .parser import is_test_file
 
-    if is_test_file(absolute, root):
+    return bool(is_test_file(absolute, root))
+
+
+def _is_test_added(absolute: str, root: Path, nodes: list[Any]) -> bool:
+    """Whether an added file is test code: a test path, or every symbol it defines a test."""
+    if _is_test_path(absolute, root):
         return True
     symbols = [n for n in nodes if n.kind in _SYMBOL_KINDS]
     return bool(symbols) and all(getattr(n, "is_test", False) for n in symbols)
@@ -1271,6 +1320,7 @@ def analyse(
         base_symbols = [n for n in base_nodes if n.kind in _SYMBOL_KINDS]
         base_endpoint_nodes.extend(n for n in base_nodes if n.kind == "Endpoint")
         report = FileReport(change.path, change.status, [], [], [], [])
+        report.is_test_file = _is_test_path(absolute, root)
 
         head_symbols: list[Any] = []
         head_endpoints: list[Any] = []

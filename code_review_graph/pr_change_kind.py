@@ -9,11 +9,14 @@ to the repository's earlier pull requests, and neither uses runtime data.
 symbol removed that other production code still calls or references, a changed symbol whose
 parameters or return type differ and that production code reaches, a config key removed, a
 migration that drops something. ``additive`` when the pull request only adds (a route, a
-symbol, a config key, a table or index). ``internal`` when it only changes bodies, tests or
-files with no symbols. A reason is listed for every rule that fired, so the reading can be
-checked. Limits that matter: parameters and return types are compared as the parser read
-them (a type that is spelled differently reads as changed); a migration statement other than
-the ones the migration reader knows (``ALTER TABLE ... ALTER COLUMN``, renames) is not read.
+symbol, a config key, a table or index, rows inserted by a migration). ``internal`` when it
+only changes bodies, tests or files with no symbols. A symbol added in a test file is test code
+and does not make a pull request additive. A reason is listed for every rule that fired, so
+the reading can be checked. Limits that matter: parameters and return types are compared as
+the parser read them (a type that is spelled differently reads as changed); a migration
+statement other than the ones the migration reader knows (``ALTER TABLE ... ALTER COLUMN``,
+renames) is not read, and an ``UPDATE``, ``DELETE`` or ``TRUNCATE`` is listed but not judged
+breaking or additive.
 
 **Size.** The band is the largest of five dimensions (lines changed, files changed, symbols
 reached, endpoints affected, external callers), each cut at fixed thresholds. The raw numbers
@@ -49,13 +52,17 @@ _DESTRUCTIVE_SQL = ("drop table", "drop column", "drop view", "drop index", "dro
                     "drop sequence")
 _ADDITIVE_SQL = ("create table", "create unique index", "create index", "create view",
                  "create sequence")
+#: A data statement that adds rows other code may read (a vendor, a type, a flag). ``update``,
+#: ``delete`` and ``truncate`` are listed by the migration reader but do not set the kind: what
+#: they change, and who reads it, cannot be told from the statement.
+_ADDITIVE_DATA_SQL = ("insert into",)
 
 BASIS_KIND = (
     "Rules, in order: breaking = a route removed, a symbol removed that production code still "
     "uses, a changed symbol with different parameters or return type that production code "
     "reaches, a config key removed, a migration that drops something; additive = a route, "
-    "symbol, config key, table or index added; internal = anything else. Parameters and "
-    "return types are compared as parsed."
+    "symbol (not in a test file), config key, table, index or inserted migration rows added; "
+    "internal = anything else. Parameters and return types are compared as parsed."
 )
 BASIS_SIZE = (
     "Band = the largest of lines changed, files changed, symbols reached, endpoints affected "
@@ -163,6 +170,8 @@ def classify_change(
                 breaking.append(row)
             else:
                 internal_signature.append(row)
+        if getattr(report, "is_test_file", False):
+            continue  # a test added is not something other code can depend on
         for name in report.added:
             additive.append({"rule": "symbol added", "what": name, "file": path})
 
@@ -180,6 +189,9 @@ def classify_change(
             breaking.append({"rule": "migration drops", "what": what, "file": row.get("file")})
         elif statement.startswith(_ADDITIVE_SQL):
             additive.append({"rule": "migration adds", "what": what, "file": row.get("file")})
+        elif statement.startswith(_ADDITIVE_DATA_SQL):
+            additive.append({"rule": "migration adds data", "what": what,
+                             "file": row.get("file")})
 
     kind = "breaking" if breaking else "additive" if additive else "internal"
     breaking_rows, breaking_total = _cap(breaking)

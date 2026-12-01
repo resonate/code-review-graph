@@ -42,6 +42,18 @@ class TestChangeKind:
         assert got["kind"] == "additive"
         assert got["additive"][0]["rule"] == "symbol added"
 
+    def test_a_symbol_added_in_a_test_file_is_not_additive(self):
+        got = kind([report(path="src/test/java/FooIT.java", added=["testFoo"],
+                           is_test_file=True)])
+        assert got["kind"] == "internal"
+        assert got["additive_total"] == 0
+
+    def test_a_production_symbol_added_beside_a_test_file_still_counts(self):
+        got = kind([report(path="src/test/FooIT.java", added=["testFoo"], is_test_file=True),
+                    report(path="src/main/Foo.java", added=["foo"])])
+        assert got["kind"] == "additive"
+        assert [r["what"] for r in got["additive"]] == ["foo"]
+
     def test_a_removed_route_is_breaking_and_carries_its_callers(self):
         row = {"change": "route removed", "http_method": "GET", "route": "/v1/x", "file": "r.py"}
         got = kind(routes=[row], callers={"/v1/x": 3})
@@ -71,6 +83,14 @@ class TestChangeKind:
         changed = kind(config=[{"change": "changed", "path": "a.d", "file": "c.yml"}])
         assert (removed["kind"], added["kind"], changed["kind"]) == (
             "breaking", "additive", "internal")
+
+    def test_rows_a_migration_inserts_are_additive_but_update_and_delete_are_not_judged(self):
+        insert = kind(schema=[{"change": "insert into", "target": "vendor", "file": "m.sql"}])
+        assert insert["kind"] == "additive"
+        assert insert["additive"][0]["rule"] == "migration adds data"
+        others = kind(schema=[{"change": c, "target": "vendor", "file": "m.sql"}
+                              for c in ("update", "delete from", "truncate table")])
+        assert others["kind"] == "internal"
 
     def test_migrations(self):
         drop = kind(schema=[{"change": "drop column", "target": "t", "file": "m.sql"}])
@@ -139,6 +159,49 @@ class TestSize:
         got = self.size()
         assert set(got["thresholds"]) == set(pck.SIZE_THRESHOLDS)
         assert "not the repository's history" in got["basis"]
+
+
+@pytest.mark.parametrize("path, counted", [
+    (".claude/learning-judge.json", False),
+    (".claude/settings.local.json", False),
+    ("pkg/.claude/x.yml", False),
+    (".vscode/settings.json", False),
+    (".idea/workspace.xml", False),
+    (".github/workflows/deploy.yml", True),
+    (".github/actions/setup/action.yaml", True),
+    ("src/main/resources/application.yml", True),
+    ("claude/settings.json", True),
+    ("package-lock.json", False),
+])
+def test_tooling_settings_are_not_config_but_workflows_are(path, counted):
+    assert pbr.is_config_file(path) is counted
+
+
+def test_sql_changes_reads_inserted_rows_once_and_ignores_clauses_and_comments():
+    sql = (
+        "-- insert into commented_out (id) values (1);\n"
+        "/* delete from also_commented */\n"
+        "CREATE TABLE vendor (id int, owner int REFERENCES o(id) ON DELETE CASCADE);\n"
+        "INSERT INTO vendor (id) VALUES (1);\n"
+        "INSERT INTO vendor (id) VALUES (2);\n"
+        "INSERT INTO public.flag (id) VALUES (1)\n"
+        "  ON CONFLICT (id) DO\n  UPDATE SET id = 1;\n"
+        "UPDATE vendor SET id = 3; DELETE FROM old_vendor;\n"
+        "  update_time_is_not_a_statement int;\n"
+    )
+    rows = [(r["change"], r["target"]) for r in pbr.sql_changes("V2__x.sql", sql)]
+    assert rows == [
+        ("create table", "vendor"), ("insert into", "vendor"), ("insert into", "public.flag"),
+        ("update", "vendor"), ("delete from", "old_vendor"),
+    ]
+
+
+def test_many_inserts_into_one_table_do_not_crowd_out_the_ddl():
+    sql = "".join(f"INSERT INTO t (id) VALUES ({i});\n" for i in range(200))
+    sql += "ALTER TABLE t ADD COLUMN x int;\n"
+    rows = pbr.sql_changes("V3__x.sql", sql, limit=5)
+    assert [(r["change"], r["target"]) for r in rows] == [
+        ("insert into", "t"), ("alter table", "t")]
 
 
 def git(cwd, *args):
