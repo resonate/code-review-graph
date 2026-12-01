@@ -204,6 +204,21 @@ def test_many_inserts_into_one_table_do_not_crowd_out_the_ddl():
         ("insert into", "t"), ("alter table", "t")]
 
 
+def test_sql_comments_are_removed_and_an_unterminated_one_runs_to_the_end():
+    sql = ("/* a\n insert into hidden */ INSERT INTO shown (id) VALUES (1); -- delete from gone\n"
+           "ALTER TABLE t ADD COLUMN x int; /* never closed\n DROP TABLE hidden_too;")
+    rows = [(r["change"], r["target"]) for r in pbr.sql_changes("V4__x.sql", sql)]
+    assert rows == [("insert into", "shown"), ("alter table", "t")]
+
+
+def test_a_file_of_unterminated_comment_openers_is_read_in_one_pass():
+    import time
+
+    started = time.monotonic()
+    assert pbr.sql_changes("V5__x.sql", "/* " * 330_000) == []
+    assert time.monotonic() - started < 2.0
+
+
 def git(cwd, *args):
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
                    env={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",

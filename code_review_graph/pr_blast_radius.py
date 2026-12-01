@@ -98,7 +98,10 @@ _SQL_DATA_RE = re.compile(
     r"(?!set\b)([\w.\"]+)",
     re.IGNORECASE | re.MULTILINE,
 )
-_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+#: A line comment, or a block comment to its ``*/`` or, when it never closes, to the end of the
+#: text. The body is read once with no lazy scan, so a file of unterminated ``/*`` openers (the
+#: text is untrusted) costs one pass, not one pass per opener.
+_SQL_COMMENT_RE = re.compile(r"--[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/|$)")
 
 
 _URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]*@")
