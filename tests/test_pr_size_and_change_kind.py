@@ -177,6 +177,19 @@ def test_tooling_settings_are_not_config_but_workflows_are(path, counted):
     assert pbr.is_config_file(path) is counted
 
 
+@pytest.mark.parametrize("path, migration", [
+    ("src/main/resources/db/migration/V1__x.sql", True),
+    ("src/main/resources/db/migration/common/V1.14__triton.sql", True),
+    ("db/migrations/a/b/c/V3__x.sql", True),
+    ("migration/V1__x.sql", True),
+    ("src/main/resources/db/migration/readme.md", False),
+    ("src/main/sql/V1__x.sql", False),
+    ("src/migrationfoo/V1__x.sql", False),
+])
+def test_migrations_are_found_in_subfolders_of_the_migration_directory(path, migration):
+    assert pbr.is_migration(path) is migration
+
+
 def test_sql_changes_reads_inserted_rows_once_and_ignores_clauses_and_comments():
     sql = (
         "-- insert into commented_out (id) values (1);\n"

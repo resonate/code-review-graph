@@ -637,7 +637,7 @@ def test_rows_a_migration_inserts_make_the_pull_request_additive_and_are_listed(
 ):
     sql = "INSERT INTO vendor (id, name) VALUES (7, 'triton');\n"
     repo = tooling_pull_request(
-        tmp_path, registry, {"src/main/resources/db/migration/V2__triton.sql": sql},
+        tmp_path, registry, {"src/main/resources/db/migration/common/V2__triton.sql": sql},
     )
     result = run(repo)
     assert [(r["change"], r["target"]) for r in result["schema_changes"]] == [

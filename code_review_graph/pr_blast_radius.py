@@ -83,8 +83,9 @@ _SYMBOL_KINDS = ("Function", "Test", "Class")
 #: line inside a method would otherwise mark the whole class.
 _CHANGEABLE_KINDS = ("Function", "Test")
 
-#: A Flyway-style migration: SQL under a ``migration`` directory.
-_MIGRATION_RE = re.compile(r"(^|/)(db/)?migrations?/[^/]+\.sql$", re.IGNORECASE)
+#: A Flyway-style migration: SQL under a ``migration`` directory, at any depth below it (Flyway
+#: reads subfolders such as ``db/migration/common/``).
+_MIGRATION_RE = re.compile(r"(^|/)(db/)?migrations?/(?:[^/]+/)*[^/]+\.sql$", re.IGNORECASE)
 _SQL_STATEMENT_RE = re.compile(
     r"\b(create(?:\s+unique)?\s+(?:table|index|view|sequence)(?:\s+if\s+not\s+exists)?"
     r"|alter\s+table(?:\s+if\s+exists)?|drop\s+(?:table|index|view|column|constraint)"
