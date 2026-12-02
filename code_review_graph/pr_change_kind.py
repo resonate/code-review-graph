@@ -27,9 +27,10 @@ requests: read the numbers, not only the band.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Iterable
 
-__all__ = ["BANDS", "classify_change", "size_signal"]
+__all__ = ["BANDS", "classify_change", "file_kind", "size_percentiles", "size_signal"]
 
 #: Size bands, smallest first.
 BANDS = ("small", "medium", "large", "very_large")
@@ -127,8 +128,67 @@ def size_signal(
     return result
 
 
+#: Dependency manifests and lock files: a change to one is a change to what is installed, not to
+#: the code.
+_DEPENDENCY_FILES = frozenset({
+    "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "npm-shrinkwrap.json",
+    "pipfile", "pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml", "setup.cfg", "setup.py",
+    "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "gradle.properties",
+    "go.mod", "go.sum", "cargo.toml", "cargo.lock", "gemfile", "gemfile.lock", "composer.json",
+    "composer.lock", "build.sbt", "dependencies.tf",
+})
+_DOC_SUFFIXES = (".md", ".mdx", ".rst", ".adoc", ".txt")
+_DOC_NAMES = frozenset({"license", "licence", "notice", "authors", "changelog", "codeowners"})
+
+
+def file_kind(path: str, is_test: bool = False) -> str:
+    """``test``, ``doc``, ``dependency`` or ``code``: what a changed file is, from its path.
+    A ``requirements*.txt`` file is a dependency file, not a document."""
+    name = path.rsplit("/", 1)[-1].lower()
+    if is_test:
+        return "test"
+    if name in _DEPENDENCY_FILES or (name.startswith("requirements") and name.endswith(".txt")):
+        return "dependency"
+    parts = path.lower().split("/")
+    if name.endswith(_DOC_SUFFIXES) or name in _DOC_NAMES or "docs" in parts[:-1]:
+        return "doc"
+    return "code"
+
+
+#: Fewest earlier pull requests a repository needs before its percentiles are reported.
+MIN_HISTORY = 20
+
+
+def size_percentiles(history: list[tuple[int, int]]) -> dict[str, int]:
+    """The repository's 90th percentile (nearest rank) of lines changed and files changed over
+    its last merged pull requests, from ``(lines, files)`` pairs; ``{}`` under MIN_HISTORY.
+    Only lines and files can be read from Git history alone; the other dimensions are not
+    reported."""
+    if len(history) < MIN_HISTORY:
+        return {}
+
+    def p90(values: list[int]) -> int:
+        ordered = sorted(values)
+        return ordered[max(0, math.ceil(0.9 * len(ordered)) - 1)]
+
+    return {
+        "n": len(history),
+        "lines": p90([lines for lines, _files in history]),
+        "files": p90([files for _lines, files in history]),
+    }
+
+
 def _cap(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
     return rows[:MAX_REASONS], len(rows)
+
+
+def _by_rule(rows: list[dict[str, Any]]) -> dict[str, int]:
+    """Exact row counts per rule, however many rows the reply lists."""
+    counts: dict[str, int] = {}
+    for row in rows:
+        rule = str(row.get("rule") or "")
+        counts[rule] = counts.get(rule, 0) + 1
+    return counts
 
 
 def _statement(row: dict[str, Any]) -> str:
@@ -139,8 +199,17 @@ def classify_change(
     *, reports: Iterable[Any], route_rows: list[dict[str, Any]],
     schema_rows: list[dict[str, Any]], config_rows: list[dict[str, Any]],
     callers_by_route: dict[str, int],
+    handler_callers: dict[tuple[str, str], int] | None = None,
 ) -> dict[str, Any]:
-    """Read the pull request as breaking, additive or internal, with a reason per rule."""
+    """Read the pull request as breaking, additive or internal, with a reason per rule.
+
+    Each ``signature changed`` and ``symbol added`` row says whether the language marks the
+    symbol ``private``. A ``route removed`` row and a ``signature changed`` row say
+    ``outside_consumers``: the callers in other repositories of the endpoint the symbol is the
+    handler of (``handler_callers`` maps ``(file, symbol)`` to that count; 0 for a symbol that
+    handles no endpoint). Only calls through an endpoint are seen, so a library function another
+    repository imports reads as 0. Other rules (config key removed, symbol removed, migration
+    drops) carry no ``outside_consumers``: who uses them is not known."""
     breaking: list[dict[str, Any]] = []
     additive: list[dict[str, Any]] = []
     internal_signature: list[dict[str, Any]] = []
@@ -151,7 +220,7 @@ def classify_change(
             callers = callers_by_route.get(str(row.get("route") or ""), 0)
             breaking.append({
                 "rule": "route removed", "what": what, "file": row.get("file"),
-                "external_callers": callers,
+                "external_callers": callers, "outside_consumers": callers,
             })
         elif row.get("change") == "route added":
             additive.append({"rule": "route added", "what": what, "file": row.get("file")})
@@ -164,7 +233,10 @@ def classify_change(
                 "used_by": callers,
             })
         for name in getattr(report, "signature_changed", None) or []:
-            row = {"rule": "signature changed", "what": name, "file": path}
+            row = {"rule": "signature changed", "what": name, "file": path,
+                   "private": name in (getattr(report, "private_names", None) or ())}
+            if handler_callers is not None:
+                row["outside_consumers"] = handler_callers.get((path, name), 0)
             if report.reached > 0:
                 row["reached_symbols"] = report.reached
                 breaking.append(row)
@@ -173,7 +245,8 @@ def classify_change(
         if getattr(report, "is_test_file", False):
             continue  # a test added is not something other code can depend on
         for name in report.added:
-            additive.append({"rule": "symbol added", "what": name, "file": path})
+            additive.append({"rule": "symbol added", "what": name, "file": path,
+                             "private": name in (getattr(report, "private_names", None) or ())})
 
     for row in config_rows:
         what = str(row.get("path") or "")
@@ -199,7 +272,9 @@ def classify_change(
     result: dict[str, Any] = {
         "kind": kind,
         "breaking": breaking_rows, "breaking_total": breaking_total,
+        "breaking_by_rule": _by_rule(breaking),
         "additive": additive_rows, "additive_total": additive_total,
+        "additive_by_rule": _by_rule(additive),
         "basis": BASIS_KIND,
     }
     if internal_signature:

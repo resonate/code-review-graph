@@ -397,6 +397,9 @@ def pr_blast_radius_func(
             files_limit=files_limit, cursor=cursor, scope=scope,
         )
         result.update(base_info)
+        if loaded.get("stacked") and not last_commit:
+            result["stacked"] = True
+        _attach_history_percentiles(result, str(root), loaded["base_ref"])
         result["summary"] += compared_sentence(base_info)
         result.update(_not_indexed_counts(store, root, loaded["found"]["files"]))
         if not cursor:
@@ -603,7 +606,20 @@ def _load_pull_request(
     stacked = _stacked_note(repo, base_ref, head_sha, base)
     if stacked:
         notes.append(stacked)
+        out["stacked"] = True
     return out
+
+
+def _attach_history_percentiles(result: dict[str, Any], repo: str, base_ref: str) -> None:
+    """``size.p90``: the repository's 90th percentile of lines and files changed over its last
+    merged pull requests, when Git history has enough of them."""
+    try:
+        p90 = pck.size_percentiles(pbr.recent_change_sizes(repo, base_ref))
+    except Exception as exc:  # noqa: BLE001 - the percentiles are optional context
+        logger.warning("Repository size history could not be read: %s", exc)
+        return
+    if p90 and isinstance(result.get("size"), dict):
+        result["size"]["p90"] = p90
 
 
 def _stacked_note(repo: str, base_ref: str, head: str, base_given: Optional[str]) -> Optional[str]:
@@ -624,6 +640,45 @@ def _stacked_note(repo: str, base_ref: str, head: str, base_given: Optional[str]
         f"Compared with the base branch you named. Against the default branch "
         f"{count} files differ, because this pull request sits on top of other changes."
     )
+
+
+def _handler_callers(
+    reports: list[Any], touched: list[fl.ServerEndpoint], callers_by_route: dict[str, int],
+) -> dict[tuple[str, str], int]:
+    """``(file, symbol)`` to the callers in other repositories of the endpoints that symbol is
+    the handler of, for each signature-changed symbol. A symbol no touched endpoint sits inside
+    maps to 0. Only endpoint calls are seen."""
+    result: dict[tuple[str, str], int] = {}
+    for report in reports:
+        for name, (first, last) in (getattr(report, "signature_spans", None) or {}).items():
+            total = 0
+            for server in touched:
+                where = server.file or ""
+                if not (where == report.path or where.endswith("/" + report.path)
+                        or report.path.endswith("/" + where)):
+                    continue
+                if server.line is not None and first <= server.line <= last:
+                    total += callers_by_route.get(
+                        _sanitize_name(f"{server.http_method} {server.route}"), 0)
+            result[(report.path, name)] = total
+    return result
+
+
+def _count_kinds(reports: list[Any]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for report in reports:
+        kind = pck.file_kind(report.path, report.is_test_file)
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+_MAX_UNTESTED_MEMBERS = 200
+
+
+def _untested_members(reports: list[Any]) -> list[str]:
+    """``file::symbol`` of each changed function no test names, at most 200."""
+    names = [f"{r.path}::{name}" for r in reports for name in r.untested]
+    return names[:_MAX_UNTESTED_MEMBERS]
 
 
 def _build_result(
@@ -687,6 +742,7 @@ def _build_result(
             "reached_tests": report.reached_tests,
             "same_repo_files": report.same_repo_files,
         }
+        row["kind"] = pck.file_kind(report.path, report.is_test_file)
         if report.untested:
             row["untested"] = _names(report.untested)
         if report.note:
@@ -745,6 +801,7 @@ def _build_result(
     change_kind = pck.classify_change(
         reports=reports, route_rows=contract, schema_rows=schema_rows, config_rows=config_rows,
         callers_by_route=callers_by_route,
+        handler_callers=_handler_callers(reports, found["endpoints_touched"], callers_by_route),
     )
     lists = [files, contract, endpoints, same_file, config_rows, external, schema_rows]
     size = min(files_limit, _MAX_FILES_PER_PAGE)
@@ -774,6 +831,8 @@ def _build_result(
         "totals": totals,
         "size": size_info,
         "change_kind": change_kind,
+        "file_kinds": _count_kinds(reports),
+        "untested_members": _untested_members(reports),
         "files": page.items,
         "files_total": page.total,
         "files_truncated": files_more,

@@ -568,6 +568,75 @@ def diff_numstat(
     return rows
 
 
+#: Languages whose private members are marked by a leading underscore (not a dunder name).
+_UNDERSCORE_PRIVATE = frozenset({"python", "javascript", "typescript", "tsx", "jsx"})
+
+
+def is_private_symbol(sym: Any) -> bool:
+    """Whether the language marks *sym* private: a ``private`` modifier, a leading underscore in
+    Python and JavaScript or TypeScript (``#name`` too), or an unexported (lower-case) Go name.
+    A package-private Java member is not private here: other code in its package can use it."""
+    name = str(getattr(sym, "name", "") or "")
+    language = str(getattr(sym, "language", "") or "").lower()
+    modifiers = str(getattr(sym, "modifiers", "") or "").lower().replace(",", " ").split()
+    if "private" in modifiers:
+        return True
+    if language in _UNDERSCORE_PRIVATE:
+        dunder = name.startswith("__") and name.endswith("__")
+        return (name.startswith("_") and not dunder) or name.startswith("#")
+    if language == "go":
+        return bool(name) and name[0].islower()
+    return False
+
+
+_HISTORY_COMMITS = 200
+_HISTORY_CACHE: dict[tuple[str, str], list[tuple[int, int]]] = {}
+_LOCKFILES = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock",
+              "Cargo.lock", "go.sum", "Pipfile.lock", "composer.lock", "Gemfile.lock")
+
+
+def recent_change_sizes(repo_root: str, base_ref: str) -> list[tuple[int, int]]:
+    """``(lines changed, files changed)`` of each of the last commits on the base's first-parent
+    line (one per merged pull request in a squash or merge workflow). Lock files are left out.
+    Empty when Git cannot say. Cached per base commit."""
+    try:
+        base = resolve_commit(repo_root, base_ref, "base")
+    except PullRequestError:
+        return []
+    key = (repo_root, base)
+    if key in _HISTORY_CACHE:
+        return _HISTORY_CACHE[key]
+    try:
+        out = _git(
+            repo_root, "log", base, "--first-parent", "-m", "--numstat", "--no-renames",
+            f"-n{_HISTORY_COMMITS}", "--format=@@%H",
+        )
+    except PullRequestError:
+        return []
+    sizes: list[tuple[int, int]] = []
+    lines = files = 0
+    started = False
+    for row in out.splitlines():
+        if row.startswith("@@"):
+            if started and files:
+                sizes.append((lines, files))
+            lines = files = 0
+            started = True
+            continue
+        added, _tab, rest = row.partition("\t")
+        deleted, _tab, path = rest.partition("\t")
+        if not path or path.rsplit("/", 1)[-1] in _LOCKFILES:
+            continue
+        lines += (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)
+        files += 1
+    if started and files:
+        sizes.append((lines, files))
+    if len(_HISTORY_CACHE) >= 32:
+        _HISTORY_CACHE.pop(next(iter(_HISTORY_CACHE)))
+    _HISTORY_CACHE[key] = sizes
+    return sizes
+
+
 class BlobReader:
     """A reader of files' bytes at one commit: ``reader(path)`` is the bytes or ``None``.
 
@@ -917,6 +986,11 @@ class FileReport:
     removed_nodes: dict[str, list[str]] = field(default_factory=dict)
     #: Removed symbol name to how many production symbols outside the changed files use it.
     removed_callers: dict[str, int] = field(default_factory=dict)
+    #: Names of the added or signature-changed symbols the language marks private.
+    private_names: set[str] = field(default_factory=set)
+    #: Signature-changed function name to its ``(first, last)`` head line, to find the
+    #: endpoint it handles.
+    signature_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.untested is None:
@@ -1409,6 +1483,8 @@ def analyse(
             matches = by_key.get(key)
             if not matches:
                 report.added.append(sym.name)
+                if is_private_symbol(sym):
+                    report.private_names.add(sym.name)
                 added_keys.add(key)
                 touched_spans.append((sym.line_start or 0, sym.line_end or 0))
             elif sym.kind in _CHANGEABLE_KINDS and any(
@@ -1419,6 +1495,9 @@ def analyse(
                     _signature(m) for m in matches
                 }:
                     report.signature_changed.append(sym.name)
+                    report.signature_spans[sym.name] = (sym.line_start or 0, sym.line_end or 0)
+                    if is_private_symbol(sym):
+                        report.private_names.add(sym.name)
                 touched_spans.append((sym.line_start or 0, sym.line_end or 0))
                 report.seeds.extend(m.qualified_name for m in matches)
                 report.changed_qns.extend(m.qualified_name for m in matches)
