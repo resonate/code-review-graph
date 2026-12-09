@@ -174,7 +174,9 @@ def cached_pull_request(
         key_for(*probed), load, store_if=same_as_probe,
     )
     if was_cached:
-        loaded["timings"] = {"fetch": 0, "diff": 0, "parse": 0, "ls_remote": probe_ms, "cached": 1}
+        loaded["timings"] = {
+            "fetch": 0, "diff": 0, "parse": 0, "parse_cpu": 0, "ls_remote": probe_ms, "cached": 1,
+        }
         return loaded
     if not same_as_probe(loaded):
         # The pull request or the base moved between the probe and the fetch.

@@ -109,11 +109,13 @@ def _external_callers(
     were read and how many could not be.
     """
     from ..registry import Registry
-    from .registry_tools import _load_endpoints, _repo_label
+    from .registry_tools import _load_endpoints, _repo_label, endpoint_loads
 
     info: dict[str, Any] = {"repos_read": 0, "unreadable": 0}
     if not affected:
         return [], info
+    loads_before = endpoint_loads()
+    calls_scanned = 0
     all_repos = Registry().list_repos()
     own = _own_entry(all_repos, root)
     index = fl.ServerIndex(affected)
@@ -130,6 +132,7 @@ def _external_callers(
             info["unreadable"] += 1
             continue
         info["repos_read"] += 1
+        calls_scanned += len(clients)
         for call in clients:
             if fl.unmatchable_reason(call) is not None:
                 continue
@@ -159,6 +162,10 @@ def _external_callers(
                 if target else None,
             })
     rows.sort(key=lambda r: (r["client_repo"], r["file"] or "", r["line"] or 0))
+    # Cost of the join: client calls looked at, and repos read from their graph because the
+    # in-process memo had no current copy (approximate while other calls run).
+    info["calls_scanned"] = calls_scanned
+    info["repos_reread"] = max(0, endpoint_loads() - loads_before)
     return rows, info
 
 
@@ -303,8 +310,14 @@ def pr_blast_radius_func(
         include_external=include_external,
     )
     t_call = time.perf_counter()
+    cpu_call = time.thread_time()
     store, root = _get_store(repo_root)
-    stage_ms: dict[str, int] = {"store_open": int((time.perf_counter() - t_call) * 1000)}
+    # ``*_cpu`` is this thread's CPU time for the same stage as the wall time beside it: the
+    # difference is time spent waiting (a network file system, a subprocess, another process).
+    stage_ms: dict[str, int] = {
+        "store_open": int((time.perf_counter() - t_call) * 1000),
+        "store_open_cpu": int((time.thread_time() - cpu_call) * 1000),
+    }
 
     def with_stage_ms(reply: dict[str, Any]) -> dict[str, Any]:
         """The same timing field ``get_impact_radius_tool`` returns (milliseconds)."""
@@ -349,9 +362,10 @@ def pr_blast_radius_func(
         else:
             last_commit = False
         base_given = base is not None and not last_commit
-        t_scope = time.perf_counter()
+        t_scope, cpu_scope = time.perf_counter(), time.thread_time()
         loaded = load_pull_request(store, str(root), pr, head, base, depth)
         stage_ms["scope"] = int((time.perf_counter() - t_scope) * 1000)
+        stage_ms["scope_cpu"] = int((time.thread_time() - cpu_scope) * 1000)
         # Parts of the load: fetch, diff, parse; a repeat served from the cache reports
         # them as 0 with ``ls_remote`` and ``cached``.
         for key, value in (loaded.get("timings") or {}).items():
@@ -391,20 +405,27 @@ def pr_blast_radius_func(
                 "files": [], "total_files": 0, "notes": loaded["notes"],
                 **base_info,
             })
-        t_build = time.perf_counter()
+        t_build, cpu_build = time.perf_counter(), time.thread_time()
         result = _build_result(
             root, loaded["found"], loaded["changes"], loaded["notes"], include_external, depth,
-            files_limit=files_limit, cursor=cursor, scope=scope,
+            files_limit=files_limit, cursor=cursor, scope=scope, stages=stage_ms,
         )
         result.update(base_info)
         if loaded.get("stacked") and not last_commit:
             result["stacked"] = True
+        t_part = time.perf_counter()
         _attach_history_percentiles(result, str(root), loaded["base_ref"])
+        stage_ms["build_history"] = int((time.perf_counter() - t_part) * 1000)
         result["summary"] += compared_sentence(base_info)
+        t_part = time.perf_counter()
         result.update(_not_indexed_counts(store, root, loaded["found"]["files"]))
+        stage_ms["build_not_indexed"] = int((time.perf_counter() - t_part) * 1000)
+        t_part = time.perf_counter()
         if not cursor:
             _attach_unit_dependents(store, root, loaded["changes"], result)
+        stage_ms["build_units"] = int((time.perf_counter() - t_part) * 1000)
         stage_ms["build_reply"] = int((time.perf_counter() - t_build) * 1000)
+        stage_ms["build_reply_cpu"] = int((time.thread_time() - cpu_build) * 1000)
         return with_stage_ms(result)
     except pbr.PullRequestError as exc:
         return {"status": "error", "error": _sanitize_name(str(exc))}
@@ -567,7 +588,7 @@ def _load_pull_request(
     }
     if not changes:
         return out
-    t_diff = time.perf_counter()
+    t_diff, cpu_diff = time.perf_counter(), time.thread_time()
     ranges = {} if added_only else pbr.diff_ranges(repo, base_ref, head_sha, merge_based)
     sizes = pbr.blob_sizes(repo, head_sha, [c.path for c in changes if c.status != "deleted"])
     head_reader = pbr.git_file_reader(repo, head_sha)
@@ -603,6 +624,9 @@ def _load_pull_request(
         out["found"]["repo_lines"] = store.code_line_total()
     out["timings"]["diff"] = int((t_diff - t_fetched) * 1000)
     out["timings"]["parse"] = int((time.perf_counter() - t_diff) * 1000)
+    # This thread's CPU time over the same span; the rest of ``parse`` is waiting on Git
+    # reads and the file system. ``cached_pull_request`` reports 0 for a hit.
+    out["timings"]["parse_cpu"] = int((time.thread_time() - cpu_diff) * 1000)
     stacked = _stacked_note(repo, base_ref, head_sha, base)
     if stacked:
         notes.append(stacked)
@@ -685,6 +709,7 @@ def _build_result(
     root: Path, found: dict[str, Any], changes: list[pbr.FileChange], notes: list[str],
     include_external: bool, depth: int,
     files_limit: int = _MAX_FILES_SHOWN, cursor: str | None = None, scope: str = "",
+    stages: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     reports = found["files"]
     head_servers = attach_endpoints(root.name, root, ([], found["endpoints_head"]))[1]
@@ -716,12 +741,16 @@ def _build_result(
     external: list[dict[str, Any]] = []
     external_info: dict[str, Any] = {}
     if include_external:
+        t_external, cpu_external = time.perf_counter(), time.thread_time()
         try:
             external, external_info = _external_callers(root, list(affected.values()))
         except Exception as exc:  # noqa: BLE001 - the rest of the report is still useful
             logger.warning("External callers could not be read: %s", exc)
             notes.append("The other repos' endpoints could not be read, so external callers "
                          "are missing.")
+        if stages is not None:
+            stages["build_external"] = int((time.perf_counter() - t_external) * 1000)
+            stages["build_external_cpu"] = int((time.thread_time() - cpu_external) * 1000)
     callers_by_route: dict[str, int] = {}
     for caller in external:
         reaches = caller["reaches"] or ""

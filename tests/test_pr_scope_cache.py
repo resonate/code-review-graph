@@ -77,6 +77,15 @@ def test_the_same_head_hits_and_skips_the_fetch(shape, fetches):
     assert second["changed_files"] == first["changed_files"]
 
 
+def test_a_hit_reports_no_parse_cpu_and_a_miss_reports_some(shape, fetches):
+    """``scope_parse_cpu`` sits beside ``scope_parse``: 0 on a hit, which did no parse."""
+    first = impact(shape)["stage_ms"]
+    second = impact(shape)["stage_ms"]
+    assert "scope_parse_cpu" in first
+    assert second["scope_cached"] == 1
+    assert second["scope_parse"] == 0 and second["scope_parse_cpu"] == 0
+
+
 def test_a_hit_reports_warm_in_the_cost_and_a_miss_cold(shape, fetches):
     assert cache_word(lambda: impact(shape)) == "cold"
     assert cache_word(lambda: impact(shape)) == "warm"

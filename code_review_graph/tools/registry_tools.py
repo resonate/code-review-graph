@@ -1043,6 +1043,20 @@ def _load_endpoints(
     )
 
 
+_endpoint_loads = 0
+_endpoint_loads_lock = threading.Lock()
+
+
+def endpoint_loads() -> int:
+    """How many repos' endpoints this process has read from a graph (a memo miss) so far.
+
+    A caller that wants the count for one call reads it before and after; another call running
+    at the same time can add to the difference, so treat it as approximate.
+    """
+    with _endpoint_loads_lock:
+        return _endpoint_loads
+
+
 def _load_endpoints_uncached(
     entry: dict[str, Any],
 ) -> tuple[list[fl.ClientCall], list[fl.ServerEndpoint], Optional[str], Optional[str]]:
@@ -1054,6 +1068,9 @@ def _load_endpoints_uncached(
     index the build wrote) or ``"computed"`` (read from the ``Endpoint`` nodes, for a
     graph with no current index).
     """
+    global _endpoint_loads
+    with _endpoint_loads_lock:
+        _endpoint_loads += 1
     repo_path = Path(entry["path"])
     try:
         db_path = get_db_path(repo_path, read_only=True)
