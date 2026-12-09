@@ -625,15 +625,52 @@ def _nested_annotations(node, name: str) -> list:
 # -- Java: types in scope -----------------------------------------------------------------------
 
 
-def _java_var_types(method_node) -> dict[str, str]:
-    """Variable name -> declared outer type, for the method first and then its class."""
-    scopes = [method_node]
+#: The class-level results of the last Java file, so a class of n methods is walked once, not n
+#: times. Held per thread: the entry keeps its root node (and so its tree) alive, which is what
+#: makes a node id safe to key on, and the next file replaces it.
+_FILE_MEMO = threading.local()
+
+
+def _file_memo(root, const_index) -> dict[str, dict]:
+    """The memo of the file whose syntax tree is *root*: ``consts`` and ``types`` by class id."""
+    held = getattr(_FILE_MEMO, "held", None)
+    if held is not None and held[1] is const_index and held[0] == root:
+        return held[2]
+    memo: dict[str, dict] = {"consts": {}, "types": {}}
+    _FILE_MEMO.held = (root, const_index, memo)
+    return memo
+
+
+def _tree_root(node):
+    while node.parent is not None:
+        node = node.parent
+    return node
+
+
+def _java_var_types(method_node, class_types: Optional[dict] = None) -> dict[str, str]:
+    """Variable name -> declared outer type, for the method first and then its class.
+
+    *class_types* (``class node id -> types``) remembers the class-level walk: every method of
+    a class reads the same one, and it covers the whole class body.
+    """
+    own = _java_var_types_in(method_node)
     parent = method_node.parent
-    while parent is not None:
-        if parent.type in _JAVA_CLASS_NODES:
-            scopes.append(parent)
-            break
+    while parent is not None and parent.type not in _JAVA_CLASS_NODES:
         parent = parent.parent
+    if parent is None:
+        return own
+    shared = class_types.get(parent.id) if class_types is not None else None
+    if shared is None:
+        shared = _java_var_types_in(parent)
+        if class_types is not None:
+            class_types[parent.id] = shared
+    for name, kind in shared.items():
+        own.setdefault(name, kind)
+    return own
+
+
+def _java_var_types_in(scope) -> dict[str, str]:
+    """Variable name -> declared outer type for everything under *scope*, first one wins."""
     types: dict[str, str] = {}
 
     def outer_type(type_node) -> Optional[str]:
@@ -671,8 +708,7 @@ def _java_var_types(method_node) -> dict[str, str]:
         for child in node.children:
             visit(child)
 
-    for scope in scopes:
-        visit(scope)
+    visit(scope)
     return types
 
 
@@ -1610,14 +1646,15 @@ def emit_messaging_edges(
         if node.type not in ("method_declaration", "constructor_declaration"):
             return 0
         scope = _enclosing_class(node) or node
-        view: Optional[dict] = None
-        if const_index:
-            root = node
-            while root.parent is not None:
-                root = root.parent
-            view = _ConstView(const_index, root)
-        consts = _java_collect_consts(scope, view)
-        var_types = _java_var_types(node)
+        root = _tree_root(node)
+        memo = _file_memo(root, const_index)
+        consts = memo["consts"].get(scope.id)
+        if consts is None:
+            # Every method of a class reads the same constants; only a Python caller edits them.
+            view = _ConstView(const_index, root) if const_index else None
+            consts = _java_collect_consts(scope, view)
+            memo["consts"][scope.id] = consts
+        var_types = _java_var_types(node, memo["types"])
         listeners, listener_service = _java_listener_edges(node, consts, source, file_path, out)
         calls = _java_call_edges(node, consts, var_types, source, file_path, out)
         bind_edges: list = []
