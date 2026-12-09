@@ -191,7 +191,7 @@ def test_event_pattern_sources_are_plain_names_only() -> None:
 def test_sns_topics_and_sqs_queue_are_linked_as_the_module_wires_them(tmp_path: Path) -> None:
     rows = _rows(tmp_path)
     direct = {(r["source"], r["target"], r["protocol"]) for r in rows
-              if r["trigger_kind"] == "sns_subscription" and r["target"].startswith("lambda/data")}
+              if r["trigger_kind"] == "sns_subscription" and r["target"].startswith("lambda/pipeline")}
     assert direct == {
         ("pipeline-fail-prod", "lambda/pipelineMetrics", "lambda"),
         ("pipeline-late-prod", "lambda/pipelineMetrics", "lambda"),
