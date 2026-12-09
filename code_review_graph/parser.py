@@ -4094,6 +4094,12 @@ class CodeParser:
         # Directory listings for case-exact module lookup; see
         # :meth:`_file_exists_exact`. Shared by every language resolver.
         self._dir_entries_cache: dict[str, frozenset[str]] = {}
+        # ``Path(file).resolve()`` and the VCS boundary of a file, remembered per file. Import
+        # resolution asks for both once per import in the file; each is a walk of lstat calls
+        # (and, with no repository root, ``.git``/``.svn`` probes up every parent), which on a
+        # network file system is most of a parse's wait. See :meth:`_resolved_file`.
+        self._resolved_file_cache: dict[str, Path] = {}
+        self._boundary_cache: dict[str, Path] = {}
         # go.mod discovery, keyed by directory; see :meth:`_go_module_chain`.
         self._go_module_cache: dict[str, Optional["_GoModule"]] = {}
         # Ruby load roots, keyed by repository boundary; see
@@ -4188,6 +4194,8 @@ class CodeParser:
         self._ignore_patterns_cache.clear()
         self._indexed_path_cache.clear()
         self._dir_entries_cache.clear()
+        self._resolved_file_cache.clear()
+        self._boundary_cache.clear()
         self._go_module_cache.clear()
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
@@ -23489,13 +23497,36 @@ class CodeParser:
         configured repository root when there is one, else the nearest VCS
         checkout at or above the caller.
         """
-        caller_dir = Path(file_path).resolve().parent
         if self._repo_root is not None:
             return self._repo_root
+        found = self._boundary_cache.get(file_path)
+        if found is not None:
+            return found
+        caller_dir = self._resolved_file(file_path).parent
+        found = caller_dir
         for candidate in (caller_dir, *caller_dir.parents):
             if (candidate / ".git").exists() or (candidate / ".svn").exists():
-                return candidate
-        return caller_dir
+                found = candidate
+                break
+        if len(self._boundary_cache) >= self._MODULE_CACHE_MAX:
+            self._boundary_cache.clear()
+        self._boundary_cache[file_path] = found
+        return found
+
+    def _resolved_file(self, file_path: str) -> Path:
+        """``Path(file_path).resolve()``, remembered per file for this parser.
+
+        The answer cannot change while one parse runs, and the same file is resolved once per
+        import that names a module, so the walk of lstat calls is paid once per file instead.
+        A parser that lives across a build drops the memo with :meth:`clear_caches`.
+        """
+        found = self._resolved_file_cache.get(file_path)
+        if found is None:
+            found = Path(file_path).resolve()
+            if len(self._resolved_file_cache) >= self._MODULE_CACHE_MAX:
+                self._resolved_file_cache.clear()
+            self._resolved_file_cache[file_path] = found
+        return found
 
     @staticmethod
     def _path_is_within(path: Path, boundary: Path) -> bool:
@@ -23999,7 +24030,7 @@ class CodeParser:
         is another checkout or a site-packages copy, not this repository's
         module.
         """
-        caller_dir = Path(file_path).resolve().parent
+        caller_dir = self._resolved_file(file_path).parent
         boundary = self._import_repo_boundary(file_path)
         leading_dots = len(module) - len(module.lstrip("."))
         module_name = module[leading_dots:]
@@ -25144,7 +25175,7 @@ class CodeParser:
     ) -> Optional[Path]:
         """The uncached body of :meth:`_resolve_go_package_dir`."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -25351,7 +25382,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -25374,7 +25405,7 @@ class CodeParser:
         out of its reach. ``main`` sees none of the others. Returns
         ``(None, [])`` outside that layout.
         """
-        directory = Path(file_path).resolve().parent
+        directory = self._resolved_file(file_path).parent
         boundary = self._import_repo_boundary(file_path)
         for root in (directory, *directory.parents):
             if not self._path_is_within(root, boundary):
@@ -25487,7 +25518,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -25559,7 +25590,7 @@ class CodeParser:
     ) -> Optional[tuple[Path, Path, Path, dict[str, Path], Path]]:
         """Discover a bounded Cargo crate/workspace once per source directory."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         if self._repo_root is not None and not _path_is_within(
