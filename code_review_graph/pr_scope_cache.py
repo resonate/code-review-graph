@@ -38,11 +38,51 @@ from pathlib import Path
 from typing import Any
 
 from . import pr_blast_radius as pbr
-from .analysis_snapshot import RESULTS, file_state
+from .analysis_snapshot import ResultCache
+from .constants import env_int
+from .repo_cache import graph_stamp_for_db
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["cached_pull_request"]
+__all__ = ["SCOPE_RESULTS", "cached_pull_request", "clear_scope_cache"]
+
+#: The scope cache's own result cache. It used to share the 64-entry ``RESULTS`` with about ten
+#: other tools, and on the dev task it sat at that cap on every call, so a scope could be pushed
+#: out by unrelated calls. An entry is the files and symbols of one pull request (0.01 to 3.7 MB).
+SCOPE_RESULTS = ResultCache(
+    max_entries=env_int("CRG_PR_SCOPE_CACHE_ENTRIES", 32),
+    max_bytes=env_int("CRG_PR_SCOPE_CACHE_MAX_MB", 128) * 1048576,
+)
+
+#: The key parts of the last lookup per ``(repo, pr, head, base, mode)``, so a miss can say which
+#: part moved. Names, in the order they are compared.
+_PARTS = ("head", "base", "graph_state", "checkout")
+_LAST_MAX = 256
+_last_lock = threading.Lock()
+_last_parts: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+
+
+def clear_scope_cache() -> None:
+    """Forget every cached scope and every remembered key (tests)."""
+    SCOPE_RESULTS.clear()
+    with _last_lock:
+        _last_parts.clear()
+
+
+def _miss_reason(ident: tuple[Any, ...], parts: tuple[Any, ...]) -> str:
+    """``first`` for a pull request not seen before, else the first key part that moved, else
+    ``evicted`` (the key is unchanged, so the entry was pushed out or never kept)."""
+    with _last_lock:
+        previous = _last_parts.get(ident)
+        if len(_last_parts) >= _LAST_MAX:
+            _last_parts.clear()
+        _last_parts[ident] = parts
+    if previous is None:
+        return "first"
+    for name, before, now in zip(_PARTS, previous, parts):
+        if before != now:
+            return name
+    return "evicted"
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -142,15 +182,22 @@ def cached_pull_request(
 
     A hit returns a copy with ``timings`` of ``fetch`` 0, ``diff`` 0 and ``parse`` 0 plus
     ``ls_remote`` (what finding the head SHA cost) and ``cached`` 1; a miss returns *load*'s
-    own result and stores it. The ``analysis_results`` cache counters see a hit or a miss, so
-    ``_cost.cache`` reads ``warm`` or ``cold``; a call that could not be keyed reports
+    own result and stores it (``ls_remote`` is reported on a miss too). The key holds the graph's
+    content stamp (:func:`repo_cache.graph_stamp_for_db`), not the file's modification time, so a
+    reader opening the database or a checkpoint with no change to the graph still hits. The result
+    carries ``scope_cache``: ``hit``, ``miss:<first|head|base|graph_state|checkout|evicted>``,
+    ``probe_failed`` or ``unkeyable``. The ``analysis_results`` cache counters see a hit or a
+    miss, so ``_cost.cache`` reads ``warm`` or ``cold``; a call that could not be keyed reports
     whatever else it asked.
     """
-    state = file_state(Path(store.db_path))
+    state = graph_stamp_for_db(Path(store.db_path))
     checkout = _checkout_head(repo)
     if state is None or checkout is None:
-        return load()
+        loaded = load()
+        loaded["scope_cache"] = "unkeyable"
+        return loaded
     mode = ("added_only" if added_only else "full", added_limit, depth)
+    ident = (repo, pr or 0, head or "", base or "", mode)
 
     def key_for(head_sha: str, base_sha: str) -> tuple[Any, ...]:
         # ``None`` anywhere in a key means "do not cache", so spell the absent ones.
@@ -164,22 +211,34 @@ def cached_pull_request(
     probe_ms = int((time.perf_counter() - started) * 1000)
     if probed is None:
         loaded = load()
-        RESULTS.put(key_for(loaded["head_sha"], loaded["base_ref"]), loaded)
+        SCOPE_RESULTS.put(key_for(loaded["head_sha"], loaded["base_ref"]), loaded)
+        loaded["scope_cache"] = "probe_failed"
+        loaded.setdefault("timings", {})["ls_remote"] = probe_ms
         return loaded
 
     def same_as_probe(value: dict[str, Any]) -> bool:
         return (value["head_sha"], value["base_ref"]) == probed
 
-    loaded, was_cached = RESULTS.get_or_compute(
+    parts = (probed[0], probed[1], state, checkout)
+    loaded, was_cached = SCOPE_RESULTS.get_or_compute(
         key_for(*probed), load, store_if=same_as_probe,
     )
+    # Remember this lookup's key parts for the next one; on a hit the answer is not needed.
+    reason = _miss_reason(ident, parts)
     if was_cached:
         loaded["timings"] = {
             "fetch": 0, "diff": 0, "parse": 0, "parse_cpu": 0, "ls_remote": probe_ms, "cached": 1,
         }
+        loaded["scope_cache"] = "hit"
         return loaded
+    loaded["scope_cache"] = f"miss:{reason}"
+    loaded.setdefault("timings", {})["ls_remote"] = probe_ms
     if not same_as_probe(loaded):
         # The pull request or the base moved between the probe and the fetch.
         logger.info("pull request moved during the load; cached under the fetched commits")
-        RESULTS.put(key_for(loaded["head_sha"], loaded["base_ref"]), loaded)
+        SCOPE_RESULTS.put(key_for(loaded["head_sha"], loaded["base_ref"]), loaded)
+    logger.info(
+        "pr scope cache %s repo=%s pr=%s head=%s base=%s probe_ms=%d",
+        loaded["scope_cache"], Path(repo).name, pr, probed[0][:12], probed[1][:12], probe_ms,
+    )
     return loaded

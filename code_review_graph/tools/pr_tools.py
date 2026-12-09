@@ -372,6 +372,9 @@ def pr_blast_radius_func(
             stage_ms[f"scope_{key}"] = value
         base_info = _base_fields(loaded, base_given, last_commit)
         base_info.update(resolved_commit_fields(loaded, base, last_commit))
+        if loaded.get("scope_cache"):
+            # Why the scope was or was not served from the cache (see ``pr_scope_cache``).
+            base_info["scope_cache"] = loaded["scope_cache"]
         if last_commit:
             # The parent commit is not a branch the caller named, so the "stacked pull
             # request" comparison with the default branch does not apply.

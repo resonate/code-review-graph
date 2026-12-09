@@ -25,8 +25,10 @@ from .test_pr_head_fetch import Shape, git, registry, shape  # noqa: F401
 @pytest.fixture(autouse=True)
 def _fresh_cache():
     RESULTS.clear()
+    pr_scope_cache.clear_scope_cache()
     yield
     RESULTS.clear()
+    pr_scope_cache.clear_scope_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -110,15 +112,71 @@ def test_a_new_base_sha_misses(shape, fetches):
     assert fetches == [1, 1]
 
 
-def test_a_changed_graph_state_misses(shape, fetches):
+def test_a_touched_graph_file_with_the_same_graph_still_hits(shape, fetches):
+    """A reader opening the database, or a checkpoint, moves the mtime but not the graph."""
     from code_review_graph.incremental import get_db_path
 
     impact(shape)
     db = get_db_path(shape.server)
     stat = os.stat(db)
     os.utime(db, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+    second = impact(shape)
+    assert fetches == [1]
+    assert second["stage_ms"]["scope_fetch"] == 0
+
+
+def test_a_changed_graph_misses(shape, fetches):
+    import sqlite3
+
+    from code_review_graph.incremental import get_db_path
+
+    impact(shape)
+    conn = sqlite3.connect(get_db_path(shape.server))
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO metadata(key, value) VALUES ('last_updated', '2099-01-01')",
+        )
+        conn.commit()
+    finally:
+        conn.close()
     impact(shape)
     assert fetches == [1, 1]
+
+
+def blast(shape, **args):
+    args.setdefault("pr", 1)
+    return pr_blast_radius_func(repo_root=str(shape.server), **args)
+
+
+def test_the_reply_says_why_a_lookup_missed_and_when_it_hit(shape, fetches):
+    first = blast(shape)
+    second = blast(shape)
+    assert first["scope_cache"] == "miss:first"
+    assert second["scope_cache"] == "hit"
+    git(shape.server.parent / "origin.git", "update-ref", "refs/pull/1/head", shape.shas["c2"])
+    third = blast(shape)
+    assert third["scope_cache"] == "miss:head"
+    git(shape.server, "commit", "-q", "--allow-empty", "-m", "local")
+    assert blast(shape)["scope_cache"] == "miss:checkout"
+
+
+def test_a_miss_reports_the_ls_remote_time_too(shape, fetches):
+    first = blast(shape)["stage_ms"]
+    assert "scope_ls_remote" in first and first["scope_ls_remote"] >= 0
+    assert "scope_cached" not in first
+
+
+def test_an_ls_remote_failure_is_named_in_the_reply(shape, fetches, monkeypatch):
+    monkeypatch.setattr(pbr, "remote_ref_sha", lambda repo, ref: None)
+    assert blast(shape)["scope_cache"] == "probe_failed"
+
+
+def test_other_tools_cannot_push_a_scope_out_of_the_cache(shape, fetches):
+    blast(shape)
+    for number in range(RESULTS._max + 10):  # fill and overflow the shared cache
+        RESULTS.put(("other_tool", number), {"n": number})
+    assert blast(shape)["scope_cache"] == "hit"
+    assert fetches == [1]
 
 
 def test_a_new_checkout_commit_misses(shape, fetches):

@@ -276,6 +276,18 @@ def graph_stamp(entry: Mapping[str, Any]) -> Stamp | None:
 
     try:
         db_path = get_db_path(Path(entry["path"]), read_only=True)
+    except (OSError, ValueError, KeyError, GraphStoreError, sqlite3.Error):
+        return None
+    return graph_stamp_for_db(db_path)
+
+
+def graph_stamp_for_db(db_path: Path) -> Stamp | None:
+    """:func:`graph_stamp` for a graph file whose path the caller already holds.
+
+    The same identity (inode plus what the graph holds) and the same memo, so a caller that
+    has a store open can key a cache on the graph's content without a registry entry.
+    """
+    try:
         signature = _file_signature(db_path)
         if signature is None:
             return None
