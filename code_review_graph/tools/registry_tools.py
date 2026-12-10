@@ -2783,9 +2783,9 @@ def cross_repo_requests_func(
                     "status": result.status,
                     "origin": call.origin,
                 }
+                if call.client_kind:
+                    row["client_kind"] = _sanitize_name(call.client_kind)
                 if call.origin == "js":
-                    if call.client_kind:
-                        row["client_kind"] = _sanitize_name(call.client_kind)
                     row_notes = list(call.notes)
                     if result.confidence == "low":
                         row_notes.append(result.reason or "catch_all_route")

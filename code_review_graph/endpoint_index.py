@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from . import feign_links as fl
-from . import js_api_extract, py_api_extract, py_route_prefixes
+from . import js_api_extract, py_api_extract, py_route_prefixes, resttemplate_calls
 
 if TYPE_CHECKING:
     from .graph import GraphNode, GraphStore
@@ -122,7 +122,7 @@ def extract_endpoints(nodes: list[GraphNode], repo_path: Path) -> Endpoints:
                     query_keys=_strings(extra.get("query_keys")),
                 ))
                 continue
-            if client_tag != "feign":
+            if client_tag not in ("feign", resttemplate_calls.CLIENT_TAG):
                 continue
             service = extra.get("service")
             clients.append(fl.ClientCall(
@@ -133,6 +133,10 @@ def extract_endpoints(nodes: list[GraphNode], repo_path: Path) -> Endpoints:
                 route_dynamic=bool(extra.get("route_dynamic")),
                 url_literal=bool(extra.get("url_literal")),
                 url_from_argument=bool(extra.get("url_from_argument")),
+                client_kind=(
+                    resttemplate_calls.CLIENT_TAG
+                    if client_tag == resttemplate_calls.CLIENT_TAG else None
+                ),
             ))
         elif extra.get("py_route") and file:
             py_routes.append((node, extra, file))

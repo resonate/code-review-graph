@@ -110,6 +110,7 @@ from .messaging_edges import (
     build_java_const_index,
     emit_class_binding_edges,
     emit_messaging_edges,
+    java_scope_facts,
     trigger_edge,
 )
 from .method_references import (
@@ -123,6 +124,7 @@ from .module_constants import python_resource_constants, python_url_constants
 from .npm_alias_resolver import NpmAliasResolver
 from .object_literal_members import pair_member as literal_pair_member
 from .object_literal_members import this_method_references as literal_this_references
+from .resttemplate_calls import find_calls as _find_resttemplate_calls
 from .terragrunt_static import DYNAMIC_REASONS, TerragruntEvaluator
 
 try:
@@ -18680,6 +18682,47 @@ class CodeParser:
                         emitted += 1
         return emitted
 
+    def _emit_resttemplate_nodes(
+        self,
+        method_node,
+        method_name: str,
+        class_name: Optional[str],
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> int:
+        """Emit outbound endpoints and REQUESTS edges for ``RestTemplate`` calls in a method.
+
+        The nodes carry the fields a Feign client method's do (``service``, ``http_method``,
+        ``route``), so ``cross_repo_requests_tool`` joins them the same way. See
+        :mod:`code_review_graph.resttemplate_calls`.
+        """
+        consts, types = java_scope_facts(method_node, self._java_const_index())
+        calls = _find_resttemplate_calls(method_node, consts, types)
+        source = self._qualify(method_name, file_path, class_name)
+        for index, call in enumerate(calls):
+            endpoint_name = f"{method_name}@RestTemplate[{index}] {call['verb']} {call['route']}"
+            extra = call["extra"]
+            nodes.append(NodeInfo(
+                kind="Endpoint",
+                name=endpoint_name,
+                file_path=file_path,
+                line_start=call["line"],
+                line_end=call["line_end"],
+                language="java",
+                parent_name=class_name,
+                extra=extra,
+            ))
+            edges.append(EdgeInfo(
+                kind=SPRING_FEIGN_EDGE_KIND,
+                source=source,
+                target=self._qualify(endpoint_name, file_path, class_name),
+                file_path=file_path,
+                line=call["line"],
+                extra={**extra, "resolution": "spring_resttemplate"},
+            ))
+        return len(calls)
+
     def _java_invocation_chain_has_route(self, invocation) -> bool:
         """Return whether a fluent Java invocation is rooted at ``route()``."""
         current = invocation
@@ -20141,6 +20184,12 @@ class CodeParser:
                 method_extra,
                 self._java_const_index() if language == "java" else None,
             )
+        if language == "java" and child.type in ("method_declaration", "constructor_declaration"):
+            rest_count = self._emit_resttemplate_nodes(
+                child, name, enclosing_class, file_path, nodes, edges,
+            )
+            if rest_count:
+                method_extra["resttemplate_request_count"] = rest_count
 
         # Persist annotations/decorators so consumers can filter on them
         # (e.g. "show me all @Composable functions").  Stored in BOTH

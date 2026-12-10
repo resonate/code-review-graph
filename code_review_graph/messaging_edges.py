@@ -647,6 +647,30 @@ def _tree_root(node):
     return node
 
 
+def java_scope_facts(node, const_index) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """``(string constants, variable types)`` in scope of a Java method.
+
+    Both are read from the per-file memo, so a class of n methods is walked once for each, and
+    every extractor that needs them (messaging edges, RestTemplate calls) shares that walk.
+    """
+    scope = _enclosing_class(node) or node
+    root = _tree_root(node)
+    memo = _file_memo(root, const_index)
+    facts = memo.setdefault("facts", {})
+    held = facts.get(node.id)
+    if held is not None:
+        return held
+    consts = memo["consts"].get(scope.id)
+    if consts is None:
+        # Every method of a class reads the same constants; only a Python caller edits them.
+        view = _ConstView(const_index, root) if const_index else None
+        consts = _java_collect_consts(scope, view)
+        memo["consts"][scope.id] = consts
+    # A method's own variables are walked once however many extractors ask for them.
+    facts[node.id] = held = (consts, _java_var_types(node, memo["types"]))
+    return held
+
+
 def _java_var_types(method_node, class_types: Optional[dict] = None) -> dict[str, str]:
     """Variable name -> declared outer type, for the method first and then its class.
 
@@ -1649,15 +1673,7 @@ def emit_messaging_edges(
         if node.type not in ("method_declaration", "constructor_declaration"):
             return 0
         scope = _enclosing_class(node) or node
-        root = _tree_root(node)
-        memo = _file_memo(root, const_index)
-        consts = memo["consts"].get(scope.id)
-        if consts is None:
-            # Every method of a class reads the same constants; only a Python caller edits them.
-            view = _ConstView(const_index, root) if const_index else None
-            consts = _java_collect_consts(scope, view)
-            memo["consts"][scope.id] = consts
-        var_types = _java_var_types(node, memo["types"])
+        consts, var_types = java_scope_facts(node, const_index)
         listeners, listener_service = _java_listener_edges(node, consts, source, file_path, out)
         calls = _java_call_edges(node, consts, var_types, source, file_path, out)
         bind_edges: list = []

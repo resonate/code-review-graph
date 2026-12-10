@@ -2461,6 +2461,8 @@ async def cross_repo_requests_tool(
 ) -> dict:
     """Join outbound Spring Feign and JS/TS HTTP calls to the endpoints they reach in other repos.
 
+    Spring ``RestTemplate`` calls with a literal ``http://<service>/<path>`` URL are listed
+    with the Feign calls and joined the same way (a ``resttemplate`` ``client_kind``).
     Lists the Feign client calls of the registered repos and, for each, the
     controller endpoint in the repo its service name points at, found by HTTP
     method and route. Read-only; the join is computed on every call from each

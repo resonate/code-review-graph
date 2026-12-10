@@ -490,7 +490,7 @@ def test_files_outside_the_repo_are_not_echoed(tmp_path, registry):
 
 def test_only_feign_clients_are_listed(tmp_path, registry):
     web = (tmp_path / "web").resolve()
-    other = _client(web, 2, "GET", "/p", service="nobody", client="resttemplate")
+    other = _client(web, 2, "GET", "/p", service="nobody", client="okhttp")
     plain = _server_node(web, 3, "GET", "/p")
     make_repo(tmp_path, registry, "web", nodes=[
         _client(web, 1, "GET", "/p", service="nobody"), other, plain,
