@@ -97,3 +97,40 @@ def test_one_preload_and_no_per_file_like_query(graph):
     assert len(seen) == 1
     assert "DISTINCT file_path" in seen[0]
     assert not any("LIKE" in s for s in seen)
+
+
+def test_the_graph_paths_are_read_once_while_the_graph_is_unchanged(graph, monkeypatch):
+    """Reading them touches the whole nodes index, which is slow on a network disk."""
+    from code_review_graph.tools import path_resolve
+
+    store, root = graph
+    path_resolve.clear_graph_paths_memo()
+    queries: list[str] = []
+    real = store._conn
+
+    class Spy:
+        def execute(self, sql, *args):
+            queries.append(sql)
+            return real.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+    monkeypatch.setattr(store, "_conn", Spy())
+    first = new(store, root, ["src/app.py", "nope.py"])
+    second = new(store, root, ["src/app.py", "nope.py"])
+    assert first == second
+    assert sum("DISTINCT file_path" in q for q in queries) == 1
+
+
+def test_a_changed_graph_is_read_again(graph):
+    from code_review_graph.tools import path_resolve
+
+    store, root = graph
+    path_resolve.clear_graph_paths_memo()
+    before = new(store, root, ["brand/new.py"])
+    assert before == ([], ["brand/new.py"])
+    p = (root / "brand/new.py").as_posix()
+    store.upsert_node(NodeInfo("File", p, p, 1, 3, "python"))
+    store.commit()
+    assert new(store, root, ["brand/new.py"]) == ([p], [])

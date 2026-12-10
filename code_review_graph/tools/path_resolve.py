@@ -10,13 +10,52 @@ It only reads the graph, so it cannot change what a build writes.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from ..graph import GraphStore, _sanitize_name
 from ..parser import normalize_file_path
+from ..repo_cache import graph_stamp_for_db
 
 # ``LIKE`` folds ASCII letters only; ``str.lower`` would also fold non-ASCII.
 _ASCII_LOWER = {i: i + 32 for i in range(65, 91)}
+
+
+_PATHS_LOCK = threading.Lock()
+#: ``db path -> (graph stamp, paths, exact, lowered)``: the distinct file paths of a graph as of
+#: the state it was in. Reading them touches the whole ``nodes`` index, which on a network disk
+#: was 1.5 s of a warm call; the graph's content stamp says when they are still right.
+_PATHS_MEMO: dict[str, tuple[object, list[str], set[str], list[str]]] = {}
+_PATHS_MEMO_MAX = 64
+
+
+def clear_graph_paths_memo() -> None:
+    with _PATHS_LOCK:
+        _PATHS_MEMO.clear()
+
+
+def _graph_paths(store: GraphStore) -> tuple[list[str], set[str], list[str]]:
+    """``(paths, exact, lowered)`` of the graph, from the memo while its state is unchanged."""
+    db_path = getattr(store, "db_path", None)
+    stamp = graph_stamp_for_db(Path(db_path)) if db_path else None
+    key = str(db_path)
+    if stamp is not None:
+        with _PATHS_LOCK:
+            known = _PATHS_MEMO.get(key)
+        if known is not None and known[0] == stamp:
+            return known[1], known[2], known[3]
+    paths = [
+        r[0] for r in store._conn.execute("SELECT DISTINCT file_path FROM nodes")
+        if r[0] is not None
+    ]
+    exact = set(paths)
+    lowered = [p.translate(_ASCII_LOWER) for p in paths]
+    if stamp is not None:
+        with _PATHS_LOCK:
+            if len(_PATHS_MEMO) >= _PATHS_MEMO_MAX:
+                _PATHS_MEMO.clear()
+            _PATHS_MEMO[key] = (stamp, paths, exact, lowered)
+    return paths, exact, lowered
 
 
 def resolve_graph_file_paths_with_unmatched(
@@ -31,12 +70,7 @@ def resolve_graph_file_paths_with_unmatched(
     """
     if not file_paths:
         return [], []
-    paths = [
-        r[0] for r in store._conn.execute("SELECT DISTINCT file_path FROM nodes")
-        if r[0] is not None
-    ]
-    exact = set(paths)
-    lowered = [p.translate(_ASCII_LOWER) for p in paths]
+    paths, exact, lowered = _graph_paths(store)
 
     resolved: list[str] = []
     unmatched: list[str] = []
