@@ -636,7 +636,7 @@ def _file_memo(root, const_index) -> dict[str, dict]:
     held = getattr(_FILE_MEMO, "held", None)
     if held is not None and held[1] is const_index and held[0] == root:
         return held[2]
-    memo: dict[str, dict] = {"consts": {}, "types": {}}
+    memo: dict[str, dict] = {"consts": {}, "types": {}, "py": {}}
     _FILE_MEMO.held = (root, const_index, memo)
     return memo
 
@@ -1484,10 +1484,13 @@ def _py_kwargs(call) -> tuple[list, dict[str, Any]]:
 
 
 def _python_edges(function_node, source, file_path, out) -> int:
-    module = function_node
-    while module.parent is not None:
-        module = module.parent
-    consts, clients, objects = _py_file_bindings(module)
+    module = _tree_root(function_node)
+    # The module-wide bindings are the same for every function of the file: walk the file once,
+    # not once per function (482 functions of a 9,500-line file were 47 million node visits).
+    memo = _file_memo(module, None)["py"]
+    if "file" not in memo:
+        memo["file"] = _py_file_bindings(module)
+    consts, clients, objects = memo["file"]
     # A client bound inside this function wins over one bound elsewhere under the same name.
     local_consts, local_clients, local_objects = _py_file_bindings(function_node)
     consts = {**consts, **local_consts}
