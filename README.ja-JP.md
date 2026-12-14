@@ -231,11 +231,13 @@ code-review-graph build              # once: new file types and fixes reach only
   <img src="diagrams/diagram9_language_coverage.png" alt="カテゴリ別の言語カバレッジ: Web、バックエンド、システム、モバイル、スクリプト、シェル、ドメイン、設定、その他、加えて Jupyter と Databricks のノートブック" width="90%" />
 </p>
 
-パーサーは関数、クラス、インポート、呼び出し箇所、継承、テストを抽出します。文法がある言語では Tree-sitter を、それ以外では的を絞ったフォールバックを使います。対応: Python、JavaScript/TypeScript/TSX（`.mjs`、`.cjs`、`.mts`、`.cts` を含む）、Go、Rust、Java、C/C++、C#、VB.NET、Ruby、Kotlin（`.kt`、`.kts`）、Swift、PHP、Scala、Solidity、Dart、R、Perl、Lua/Luau、Objective-C、シェルスクリプト、Elixir、Zig、PowerShell、Julia、ReScript、GDScript、Nix、Verilog/SystemVerilog、SQL/PL/SQL（Oracle）と dbt モデル、Terraform/OpenTofu（`.tf` と、`.hcl` ファイル内の Terraform ブロック。Terraform ブロックのない `.hcl` ファイルはファイルノードのみ）、Ansible YAML（playbook、role、task）、Spring Boot のアプリケーション設定（`application.properties`、`application.yml`、`application.yaml` とその `application-<profile>` 版。キー名と値の型のみを記録し、値は決して記録しません）、値を含まない一般的な YAML の構造（`locales/` などのフォルダにある翻訳ファイルはファイルノードのみ）、XSLT スタイルシート（`.xsl`、`.xslt`）、値を含まない JSON の構造（`.json`。翻訳、テスト、ドキュメント、サンプル、データのファイルはファイルノードのみで、ロックファイルは飛ばします）、Vue/Svelte の SFC、HTML ページ（`.html`、`.htm`。インラインスクリプトと、id を持つ `div`、`section`、`article` のブロックを `DocSection` ノードとして）、Astro ファイル（TypeScript の文法で解析）、Jupyter と Databricks のノートブック（`.ipynb`。加えて Databricks の `.py` エクスポート）、Perl XS ファイル（`.xs`）、Robot Framework のファイル（`.robot`、`.resource`）、Liquid テンプレート（`.liquid`）。ほかの `.properties` ファイルはソースコードとして扱いません。
+パーサーは関数、クラス、インポート、呼び出し箇所、継承、テストを抽出します。文法がある言語では Tree-sitter を、それ以外では的を絞ったフォールバックを使います。対応: Python、JavaScript/TypeScript/TSX（`.mjs`、`.cjs`、`.mts`、`.cts` を含む）、Go、Rust、Java、C/C++、C#、VB.NET、Ruby、Kotlin（`.kt`、`.kts`）、Swift、PHP、Scala、Solidity、Dart、R、Perl、Lua/Luau、Objective-C、シェルスクリプト、Elixir、Zig、PowerShell、Julia、ReScript、GDScript、Nix、Verilog/SystemVerilog、SQL/PL/SQL（Oracle）と dbt モデル、Terraform/OpenTofu（`.tf` と、`.hcl` ファイル内の Terraform ブロック。Terraform ブロックのない `.hcl` ファイルはファイルノードのみ）、Ansible YAML（playbook、role、task）、Spring Boot のアプリケーション設定（`application.properties`、`application.yml`、`application.yaml` とその `application-<profile>` 版。キー名と値の型のみを記録し、値は決して記録しません）、値を含まない一般的な YAML の構造（`locales/` などのフォルダにある翻訳ファイルはファイルノードのみ）、XSLT スタイルシート（`.xsl`、`.xslt`）、値を含まない JSON の構造（`.json`。翻訳、テスト、ドキュメント、サンプル、データのファイルはファイルノードのみで、ロックファイルは飛ばします）、Vue/Svelte の SFC、HTML ページ（`.html`、`.htm`。インラインスクリプトと、id を持つ `div`、`section`、`article` のブロックを `DocSection` ノードとして）、Astro ファイル（TypeScript の文法で解析）、Jupyter と Databricks のノートブック（`.ipynb`。加えて Databricks の `.py` エクスポート）、Perl XS ファイル（`.xs`）、Robot Framework のファイル（`.robot`、`.resource`）、AWS Step Functions のステートマシン（`.asl.json`、`.asl`。状態と遷移のみで、パラメーターや値は含みません）、Liquid テンプレート（`.liquid`）、Ember の Handlebars テンプレート（`.hbs`）。ほかの `.properties` ファイルはソースコードとして扱いません。 Dockerfile（`Dockerfile`、`Dockerfile.*`、`*.Dockerfile`、`Containerfile`。読むのはステージと `FROM`・`COPY --from` のイメージのみ）、GitHub Actions のワークフロー（`uses:` 参照のみ）、Terragrunt の `.hcl`（`source`、`include`、`dependency` のみ）は、`external:` ターゲットへの参照としてインデックスされ、値は保存されません。
 
 PHP プロジェクトではさらに、リポジトリ内に閉じた Composer PSR-4 の解決、Blade テンプレートの参照、そしてソースに明示的なフレームワークのインポート、モデルの継承、レシーバの根拠が現れている場合の Laravel Route と Eloquent のエッジが得られます。`routes/*.php` 内の静的な Laravel ルートは、Endpoint ノードとコントローラへの HANDLES エッジを生成し、リテラルのグループプレフィックスも反映します。
 
-Java プロジェクトでは、Spring の依存性注入による呼び出し解決、リクエストエンドポイントと WebFlux ルート、スケジュールトリガー、アプリケーションイベントの発行側からリスナーへのエッジ、Spring AOP のアドバイスから対象へのエッジ、Temporal のワークフローとアクティビティのエッジが得られます。各リゾルバは解析のあとに動き、注入されたフィールド、発行されるイベント、ワークフローのスタブがリポジトリ内で見えている必要があります。
+Java プロジェクトでは、Spring の依存性注入による呼び出し解決、リクエストエンドポイントと WebFlux ルート、OpenFeign クライアントのリクエスト、スケジュールトリガー、アプリケーションイベントの発行側からリスナーへのエッジ、Spring AOP のアドバイスから対象へのエッジ、Temporal のワークフローとアクティビティのエッジが得られます。各リゾルバは解析のあとに動き、注入されたフィールド、発行されるイベント、ワークフローのスタブがリポジトリ内で見えている必要があります。
+
+Ember.js プロジェクトでは、規約に基づく解決が行われます。あらゆる書き方の `@service` と `service()` による注入（`this.get('x')` の呼び出しを含む）はサービスのファイルに、`store.findRecord('post')` と `belongsTo('post')` はモデルに、`.hbs` テンプレート内のコンポーネント・ヘルパー・モディファイアの呼び出しはそれぞれのファイルに、`<app>/...` 形式のインポートは指しているファイルに、`router.js` のルートはそれを処理するルート・コントローラー・テンプレートに結び付けられます。リゾルバーはパースの後に実行され、グラフだけを読み、テンプレートの本文やリテラル値は保存しません。詳しくは [docs/EMBER.md](docs/EMBER.md) を参照してください。
 
 </details>
 
@@ -409,7 +411,9 @@ jobs:
 | **増分更新** | ハッシュが変わったファイルだけを再解析します。約 3,000 ファイルのリポジトリでは、2 ファイルの編集がフックの経路で約 2.5 秒です（[計測値](docs/REPRODUCING.md#incremental-update-latency)）。 |
 | **言語とノートブックの対応** | 上記の[対応言語](#対応言語とノートブック)を参照。 |
 | **フレームワークを理解する PHP 解析** | リポジトリ内に閉じた Composer PSR-4 のインポート、Blade テンプレートの参照、根拠に基づく Laravel Route からコントローラへのエッジと Eloquent のリレーションのエッジ |
-| **フレームワークを理解する Java 解析** | Spring の依存性注入による呼び出し解決、リクエストエンドポイントと WebFlux ルート、スケジュールトリガー、アプリケーションイベントの発行側からリスナーへのエッジ、Spring AOP のアドバイスのエッジ、Temporal のワークフローとアクティビティのエッジ、そして値を含めずにインデックスする Spring Boot の設定キー |
+| **フレームワークを理解する Java 解析** | Spring の依存性注入による呼び出し解決、リクエストエンドポイントと WebFlux ルート、OpenFeign クライアントのリクエスト、スケジュールトリガー、アプリケーションイベントの発行側からリスナーへのエッジ、Spring AOP のアドバイスのエッジ、Temporal のワークフローとアクティビティのエッジ、そして値を含めずにインデックスする Spring Boot の設定キー |
+| **フレームワークを理解する Ember 解析** | サービスとコントローラーの注入、Ember Data のモデル名、テンプレートからコンポーネントへの参照、`<app>/...` 形式のモジュールインポート、`router.js` のルートを Ember の命名規則で結び付けます。テンプレートの本文や値は保存しません |
+| **インフラ参照** | GitHub Actions の `uses:`、Dockerfile の `FROM` と `COPY --from`、Terragrunt の `source`、`include`、`dependency` が `external:` ターゲットへのエッジになり、共有ワークフロー、ベースイメージ、モジュールを使うファイルを調べられます。これらのファイルのほかの値は保存せず、URL の認証情報と ref 以外のクエリ文字列も破棄します |
 | **影響範囲の分析** | 変更によって影響を受けそうな関数、クラス、ファイル |
 | **自動更新フック** | エディタのフック、git のフック（コミットの前と、チェックアウト、マージ、リベースの後）、watch モードが作業中にグラフを更新 |
 | **セマンティック検索** | 任意のベクトル埋め込み。sentence-transformers、Google Gemini、MiniMax、Voyage AI、あるいは任意の OpenAI 互換エンドポイント |
@@ -588,7 +592,7 @@ alias = "project-b"
 </details>
 
 <details>
-<summary><strong>30 個の MCP ツール</strong></summary>
+<summary><strong>32 個の MCP ツール</strong></summary>
 <br>
 
 グラフを構築すると、アシスタントはこれらを使います。読むだけの 25 個のツールには `readOnlyHint: true` が付いているので、クライアントは確認なしで実行できます。書き込みを行う 5 個（`build_or_update_graph_tool`、`run_postprocess_tool`、`embed_graph_tool`、`apply_refactor_tool`、`generate_wiki_tool`）には付いていません。
@@ -625,6 +629,9 @@ alias = "project-b"
 | `get_wiki_page_tool` | 1 つの Wiki ページ |
 | `list_repos_tool` | 登録済みのリポジトリ |
 | `cross_repo_search_tool` | 登録済みのリポジトリを検索。`repos` で対象を絞り込める |
+| `cross_repo_requests_tool` | Spring Feign の呼び出しを、他の登録済みリポジトリ内の対応するエンドポイントに結び付ける。Feign のサービス名は、任意のエイリアスファイルか、リポジトリが宣言する名前（Spring アプリケーション名、ECS サービス、ECR リポジトリ。[docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md) を参照）でリポジトリに届く。`origin="awssdk"` は AWS SDK の呼び出しを結び付け、プロファイルごとに Spring 設定から読んだ名前も含む（保存するのはリソース名のみ。[docs/INFRASTRUCTURE_REFERENCES.md](docs/INFRASTRUCTURE_REFERENCES.md#aws-names-held-in-spring-configuration) を参照） |
+| `pr_blast_radius_tool` | プルリクエストの変更ファイル（新規ファイルを含む）を Git から読み、ベースのグラフをたどって影響範囲を求める |
+| `transitions_of_tool` | Step Functions のステートマシン 1 つの全遷移を 1 回の呼び出しで返す（遷移元、遷移先、種別、Choice の条件、行番号） |
 
 **MCP プロンプト**（5 つのワークフローテンプレート）:
 `review_changes`、`architecture_map`、`debug_issue`、`onboard_developer`、`pre_merge_check`
@@ -664,6 +671,7 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 |----------|-------------|---------|
 | `CRG_GIT_TIMEOUT` | Git 操作のタイムアウト（秒。build / update / watch） | `30` |
 | `CRG_DISCOVERY_TIMEOUT` | レビューのツールやコマンドにファイル一覧が明示されなかったとき、変更内容を特定する各 Git コマンドのタイムアウト（秒）。超過時はエラーを返し、「変更なし」とは報告しない | `5`（`CRG_GIT_TIMEOUT` を明示設定した場合はその値） |
+| `CRG_DEFAULT_IGNORE` | すべてのリポジトリに適用する追加の除外パターン。各リポジトリの `.code-review-graphignore` に加えて使われます（記法は同じ、カンマまたは改行区切り）。例: `src/generated/**,.claude/**`。リポジトリの `.code-review-graphignore` に `!path` を書くと、これらのパターンで除外されるパスを残せます。パターンが 200 個超、1 つが 256 文字超、制御文字、`!` 始まりはエラーになります | - |
 | `CRG_DATA_DIR` | グラフのデータベースと生成物を置くディレクトリ。`install` が書いたファイルの記録は、リポジトリの `.code-review-graph/` に残ります | - |
 | `CRG_HOME` | ユーザーごとの状態を置くフォルダ: マルチリポジトリの登録簿（`registry.json`）、デーモンの `watch.toml`、その pid と状態のファイル、`logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | `1` にすると、生成された git フックをリンク済みの git worktree でも動かす | - |
@@ -680,6 +688,10 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 | `CRG_MAX_TRANSITIVE_FRONTIER` | `tests_for` と `detect-changes` がテストを探すとき、1 ホップでたどる呼び出し先の最大数。名前順で先頭のものを残すので、同じグラフからは常に同じ答えが出る | `50` |
 | `CRG_CALLER_TEST_ROUTE_DEPTH` | テストのない変更シンボルについて、テスト済みの呼び出し元を探して `CALLS` を遡るホップ数。カバレッジではなく注記として報告されます | `2` |
 | `CRG_CALLER_TEST_ROUTE_MAX_CALLERS` | そのテスト済み呼び出し元を探す際に調べる呼び出し元の最大数 | `500` |
+| `CRG_SERVICE_ALIASES_FILE` | Feign のサービス名を登録済みリポジトリに対応付ける JSON または YAML ファイルのパス（`{"alias": "repo", "prefix:billing-api-": "billing-api"}`）。[docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md) を参照 | 未設定 |
+| `CRG_CROSS_REPO_BUDGET_SECONDS` | `cross_repo_search_tool` または `cross_repo_requests_tool` の1回の呼び出しが、新しいリポジトリの開始を止めて残りを `skipped_repos` に列挙するまでの秒数。`0` は無制限 | `300` |
+| `CRG_CROSS_REPO_WORKERS` | `cross_repo_search_tool` の1回の呼び出しが同時に検索するリポジトリ数。`1` は1つずつ検索します。32 を超える値は 32 になります | `4` |
+| `CRG_CROSS_REPO_WARMUP` | `1` を設定すると、マルチリポジトリサーバー上でバックグラウンドスレッドが起動し、`CRG_CROSS_REPO_WARMUP_ORIGINS`（カンマ区切り）の各 origin について範囲指定なしの `cross_repo_requests_tool` 呼び出しを、起動後とリポジトリのグラフが変化した後に実行します。最初のクライアント呼び出しはキャッシュから返されます。共有プールで1つの origin ずつ処理し、`CRG_CROSS_REPO_WARMUP_MAX_SECONDS`（1800）を過ぎると新しい origin を開始しません。`CRG_CROSS_REPO_WARMUP_INTERVAL_SECONDS`（60）ごとにポーリングします | オフ。origin は `awssdk,feign,js` |
 | `CRG_TOOL_TIMEOUT` | 読み取り専用 MCP ツールのタイムアウト（秒。`0` で無効）。書き込みを行うツール（build / postprocess / embed / wiki / apply-refactor）には適用されない | `0` |
 | `CRG_CHURN_WINDOW_DAYS` | `detect-changes --churn` のコミット数を数える期間 | `90` |
 | `CRG_CONTEXT_HISTORY` | `1` にすると、`context_savings` の推定値を毎回ローカルログ `.code-review-graph/context-history.jsonl` に記録します。`code-review-graph context-history` で表示します。記録するのはトークン数、ツール名、タイムスタンプ、詳細レベル、ファイル数と深さで、ファイル名、パス、ソースコードは記録せず、外部にも送信しません | - |
@@ -736,7 +748,7 @@ code-review-graph embed --provider voyage --model voyage-code-3
 
 #### ツールの絞り込み
 
-CRG は既定で 30 個の MCP ツールを公開します。サーバーを一部に限定するには、`--tools` か `CRG_TOOLS` 環境変数を使います。
+CRG は既定で 32 個の MCP ツールを公開します。サーバーを一部に限定するには、`--tools` か `CRG_TOOLS` 環境変数を使います。
 
 ```bash
 # CLI flag

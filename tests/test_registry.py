@@ -6,6 +6,8 @@ import tempfile
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from code_review_graph.registry import ConnectionPool, Registry, resolve_repo
 from code_review_graph.tools.registry_tools import _echoed, _select_repos
 
@@ -28,6 +30,24 @@ class TestRegistry:
     def teardown_method(self):
         import shutil
         shutil.rmtree(self.tmp_dir, ignore_errors=True)
+
+    def test_save_replaces_the_file_in_one_step_and_leaves_no_temp_file(self):
+        """A save writes a sibling file and renames it, so no reader sees a cut-off registry."""
+        self.registry.register(str(self.repo1), alias="r1")
+        before = self.registry_path.stat().st_ino
+        self.registry.register(str(self.repo2), alias="r2")
+        assert self.registry_path.stat().st_ino != before  # a new file took its place
+        assert [p.name for p in Path(self.tmp_dir).glob(".registry.json*")] == []
+        assert len(Registry(path=self.registry_path).list_repos()) == 2
+
+    def test_a_failed_save_keeps_the_old_registry_and_removes_the_temp_file(self):
+        self.registry.register(str(self.repo1), alias="r1")
+        good = self.registry_path.read_text(encoding="utf-8")
+        with patch("code_review_graph.registry.os.replace", side_effect=OSError("disk")):
+            with pytest.raises(OSError):
+                self.registry.register(str(self.repo2), alias="r2")
+        assert self.registry_path.read_text(encoding="utf-8") == good
+        assert [p.name for p in Path(self.tmp_dir).glob(".registry.json*")] == []
 
     def test_register_and_list(self):
         """Register repos and list them back."""
@@ -223,6 +243,14 @@ class TestConnectionPool:
 
 
 class TestCrossRepoSearch:
+    @pytest.fixture(autouse=True)
+    def _one_search_at_a_time(self, monkeypatch):
+        # These tests hand ``get_db_path``, ``GraphStore`` and ``hybrid_search`` their
+        # values as ordered ``side_effect`` lists, one per repo, so the repos must be
+        # searched in registry order. They test how the rows merge, not concurrency
+        # (``test_cross_repo_ranking_budget.py`` covers that).
+        monkeypatch.setenv("CRG_CROSS_REPO_WORKERS", "1")
+
     def test_cross_repo_search_no_repos(self):
         """cross_repo_search with empty registry returns empty results."""
         from code_review_graph.tools import cross_repo_search_func
@@ -279,9 +307,9 @@ class TestCrossRepoSearch:
                 {"path": str(android_repo), "alias": "android"},
                 {"path": str(ios_repo), "alias": "ios"},
             ]
-            mock_store_cls.side_effect = [MagicMock(), MagicMock()]
+            mock_store_cls.side_effect = lambda *a, **k: MagicMock()
 
-            result = cross_repo_search_func(query="splash", limit=2)
+            result = cross_repo_search_func(query="splash", limit=2, include_fuzzy=True)
 
         assert result["status"] == "ok"
         assert [item["repo"] for item in result["results"]] == [
@@ -298,7 +326,9 @@ class TestCrossRepoSearch:
             str(ios_repo),
         ]
         assert result["summary"] == "Found 4 result(s) across 2 repo(s) for 'splash'"
-        assert [call.kwargs["limit"] for call in mock_search.call_args_list] == [2, 2]
+        # One row more than ``limit`` is fetched, only to learn whether the limit cut anything.
+        assert [call.kwargs["limit"] for call in mock_search.call_args_list] == [3, 3]
+        assert result["repos_capped_total"] == 0 and "total_is_lower_bound" not in result
         assert "unknown" not in result
 
     def _three_repo_registry(self, tmp_path):
@@ -338,7 +368,7 @@ class TestCrossRepoSearch:
             mock_registry_cls.return_value.list_repos.return_value = [
                 entry for entry, _ in entries
             ]
-            mock_store_cls.side_effect = [MagicMock(), MagicMock()]
+            mock_store_cls.side_effect = lambda *a, **k: MagicMock()
 
             result = cross_repo_search_func(query="splash", repos=["web", "ios"])
 
@@ -369,7 +399,7 @@ class TestCrossRepoSearch:
             mock_registry_cls.return_value.list_repos.return_value = [
                 entry for entry, _ in entries
             ]
-            mock_store_cls.side_effect = [MagicMock()]
+            mock_store_cls.side_effect = lambda *a, **k: MagicMock()
 
             result = cross_repo_search_func(
                 query="splash", repos=["android", "desktop"]
@@ -426,9 +456,11 @@ class TestCrossRepoSearch:
             mock_registry_cls.return_value.list_repos.return_value = [
                 entry for entry, _ in entries
             ]
-            mock_store_cls.side_effect = [MagicMock(), MagicMock()]
+            mock_store_cls.side_effect = lambda *a, **k: MagicMock()
 
-            result = cross_repo_search_func(query="splash", repos=["ios", "android"])
+            result = cross_repo_search_func(
+                query="splash", repos=["ios", "android"], include_fuzzy=True,
+            )
 
         assert [item["repo"] for item in result["results"]] == ["android", "ios"]
 
@@ -504,7 +536,7 @@ class TestCrossRepoSearchEchoBounds:
             mock_registry_cls.return_value.list_repos.return_value = [
                 {"path": str(repo), "alias": "droid"},
             ]
-            mock_store_cls.side_effect = [MagicMock()]
+            mock_store_cls.side_effect = lambda *a, **k: MagicMock()
 
             result = cross_repo_search_func(
                 query="splash", repos=["droid", "nope"]

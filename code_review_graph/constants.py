@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 from pathlib import Path, PurePath
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,67 @@ def _bounded_float_env(
         return default
     return value
 
+# ---------------------------------------------------------------------------
+# Operator-wide ignore patterns
+# ---------------------------------------------------------------------------
+
+DEFAULT_IGNORE_ENV = "CRG_DEFAULT_IGNORE"
+#: At most this many patterns in ``CRG_DEFAULT_IGNORE``.
+DEFAULT_IGNORE_MAX_PATTERNS = 200
+#: Longest single pattern accepted, in characters.
+DEFAULT_IGNORE_MAX_PATTERN_LENGTH = 256
+
+
+def default_ignore_patterns() -> list[str]:
+    """Return the patterns in ``CRG_DEFAULT_IGNORE``, validated.
+
+    Patterns use the ``.code-review-graphignore`` glob syntax and are separated
+    by commas or newlines. Surrounding whitespace is stripped and blank entries
+    are dropped. Unset or blank means no patterns.
+
+    Read on every call so a long-lived server sees the value it was started
+    with, and so tests can set it per case.
+
+    Raises:
+        CodeReviewGraphError: too many patterns, a pattern that is too long or
+            contains a control character, or a ``!`` negation (negations belong
+            in a repository's own ``.code-review-graphignore``). A wrong
+            setting must stop the run: skipping it silently would index the
+            generated code the operator meant to exclude.
+    """
+    from .errors import CodeReviewGraphError
+
+    raw = os.environ.get(DEFAULT_IGNORE_ENV)
+    if raw is None or not raw.strip():
+        return []
+    patterns = [
+        part.strip()
+        for part in raw.replace("\r", "\n").replace(",", "\n").split("\n")
+        if part.strip()
+    ]
+    if len(patterns) > DEFAULT_IGNORE_MAX_PATTERNS:
+        raise CodeReviewGraphError(
+            f"{DEFAULT_IGNORE_ENV} has {len(patterns)} patterns; the limit is "
+            f"{DEFAULT_IGNORE_MAX_PATTERNS}. Shorten the list or use broader globs."
+        )
+    for pattern in patterns:
+        if len(pattern) > DEFAULT_IGNORE_MAX_PATTERN_LENGTH:
+            raise CodeReviewGraphError(
+                f"{DEFAULT_IGNORE_ENV} has a pattern of {len(pattern)} characters "
+                f"(limit {DEFAULT_IGNORE_MAX_PATTERN_LENGTH}): {pattern[:40]!r}..."
+            )
+        if any(ord(char) < 32 or ord(char) == 127 for char in pattern):
+            raise CodeReviewGraphError(
+                f"{DEFAULT_IGNORE_ENV} has a pattern with a control character: {pattern!r}."
+            )
+        if pattern.startswith("!"):
+            raise CodeReviewGraphError(
+                f"{DEFAULT_IGNORE_ENV} cannot hold the negation {pattern!r}. "
+                "Spare a path with a '!' line in the repository's .code-review-graphignore."
+            )
+    return patterns
+
+
 SECURITY_KEYWORDS: frozenset[str] = frozenset({
     "auth", "login", "password", "token", "session", "crypt", "secret",
     "credential", "permission", "sql", "query", "execute", "connect",
@@ -207,6 +269,56 @@ def discovery_timeout() -> float:
     return value
 
 
+#: Seconds one ``cross_repo_search_tool`` or ``cross_repo_requests_tool`` call may
+#: spend before it stops starting new repositories. ``0`` means no limit.
+CROSS_REPO_BUDGET_ENV = "CRG_CROSS_REPO_BUDGET_SECONDS"
+CROSS_REPO_BUDGET_DEFAULT = 300.0
+
+
+def cross_repo_budget_seconds() -> float:
+    """Return the per-call time budget of the cross-repo tools, ``0`` for none.
+
+    Resolved on every call, so a long-lived server sees a change made with the
+    variable. An unparseable, non-finite or negative value logs a warning and
+    falls back to :data:`CROSS_REPO_BUDGET_DEFAULT` rather than raising inside a
+    tool call or silently removing the bound.
+    """
+    value = env_float(CROSS_REPO_BUDGET_ENV, CROSS_REPO_BUDGET_DEFAULT)
+    if value < 0:
+        logger.warning(
+            "Ignoring invalid %s=%r (negative); using the default %s.",
+            CROSS_REPO_BUDGET_ENV, value, CROSS_REPO_BUDGET_DEFAULT,
+        )
+        return CROSS_REPO_BUDGET_DEFAULT
+    return value
+
+
+#: Name of the variable that sets how many repos ``cross_repo_search_tool`` searches at once.
+CROSS_REPO_WORKERS_ENV = "CRG_CROSS_REPO_WORKERS"
+CROSS_REPO_WORKERS_DEFAULT = 4
+#: Upper bound: each worker holds an open graph database and a query embedding at a time.
+CROSS_REPO_WORKERS_MAX = 32
+
+
+def cross_repo_workers() -> int:
+    """Return how many repos one ``cross_repo_search_tool`` call searches at once.
+
+    ``1`` searches them one after another, as before. Resolved on every call, so a
+    long-lived server sees a change made with the variable. A value below 1 or one that
+    is not a whole number logs a warning and falls back to
+    :data:`CROSS_REPO_WORKERS_DEFAULT`; a larger one than :data:`CROSS_REPO_WORKERS_MAX`
+    is cut to it.
+    """
+    value = env_int(CROSS_REPO_WORKERS_ENV, CROSS_REPO_WORKERS_DEFAULT)
+    if value < 1:
+        logger.warning(
+            "Ignoring invalid %s=%r (below 1); using the default %s.",
+            CROSS_REPO_WORKERS_ENV, value, CROSS_REPO_WORKERS_DEFAULT,
+        )
+        return CROSS_REPO_WORKERS_DEFAULT
+    return min(value, CROSS_REPO_WORKERS_MAX)
+
+
 # ---------------------------------------------------------------------------
 # Configurable limits (override via environment variables)
 # ---------------------------------------------------------------------------
@@ -249,6 +361,7 @@ IMPACT_EDGE_WEIGHTS: dict[str, float] = {
     "IMPLEMENTS": 0.9,
     "TESTED_BY": 0.7,
     "REFERENCES": 0.6,
+    "TRANSITIONS_TO": 0.8,
     "DEPENDS_ON": 0.6,
     "IMPORTS_FROM": 0.5,
     "CONTAINS": 0.3,
@@ -270,6 +383,7 @@ IMPACT_EDGE_DIRECTIONS: dict[str, str] = {
     "IMPLEMENTS": IMPACT_DIRECTION_INCOMING,
     "TESTED_BY": IMPACT_DIRECTION_OUTGOING,
     "REFERENCES": IMPACT_DIRECTION_INCOMING,
+    "TRANSITIONS_TO": IMPACT_DIRECTION_INCOMING,
     "DEPENDS_ON": IMPACT_DIRECTION_INCOMING,
     "IMPORTS_FROM": IMPACT_DIRECTION_INCOMING,
     "CONTAINS": IMPACT_DIRECTION_NONE,
@@ -423,6 +537,10 @@ IMPORT_CONTEXT_DEFERRED = "deferred"
 #: the sibling, and a file's own package is already loaded before the file is.
 IMPORT_CONTEXT_PARENT_PACKAGE = "parent_package"
 
+#: Edge kind from a Spring Cloud OpenFeign client method to its outbound Endpoint
+#: node. One constant, so the direction can be renamed in one place.
+SPRING_FEIGN_EDGE_KIND = "REQUESTS"
+
 #: Every ``query_graph`` pattern and what it finds. The MCP tool and the CLI
 #: ``query`` command both take these, so a new one reaches both.
 QUERY_PATTERNS = {
@@ -430,19 +548,60 @@ QUERY_PATTERNS = {
     "references_to": "Find all nodes that reference a given symbol",
     "callees_of": "Find all functions called by a given function",
     "imports_of": "Find all imports of a given file or module",
-    "importers_of": "Find all files that import a given file or module",
+    "importers_of": (
+        "Find all files that import a given file or module; for a Java file, the importers of "
+        "the classes it declares (import_level class or package_wildcard)"
+    ),
     "children_of": "Find all nodes contained in a file or class",
     "tests_for": "Find all tests for a given function or class",
     "inheritors_of": "Find all classes that inherit from a given class",
+    "next_states_of": "Find the Step Functions states a state hands over to",
+    "previous_states_of": "Find the Step Functions states that hand over to a state",
     "triggers_of": "Find methods invoked by a scheduler or other trigger",
     "triggered_by": "Find schedulers or other triggers that invoke a method",
     "publishers_of": "Find methods that publish an event",
     "listeners_of": "Find methods that listen for an event",
     "advises": "Find methods an AOP advice targets via its pointcut",
     "advised_by": "Find AOP advice methods that intercept a given method",
-    "handlers_of": "Find methods that handle an endpoint",
+    "handlers_of": (
+        "Find methods that handle an endpoint, given as a route ('POST /v1/items', "
+        "'/v1/items/{id}') or a name; several name matches answer with the best one, the rest "
+        "in alternatives (strict=true lists candidates instead)"
+    ),
     "endpoints_for": "Find endpoints handled by a method",
+    "requests_of": "Find outbound HTTP endpoints a client method requests",
+    "requesters_of": "Find client methods that request an outbound endpoint",
     "consumers_of": "Find classes that consume a Spring configuration property",
     "file_summary": "Get a summary of all nodes in a file",
     "path_to": "Find how a given symbol or file reaches another",
+    "endpoints": (
+        "List Endpoint nodes, one compact line each, with counts by direction "
+        "(inbound, outbound, simulator); target filters '<METHOD> <route>'"
+    ),
+    "external_targets": (
+        "List the external targets (queues, topics, buckets, tables) the code reaches, "
+        "optionally those under a prefix such as external:rabbitmq"
+    ),
 }
+
+
+# ---------------------------------------------------------------------------
+# End-to-end (e2e) test convention
+# ---------------------------------------------------------------------------
+#
+# In many repositories ``e2e`` means end-to-end tests (Playwright,
+# Cypress, ...). Directory names are matched as WHOLE path segments, so a
+# directory called ``e2e-utils-lib`` is not claimed. Both are case-insensitive.
+# Shared by the parser (``is_test_file``) and the community naming heuristic.
+E2E_DIR_SEGMENT_PATTERN = r"(?:e2e(?:[_-]?tests?)?|end[_-]to[_-]end|end2end)"
+E2E_FILE_NAME_PATTERNS = (
+    r"\.e2e\.[^/\\]+$",  # *.e2e.*
+    r"\.e2e[_-](?:spec|test)\.[^/\\]+$",  # *.e2e-spec.*, *.e2e-test.*, *.e2e_spec.*
+    r"_e2e\.py$",  # *_e2e.py
+    r"_e2e_test\.[^/\\]+$",  # *_e2e_test.*
+    r"e2e[^/\\]*spec",  # *e2e*spec*
+)
+E2E_DIR_RE = re.compile(
+    r"(?:^|[\\/])" + E2E_DIR_SEGMENT_PATTERN + r"[\\/]", re.IGNORECASE
+)
+E2E_FILE_NAME_RES = tuple(re.compile(p, re.IGNORECASE) for p in E2E_FILE_NAME_PATTERNS)

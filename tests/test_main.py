@@ -20,6 +20,7 @@ import pytest
 import code_review_graph.incremental as incremental_module
 import code_review_graph.tools.docs as docs_module
 from code_review_graph import main as crg_main
+from code_review_graph.http_access_log import ClientAccessLog
 from code_review_graph.http_origin_guard import LoopbackOriginGuard
 
 
@@ -124,6 +125,8 @@ class TestServeMainTransport:
             incremental_module, "_MCP_STDIO_ACTIVE", False, raising=False,
         )
         monkeypatch.setattr(crg_main.mcp, "run", fake_run)
+        # The client access log is on unless CRG_HTTP_CLIENT_LOG turns it off.
+        monkeypatch.delenv("CRG_HTTP_CLIENT_LOG", raising=False)
         crg_main.main(
             repo_root="/tmp/r",
             transport="streamable-http",
@@ -140,7 +143,7 @@ class TestServeMainTransport:
         # covered end-to-end in tests/test_http_origin_guard.py; this only asserts
         # the entry point wires it up.
         assert [middleware.cls for middleware in call["middleware"]] == [
-            LoopbackOriginGuard
+            ClientAccessLog, LoopbackOriginGuard,
         ]
 
     def test_streamable_http_without_host_port_raises(self):
@@ -193,6 +196,9 @@ class TestLongRunningToolsAreAsync:
         "get_suggested_questions_tool",
         "traverse_graph_tool",
         "cross_repo_search_tool",
+        "cross_repo_requests_tool",
+        "pr_blast_radius_tool",
+        "transitions_of_tool",
     }
 
     #: The only tools allowed to run inline on the event loop.
@@ -379,7 +385,8 @@ class TestLongRunningToolsAreAsync:
 
         result = await underlying(**kwargs)
 
-        assert result == {"status": "ok"}
+        # ``_cost`` is stamped on every offloaded reply (loop 4).
+        assert {k: v for k, v in result.items() if k != "_cost"} == {"status": "ok"}
         assert body_threads and all(tid != loop_thread for tid in body_threads)
 
     @pytest.mark.asyncio
@@ -725,6 +732,7 @@ class TestGraphBackedToolProvenanceCoverage:
         ("get_docs_section_tool", False),
         ("list_repos_tool", False),
         ("cross_repo_search_tool", True),
+        ("cross_repo_requests_tool", True),
     ])
     def test_non_single_repository_tools_do_not_claim_one_graph(
         self, tool_name, offloads,
@@ -845,10 +853,12 @@ class TestMainLazyAttrsAndPromptsDirect:
         assert isinstance(docs_res, dict)
 
         monkeypatch.setattr(
-            crg_main, "list_repos_func", lambda: {"repos": []}, raising=False
+            crg_main, "list_repos_func", lambda **_kwargs: {"repos": []}, raising=False
         )
         repos_res = crg_main.list_repos_tool()
-        assert repos_res == {"repos": []}
+        # Loop 6 D: list_repos_tool stamps ``_cost`` like every other tool.
+        assert repos_res["repos"] == []
+        assert repos_res["_cost"]["cache"] == "none"
 
         assert isinstance(crg_main.review_changes(base="HEAD~1"), list)
         assert isinstance(crg_main.architecture_map(), list)

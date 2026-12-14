@@ -568,6 +568,31 @@ BUDGETS: dict[str, dict[str, Any]] = {
         "default_max": 4_000,
         "worst_max": 30_000,
     },
+    "transitions_of_tool": {
+        # The fixture holds no state machine, so this pins the not-found answer; the row cap
+        # is pinned in tests/test_asl_query_ergonomics.py.
+        "default": {"machine": "no_such_machine"},
+        "worst": {"machine": "no_such_machine" + "x" * 5_000, "max_results": HUGE},
+        "default_max": 800,
+        "worst_max": 2_000,
+    },
+    "pr_blast_radius_tool": {
+        "default": {"head": "HEAD", "base": "HEAD"},
+        "worst": {"head": "HEAD", "base": "HEAD", "depth": HUGE},
+        "default_max": 6_000,
+        "worst_max": 30_000,
+    },
+    "cross_repo_requests_tool": {
+        "no_repo_root": True,
+        "needs_registry": True,
+        "default": {},
+        "worst": {
+            "limit": HUGE, "max_results": HUGE, "repos": "FLOOD_NAMES",
+            "service": "x" * 5_000, "route": "/" + "r" * 5_000,
+        },
+        "default_max": 4_000,
+        "worst_max": 30_000,
+    },
 }
 
 
@@ -969,9 +994,16 @@ def test_hard_ceilings_bind(repo):
             crg_main.refactor_tool,
         repo_root=root, mode="dead_code", max_results=HUGE,
     )
-    assert len(dead["dead_code"]) == min(
-        dead["total"], refactor_mod._MAX_REFACTOR_RESULTS,
-    )
+    expected_rows = min(dead["total"], refactor_mod._MAX_REFACTOR_RESULTS)
+    if len(dead["dead_code"]) == expected_rows:
+        assert not dead.get("size_capped")
+    else:
+        # A standard page also stops at a character budget (round 9). A short
+        # page must say so and say where to continue, never be silently short.
+        assert dead["size_capped"] is True
+        assert dead["max_results_applied"] == len(dead["dead_code"])
+        assert len(dead["dead_code"]) < expected_rows
+        assert dead["next_cursor"]
 
     search = _invoke(
         crg_main.semantic_search_nodes_tool,
@@ -1141,7 +1173,11 @@ class TestTruncationContract:
         assert result["results_omitted"] == result["total"] - 1
         assert f"showing 1 of {result['total']}" in result["summary"]
 
-    def test_large_functions_fetches_only_what_it_shows(self, repo, monkeypatch):
+    def test_large_functions_reads_each_kind_once_and_shows_only_a_page(
+        self, repo, monkeypatch,
+    ):
+        # Test, mock and generated files are filtered after the read, so the rows are read
+        # unbounded (once per kind) and only a page is returned.
         asked: list[int] = []
         real = GraphStore.get_nodes_by_size
 
@@ -1150,11 +1186,16 @@ class TestTruncationContract:
             return real(self, *args, **kwargs)
 
         monkeypatch.setattr(GraphStore, "get_nodes_by_size", spy)
-        _invoke(
+        # The ranked list is kept per graph state; the read only happens on a cold cache.
+        from code_review_graph.analysis_snapshot import RESULTS
+
+        RESULTS.clear()
+        reply = _invoke(
             crg_main.find_large_functions_tool,
             repo_root=repo["root"], min_lines=1, limit=HUGE,
         )
-        assert asked == [query._MAX_LARGE_FUNCTIONS_STANDARD]
+        assert asked == [-1]
+        assert len(reply["results"]) <= query._MAX_LARGE_FUNCTIONS_STANDARD
 
     def test_large_functions_minimal_costs_less_than_standard(self, repo):
         standard = _invoke(

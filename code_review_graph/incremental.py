@@ -27,8 +27,10 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, NamedTuple, Optional
 
 from . import install_plan
 from .build_state import advance_to_postprocess_pending
+from .bundled_js import is_bundled_js
 from .constants import GIT_TIMEOUT as _GIT_TIMEOUT
 from .constants import (
+    default_ignore_patterns,
     discovery_timeout,
     env_float,
     env_int,
@@ -272,6 +274,32 @@ def _run_python_resolver(store: GraphStore) -> Optional[dict]:
         return None
 
 
+def _flows_dirty(store: GraphStore) -> bool:
+    from .flows import flows_dirty
+    return flows_dirty(store)
+
+
+def _run_scala_resolver(store: GraphStore) -> Optional[dict]:
+    """Run the Scala import and call resolver, swallowing any failure so
+    it never fails a build."""
+    try:
+        from .scala_resolver import resolve_scala_calls
+        return resolve_scala_calls(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("Scala resolver failed: %s", exc)
+        return None
+
+
+def _run_inherits_binder(store: GraphStore) -> Optional[dict]:
+    """Point Java and Scala INHERITS edges at the class node they name."""
+    try:
+        from .inherits_binder import bind_inherits_targets
+        return bind_inherits_targets(store)
+    except Exception as e:
+        logger.warning("Inheritance binder failed: %s", e)
+        return None
+
+
 def _run_rescript_resolver(store: GraphStore) -> Optional[dict]:
     """Run the ReScript cross-module resolver, swallowing any failure so
     build never fails because of it. Returns stats or None on error.
@@ -308,6 +336,36 @@ def _run_aop_resolver(store: GraphStore) -> Optional[dict]:
         return None
 
 
+def _run_ember_resolver(store: GraphStore) -> Optional[dict]:
+    """Run the Ember convention resolver without failing a build."""
+    try:
+        from .ember_resolver import resolve_ember
+        return resolve_ember(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("Ember resolver failed: %s", exc)
+        return None
+
+
+def _run_js_default_imports(store: GraphStore) -> Optional[dict]:
+    """Bind default imports called under a local name without failing a build."""
+    try:
+        from .js_default_imports import resolve_js_default_imports
+        return resolve_js_default_imports(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("JS default-import resolver failed: %s", exc)
+        return None
+
+
+def _run_jooq_resolver(store: GraphStore, repo_root: Optional[Path] = None) -> Optional[dict]:
+    """Run the jOOQ generated-code resolver without failing a build."""
+    try:
+        from .jooq_resolver import resolve_jooq
+        return resolve_jooq(store, repo_root)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("jOOQ resolver failed: %s", exc)
+        return None
+
+
 def _run_spring_event_resolver(store: GraphStore) -> Optional[dict]:
     """Run the Spring application-event resolver without failing a build."""
     try:
@@ -315,6 +373,26 @@ def _run_spring_event_resolver(store: GraphStore) -> Optional[dict]:
         return resolve_spring_events(store)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Spring event resolver failed: %s", exc)
+        return None
+
+
+def _run_java_interface_resolver(store: GraphStore) -> Optional[dict]:
+    """Run the single-implementation interface call resolver without failing a build."""
+    try:
+        from .java_interface_resolver import resolve_java_interface_calls
+        return resolve_java_interface_calls(store)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Java interface resolver failed: %s", exc)
+        return None
+
+
+def _run_java_builder_chain_resolver(store: GraphStore) -> Optional[dict]:
+    """Bind calls made on a Lombok builder chain without failing a build."""
+    try:
+        from .java_synthesized import resolve_builder_chains
+        return resolve_builder_chains(store)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Java builder chain resolver failed: %s", exc)
         return None
 
 
@@ -340,6 +418,26 @@ def _run_hcl_resolver(store: GraphStore) -> Optional[dict]:
         return None
 
 
+def _has_lambda_units(store: GraphStore) -> bool:
+    """Whether a Terragrunt Lambda unit recorded a handler, without failing an update."""
+    try:
+        from .asl_resolver import has_lambda_units
+        return has_lambda_units(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("Step Functions resolver check failed: %s", exc)
+        return False
+
+
+def _run_asl_resolver(store: GraphStore) -> Optional[dict]:
+    """Link Step Functions states to what they run without failing a build."""
+    try:
+        from .asl_resolver import resolve_asl_local_targets
+        return resolve_asl_local_targets(store)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("Step Functions resolver failed: %s", exc)
+        return None
+
+
 def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
     """Resolve static/scoped ``Class::method`` calls without failing a build."""
     try:
@@ -347,6 +445,16 @@ def _run_scoped_resolver(store: GraphStore, repo_root: Path) -> Optional[dict]:
         return resolve_scoped_calls(store, repo_root)
     except Exception as exc:  # noqa: BLE001 - best-effort post-pass
         logger.warning("Scoped call resolver failed: %s", exc)
+        return None
+
+
+def _run_endpoint_index(store: GraphStore, repo_root: Path) -> Optional[dict]:
+    """Store the repository's HTTP endpoints for the cross-repo tool, without failing a build."""
+    try:
+        from .endpoint_index import build_endpoint_index
+        return build_endpoint_index(store, repo_root)
+    except Exception as exc:  # noqa: BLE001 - best-effort post-pass
+        logger.warning("Endpoint index failed: %s", exc)
         return None
 
 
@@ -810,6 +918,39 @@ def ensure_repo_gitignore_excludes_crg(repo_root: Path) -> str:
     return "created"
 
 
+class _DefaultIgnore(str):
+    """A pattern from ``CRG_DEFAULT_IGNORE``; a repository ``!`` line can spare a path."""
+
+    __slots__ = ()
+
+
+class _SpareDefault(str):
+    """A ``!`` line of ``.code-review-graphignore``; spares paths a default excludes.
+
+    Only added when ``CRG_DEFAULT_IGNORE`` is set, and it only overrides
+    :class:`_DefaultIgnore` patterns, never the built-in or the repository's own.
+    """
+
+    __slots__ = ()
+
+
+def _normalize_ignore_line(line: str) -> str:
+    """Expand the directory shorthands of one ignore line into explicit globs."""
+    # Directory names without a slash match at any depth, as in .gitignore.
+    # A leading slash remains an explicit root anchor.
+    if line.endswith("/"):
+        prefix = line[:-1]
+        if prefix.startswith("/") or "/" in prefix:
+            return f"{prefix}/**"
+        return f"**/{prefix}/**"
+    if line.endswith("/**") and not line.startswith(("/", "**/")):
+        prefix = line[:-3]
+        if "/" in prefix:
+            return f"/{line}"
+        return f"**/{line}"
+    return line
+
+
 def _load_ignore_patterns(repo_root: Path) -> list[str]:
     """Load ignore patterns from .code-review-graphignore file.
 
@@ -819,6 +960,12 @@ def _load_ignore_patterns(repo_root: Path) -> list[str]:
     The default vendor exclusion applies to Composer, Go, Ruby and Cargo projects
     identified by root manifests. Nested manifests exclude their sibling
     vendor/ directory; other repositories can explicitly ignore vendor/.
+
+    Patterns in ``CRG_DEFAULT_IGNORE`` apply to every repository in addition to
+    the repository's own file. Precedence: a ``!`` line in the repository's file
+    spares a path that a ``CRG_DEFAULT_IGNORE`` pattern excludes (the same line
+    also keeps its nested-output meaning). It does not spare a path the built-in
+    list or the repository's own patterns exclude.
     """
     vendor_dependencies = any(
         (repo_root / manifest).is_file() for manifest in NESTED_OUTPUT_DIR_MARKERS["vendor"]
@@ -827,6 +974,11 @@ def _load_ignore_patterns(repo_root: Path) -> list[str]:
         pattern for pattern in DEFAULT_IGNORE_PATTERNS
         if pattern != "**/vendor/**" or vendor_dependencies
     ]
+    operator_patterns = [
+        _DefaultIgnore(_normalize_ignore_line(pattern))
+        for pattern in default_ignore_patterns()
+    ]
+    patterns.extend(operator_patterns)
     keep: list[str] = []
     ignore_file = repo_root / ".code-review-graphignore"
     if ignore_file.exists():
@@ -834,26 +986,45 @@ def _load_ignore_patterns(repo_root: Path) -> list[str]:
             line = line.strip()
             if line and not line.startswith("#"):
                 if line.startswith("!"):
-                    keep.append(line[1:].strip().strip("/"))
+                    spared = line[1:].strip().strip("/")
+                    keep.append(spared)
+                    if operator_patterns and spared:
+                        patterns.append(_SpareDefault(spared))
                     continue
-                # Directory names without a slash match at any depth, as in
-                # .gitignore. A leading slash remains an explicit root anchor.
-                if line.endswith("/"):
-                    prefix = line[:-1]
-                    if prefix.startswith("/") or "/" in prefix:
-                        line = f"{prefix}/**"
-                    else:
-                        line = f"**/{prefix}/**"
-                elif line.endswith("/**") and not line.startswith(("/", "**/")):
-                    prefix = line[:-3]
-                    if "/" in prefix:
-                        line = f"/{line}"
-                    else:
-                        line = f"**/{line}"
+                line = _normalize_ignore_line(line)
                 if line:
                     patterns.append(line)
     patterns.extend(_nested_output_ignore_patterns(repo_root, patterns, tuple(keep)))
     return patterns
+
+
+def _pattern_matches(normalized: str, parts: tuple[str, ...], pattern: str) -> bool:
+    """Whether one ignore pattern matches the normalised path."""
+    anchored = pattern.startswith("/")
+    candidate = pattern[1:] if anchored else pattern
+
+    if candidate.startswith("**/") and candidate.endswith("/**"):
+        segment = candidate[3:-3]
+        return bool(segment) and segment in parts
+
+    if candidate.endswith("/**"):
+        prefix = tuple(part for part in candidate[:-3].split("/") if part)
+        if not prefix:
+            return False
+        if anchored or len(prefix) > 1:
+            return parts[: len(prefix)] == prefix
+        return prefix[0] in parts
+
+    return fnmatch.fnmatch(normalized, candidate)
+
+
+def _spares(normalized: str, parts: tuple[str, ...], spared: str) -> bool:
+    """Whether a ``!`` line names this path or a folder above it."""
+    spared = spared.replace("\\", "/").strip("/")
+    if not spared:
+        return False
+    folder = f"/{spared}/**" if "/" in spared else f"**/{spared}/**"
+    return _pattern_matches(normalized, parts, folder) or fnmatch.fnmatch(normalized, spared)
 
 
 def _should_ignore(path: str, patterns: list[str]) -> bool:
@@ -861,33 +1032,27 @@ def _should_ignore(path: str, patterns: list[str]) -> bool:
 
     ``**/<dir>/**`` and unanchored single-directory patterns match at any
     depth. A leading slash anchors a pattern to the repository root.
+
+    A path matched only by ``CRG_DEFAULT_IGNORE`` patterns is kept when a
+    ``!`` line from the repository's ignore file names it or a folder above it.
     """
     normalized = path.replace("\\", "/").lstrip("/")
     parts = PurePosixPath(normalized).parts
+    operator_hit = False
     for pattern in patterns:
-        anchored = pattern.startswith("/")
-        candidate = pattern[1:] if anchored else pattern
-
-        if candidate.startswith("**/") and candidate.endswith("/**"):
-            segment = candidate[3:-3]
-            if segment and segment in parts:
-                return True
+        if isinstance(pattern, _SpareDefault):
             continue
-
-        if candidate.endswith("/**"):
-            prefix = tuple(part for part in candidate[:-3].split("/") if part)
-            if not prefix:
-                continue
-            if anchored or len(prefix) > 1:
-                if parts[: len(prefix)] == prefix:
-                    return True
-            elif prefix[0] in parts:
-                return True
+        if not _pattern_matches(normalized, parts, pattern):
             continue
-
-        if fnmatch.fnmatch(normalized, candidate):
+        if not isinstance(pattern, _DefaultIgnore):
             return True
-    return False
+        operator_hit = True
+    if not operator_hit:
+        return False
+    return not any(
+        isinstance(pattern, _SpareDefault) and _spares(normalized, parts, pattern)
+        for pattern in patterns
+    )
 
 
 def _child_directories(directory: Path) -> list[tuple[str, bool]]:
@@ -2149,8 +2314,13 @@ def _keep_candidate(
     rel_path: str,
     ignore_patterns: list[str],
     parser: CodeParser,
+    bundled: list[str] | None = None,
 ) -> bool:
-    """Return whether one inventory path is a file the graph should hold."""
+    """Return whether one inventory path is a file the graph should hold.
+
+    A bundled or minified JavaScript file is left out and, when *bundled* is
+    given, its path is appended so the caller can report the count.
+    """
     if _should_ignore(rel_path, ignore_patterns):
         return False
     # Skip paths that would exceed OS filename limits (macOS: 255 bytes
@@ -2174,6 +2344,10 @@ def _keep_candidate(
     if parser.detect_language(full_path) is None:
         return False
     if _is_binary(full_path):
+        return False
+    if is_bundled_js(repo_root, rel_path):
+        if bundled is not None:
+            bundled.append(rel_path)
         return False
     return True
 
@@ -2448,11 +2622,19 @@ def _collect_files(
     ignore_patterns = _load_ignore_patterns(repo_root)
     parser = _get_code_parser_cls()(repo_root)
     candidates = _inventory_candidates(repo_root, recurse_submodules)
+    bundled: list[str] = []
     files = [
         rel_path
         for rel_path in candidates
-        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser)
+        if _keep_candidate(repo_root, rel_path, ignore_patterns, parser, bundled)
     ]
+    if bundled:
+        logger.info(
+            "Skipped %d bundled or minified JavaScript file(s) (CRG_SKIP_BUNDLED_JS=0 keeps "
+            "them), e.g. %s",
+            len(bundled),
+            bundled[0],
+        )
     if not follow_symlinks_enabled(follow_symlinks):
         return files, [], {}
     followed, tree = _followed_extra_files(repo_root, candidates, ignore_patterns, parser)
@@ -2714,6 +2896,7 @@ def _reconcile_stale_files(
                 path.is_file()
                 and not path.is_symlink()
                 and not _should_ignore(relative, ignore_patterns)
+                and not is_bundled_js(repo_root, relative)
                 and parser.detect_language(path) is not None
                 and (
                     (known_text is not None and stored_file in known_text)
@@ -2837,7 +3020,9 @@ def _single_hop_dependents(store: GraphStore, file_path: str) -> set[str]:
 
 # These languages are parsed by bounded fallbacks or config readers, so no
 # grammar package is loaded for them and probing one only costs a subprocess.
-_NO_GRAMMAR_LANGUAGES = frozenset({"rescript", "vbnet", "yaml", "properties"})
+_NO_GRAMMAR_LANGUAGES = frozenset({
+    "rescript", "vbnet", "yaml", "properties", "handlebars",
+})
 
 
 def _prewarm_parser_probes(parser: Any, rel_paths: list[str]) -> None:
@@ -2864,6 +3049,8 @@ def _prewarm_parser_probes(parser: Any, rel_paths: list[str]) -> None:
             grammars.update(("javascript", "typescript", "html"))
         elif lang == "blade":
             grammars.update(("php", "html"))
+        elif lang == "asl":
+            grammars.add("json")
         elif lang == "c" and suffix == ".h":
             grammars.update(("c", "cpp"))
         elif lang in _NO_GRAMMAR_LANGUAGES:
@@ -3007,6 +3194,7 @@ def full_build(
             ``CRG_FOLLOW_SYMLINKS`` env var. Default: off.
     """
     repo_root = _canonical_repo_root(repo_root)
+    store.drop_stored_counts()
     parser = _get_code_parser_cls()(repo_root)
     files, followed, followed_dirs = _collect_files(
         repo_root, recurse_submodules, follow_symlinks,
@@ -3112,14 +3300,23 @@ def full_build(
     )))
     # Post-processing cannot redo these, so they run while the marker still
     # says in progress: a process killed here gets a full rebuild.
+    _run_inherits_binder(store)
     python_stats = _run_python_resolver(store)
+    scala_stats = _run_scala_resolver(store)
     rescript_stats = _run_rescript_resolver(store)
     spring_stats = _run_spring_resolver(store)
     aop_stats = _run_aop_resolver(store)
     spring_event_stats = _run_spring_event_resolver(store)
+    _run_java_interface_resolver(store)
+    _run_java_builder_chain_resolver(store)
+    jooq_stats = _run_jooq_resolver(store, repo_root)
     temporal_stats = _run_temporal_resolver(store)
     hcl_stats = _run_hcl_resolver(store)
+    ember_stats = _run_ember_resolver(store)
+    _run_js_default_imports(store)
+    _run_asl_resolver(store)
     scoped_stats = _run_scoped_resolver(store, repo_root)
+    _run_endpoint_index(store, repo_root)
     jedi_stats = _run_jedi_enrichment(store, repo_root, enrich=enrich)
     _relink_stored_edges(store, repo_root, followed_dirs)
     _refresh_target_resolution(store)
@@ -3133,6 +3330,8 @@ def full_build(
     # anchor still describes the commit the stored files were parsed at.
     _store_vcs_metadata(repo_root, store)
     store.commit()
+    # Every row and every resolver pass is in: store the totals for the readers.
+    store.record_graph_counts()
 
     return {
         "files_parsed": len(files),
@@ -3141,12 +3340,15 @@ def full_build(
         "total_edges": total_edges,
         "errors": errors,
         "python_resolution": python_stats,
+        "scala_resolution": scala_stats,
         "rescript_resolution": rescript_stats,
         "spring_resolution": spring_stats,
         "aop_resolution": aop_stats,
         "event_resolution": spring_event_stats,
+        "jooq_resolution": jooq_stats,
         "temporal_resolution": temporal_stats,
         "hcl_resolution": hcl_stats,
+        "ember_resolution": ember_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
     }
@@ -3231,6 +3433,7 @@ def incremental_update(
             "errors": rebuilt["errors"],
             "identity_rebuild": True,
             "python_resolution": rebuilt["python_resolution"],
+            "scala_resolution": rebuilt["scala_resolution"],
             "rescript_resolution": rebuilt["rescript_resolution"],
             "spring_resolution": rebuilt["spring_resolution"],
             "event_resolution": rebuilt["event_resolution"],
@@ -3356,6 +3559,9 @@ def incremental_update(
             "freshness_advanced": False,
         }
 
+    # From here the graph changes: the stored totals are no longer true.
+    store.drop_stored_counts()
+
     # Find dependent files (files that import from changed files)
     dependents_pending = _load_dependents_pending(store)
     dependent_files: set[str] = set(dependents_pending)
@@ -3395,6 +3601,7 @@ def incremental_update(
     total_edges = 0
     errors = []
     missing_paths: set[str] = set()
+    skipped_bundled = 0
 
     # Separate deleted/unparseable files from files that need re-parsing
     to_parse: list[str] = []
@@ -3432,6 +3639,10 @@ def incremental_update(
             continue
         if parser.detect_language(abs_path) is None:
             continue
+        if is_bundled_js(repo_root, rel_path):
+            # Counted in the summary below; reconciliation drops stored nodes.
+            skipped_bundled += 1
+            continue
         # Quick hash check to skip unchanged files
         normalized_path = normalize_file_path(rel_path)
         fhash = current_hashes.get(normalized_path)
@@ -3457,6 +3668,9 @@ def incremental_update(
         except (OSError, PermissionError):
             pass
         to_parse.append(rel_path)
+
+    if skipped_bundled:
+        logger.info("Skipped %d changed bundled or minified JavaScript file(s)", skipped_bundled)
 
     # Capture flow/community memberships BEFORE node replacement or permanent
     # deletion. After nodes are removed/recreated the old IDs are gone, so
@@ -3613,7 +3827,19 @@ def incremental_update(
     python_changed = has_graph_changes and any(
         path.endswith(".py") for path in candidate_paths
     )
+    scala_changed = has_graph_changes and any(
+        path.endswith(".scala") for path in candidate_paths
+    )
+    # Before the resolvers, as in a full build: every edge is decided again, so
+    # a class that was added, removed or gained a namesake moves its subtypes.
+    if scala_changed or (has_graph_changes and any(
+        path.endswith(".java") for path in candidate_paths
+    )):
+        _run_inherits_binder(store)
+
     python_stats = _run_python_resolver(store) if python_changed else None
+
+    scala_stats = _run_scala_resolver(store) if scala_changed else None
 
     rescript_changed = has_graph_changes and any(
         rp.endswith((".res", ".resi")) for rp in all_files
@@ -3633,11 +3859,36 @@ def incremental_update(
     spring_event_stats = (
         _run_spring_event_resolver(store) if spring_changed else None
     )
+    if spring_changed:
+        _run_java_interface_resolver(store)
+        _run_java_builder_chain_resolver(store)
+    jooq_stats = _run_jooq_resolver(store, repo_root) if spring_changed else None
     temporal_stats = _run_temporal_resolver(store) if spring_changed else None
     hcl_changed = has_graph_changes and any(
         rp.endswith((".tf", ".hcl")) for rp in all_files
     )
     hcl_stats = _run_hcl_resolver(store) if hcl_changed else None
+    # Ember binds by module name across files, so any script or template change
+    # (including a deletion that only surfaces through reconciliation) reruns it.
+    ember_changed = has_graph_changes and any(
+        path.endswith((".js", ".ts", ".gjs", ".gts", ".hbs", ".mjs", ".cjs"))
+        for path in candidate_paths
+    )
+    ember_stats = _run_ember_resolver(store) if ember_changed else None
+    # A default import binds to whatever the imported file exports by default,
+    # so a change to either file can move the call.
+    if has_graph_changes and any(
+        path.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"))
+        for path in candidate_paths
+    ):
+        _run_js_default_imports(store)
+    # A handler link ends at a function of any language, so once a Lambda unit records a
+    # handler every change reruns the pass (it is a few bounded reads).
+    if has_graph_changes and (
+        any(rp.endswith((".tf", ".hcl", ".asl", ".asl.json")) for rp in all_files)
+        or _has_lambda_units(store)
+    ):
+        _run_asl_resolver(store)
     # Project-only edits can rebind C# calls without reparsing a source file,
     # so a project file runs the resolver even when no source was stored.
     scoped_changed = any(
@@ -3646,6 +3897,8 @@ def incremental_update(
         for rp in candidate_paths
     )
     scoped_stats = _run_scoped_resolver(store, repo_root) if scoped_changed else None
+    if has_graph_changes:
+        _run_endpoint_index(store, repo_root)
     reparsed_py = [p for p in reparsed_paths if p.endswith(".py")]
     jedi_stats = (
         _run_jedi_enrichment(store, repo_root, files=reparsed_py, enrich=enrich)
@@ -3675,6 +3928,8 @@ def incremental_update(
         advance_to_postprocess_pending(store)
         freshness_advanced = _store_vcs_metadata(repo_root, store)
         store.commit()
+    # The write pass is over (rows, resolver passes, freshness): store the totals.
+    store.record_graph_counts()
 
     if parsed_files >= 20 and hasattr(parser, "clear_caches"):
         parser.clear_caches(include_parsers=True, release_memory=(parsed_files >= 50))
@@ -3694,12 +3949,15 @@ def incremental_update(
         "errors": errors,
         "freshness_advanced": freshness_advanced,
         "python_resolution": python_stats,
+        "scala_resolution": scala_stats,
         "rescript_resolution": rescript_stats,
         "spring_resolution": spring_stats,
         "aop_resolution": aop_stats,
         "event_resolution": spring_event_stats,
+        "jooq_resolution": jooq_stats,
         "temporal_resolution": temporal_stats,
         "hcl_resolution": hcl_stats,
+        "ember_resolution": ember_stats,
         "scoped_resolution": scoped_stats,
         "jedi_enrichment": jedi_stats,
         **({"identity_rebuild": True} if csharp_upgrade else {}),
@@ -4650,6 +4908,7 @@ class _WatchSupervisor:
             "failed_paths": self.unwatched_paths,
             "phase": phase,
         }
+        temporary: Path | None = None
         try:
             self._health_path.parent.mkdir(parents=True, exist_ok=True)
             # Unique per writer, not per process: two supervisors in one
@@ -4660,6 +4919,11 @@ class _WatchSupervisor:
             os.replace(temporary, self._health_path)
         except OSError as exc:
             logger.debug("Could not write watcher health to %s: %s", self._health_path, exc)
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
             return
         self._last_health_write = now
         self._last_health_state = state
@@ -5023,7 +5287,7 @@ def _create_watch_handler(
                         files_updated > 0
                         # A project file change parses nothing but can rebind
                         # C# calls in unchanged files; the binder marks flows.
-                        or (changed_files and store.get_metadata("csharp_flows_dirty") == "1")
+                        or (changed_files and _flows_dirty(store))
                     ):
                         postprocess_result = on_files_updated(store)
                         _raise_watch_postprocess_warnings(postprocess_result)

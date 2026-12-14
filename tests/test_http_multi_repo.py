@@ -518,3 +518,32 @@ async def test_the_handshake_tells_the_client_to_name_a_repo(http_server) -> Non
     assert init.instructions == (
         crg_main.SERVER_INSTRUCTIONS + crg_main.MULTI_REPO_INSTRUCTIONS
     )
+
+
+class TestDetectChangesWithoutANamedChange:
+    """A shared server has no working tree; a call naming no change reviews the last commit."""
+
+    def test_a_plain_call_is_not_refused_and_labels_its_scope(self, multi_repo_mode, tmp_path):
+        import subprocess
+
+        from code_review_graph.graph import GraphStore
+        from code_review_graph.incremental import full_build
+
+        repo = tmp_path / "shared"
+        repo.mkdir()
+        for args in (["init", "-q"], ["config", "user.email", "t@example.com"],
+                     ["config", "user.name", "T"]):
+            subprocess.run(["git", *args], cwd=repo, check=True)
+        (repo / "app.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "app.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "one"], cwd=repo, check=True)
+        repo = repo.resolve()
+        with GraphStore(repo / ".code-review-graph" / "graph.db") as store:
+            full_build(repo, store)
+        multi_repo_mode.register(str(repo))
+
+        result = asyncio.run(crg_main.detect_changes_tool(repo_root=str(repo)))
+
+        assert result["status"] == "ok", result
+        assert result["scope"]["kind"] == "last_commit"
+        assert "changed_files" in result["note"]

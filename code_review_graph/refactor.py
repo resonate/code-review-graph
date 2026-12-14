@@ -11,7 +11,9 @@ from __future__ import annotations
 import ast
 import functools
 import io
+import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -23,6 +25,7 @@ from collections import deque
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional, Union
 
+from .analysis import is_generated_file
 from .constants import (
     CLAIMED_ENDPOINT_KEY,
     INHERITED_ENDPOINT_KEY,
@@ -1669,6 +1672,56 @@ def _rename_target(store: GraphStore, old_name: str) -> Optional[GraphNode]:
     return min(candidates, key=lambda n: (n.file_path, n.line_start))
 
 
+def _build_rename(
+    store: GraphStore, old_name: str, new_name: str,
+) -> Optional[tuple[GraphNode, list[dict[str, Any]], dict[str, int]]]:
+    """The target node, its edits and their confidence counts; stores nothing."""
+    node = _rename_target(store, old_name)
+    if node is None:
+        logger.warning("rename_preview: node %r not found", old_name)
+        return None
+
+    edits = _rename_edits(store, node, new_name)
+    if edits is None:
+        logger.warning(
+            "rename_preview: %s is not at %s:%d any more; the graph is stale",
+            node.name, node.file_path, node.line_start,
+        )
+        return None
+
+    stats = {"high": 0, "medium": 0, "low": 0}
+    for e in edits:
+        stats[e["confidence"]] += 1
+    return node, edits, stats
+
+
+def rename_edit_list(
+    store: GraphStore, old_name: str, new_name: str,
+) -> Optional[dict[str, Any]]:
+    """Recompute a rename's edits for reading a later page of them.
+
+    Read-only: unlike :func:`rename_preview` it registers nothing, so it issues no
+    ``refactor_id`` and starts no expiry clock. A preview can be applied only through
+    the id its first call returned, and only until that id expires.
+
+    Returns:
+        ``type``, ``old_name``, ``new_name``, ``qualified_name``, ``edits`` and
+        ``stats``, or ``None`` when :func:`rename_preview` would return ``None``.
+    """
+    built = _build_rename(store, old_name, new_name)
+    if built is None:
+        return None
+    node, edits, stats = built
+    return {
+        "type": "rename",
+        "old_name": _sanitize_name(old_name),
+        "new_name": _sanitize_name(new_name),
+        "qualified_name": _sanitize_name(node.qualified_name),
+        "edits": edits,
+        "stats": stats,
+    }
+
+
 def rename_preview(
     store: GraphStore,
     old_name: str,
@@ -1694,22 +1747,10 @@ def rename_preview(
         symbol has that name or its definition is no longer where the graph
         says (the graph is stale).
     """
-    node = _rename_target(store, old_name)
-    if node is None:
-        logger.warning("rename_preview: node %r not found", old_name)
+    built = _build_rename(store, old_name, new_name)
+    if built is None:
         return None
-
-    edits = _rename_edits(store, node, new_name)
-    if edits is None:
-        logger.warning(
-            "rename_preview: %s is not at %s:%d any more; the graph is stale",
-            node.name, node.file_path, node.line_start,
-        )
-        return None
-
-    stats = {"high": 0, "medium": 0, "low": 0}
-    for e in edits:
-        stats[e["confidence"]] += 1
+    node, edits, stats = built
 
     refactor_id = uuid.uuid4().hex[:8]
     preview: dict[str, Any] = {
@@ -1894,7 +1935,270 @@ def _is_entry_point(node: Any) -> bool:
         return True
     if _matches_entry_name(node):
         return True
+    return _is_runtime_wired(node)
+
+
+#: Names a framework or the runtime calls, so "nothing calls it" says nothing: hook
+#: registration (``register_hooks``) and hook callbacks (``_on_after_tool_call``), a
+#: CommonJS ``exports.handler`` Lambda entry, and Terragrunt/Terraform ``local`` values,
+#: which are values, not callable code.
+_RUNTIME_WIRED_NAMES = re.compile(
+    r"^(register_hooks|_?on_[a-z0-9_]+|exports\.(handler|[a-z]\w*Handler))$"
+)
+
+
+#: Ember resolves these directories by naming convention, so nothing imports or calls the
+#: symbols in them directly (lifecycle hooks, ``{{action}}``, route actions, templates).
+_EMBER_CONVENTION_DIRS = (
+    "components|controllers|routes|models|services|adapters|serializers|transforms|"
+    "modifiers|mixins|helpers|initializers|instance-initializers|templates|exports|commons"
+)
+_EMBER_CONVENTION_PATH = re.compile(rf"^(?:app|addon)/(?:{_EMBER_CONVENTION_DIRS})/")
+_EMBER_TOOLING_PATH = re.compile(
+    r"^(?:server/|blueprints/|mirage/|ember-cli-build\.js$|testem\.js$|config/[^/]+\.js$)"
+)
+_EMBER_ROUTE_PATH = re.compile(r"^app/routes/(.+)\.(?:js|ts)$")
+_ROUTE_IMPLICIT = {"application", "index", "loading", "error"}
+#: Hooks and events Ember calls on a route (round 15). A route file that ``app/router.js``
+#: does not name is an abstract base other routes extend, so the file stays visible, but
+#: these members of it are still run by the framework.
+_EMBER_ROUTE_HOOKS = frozenset({
+    "model", "beforeModel", "afterModel", "setupController", "resetController",
+    "redirect", "activate", "deactivate", "renderTemplate", "serialize", "queryParams",
+    "init", "willDestroy", "willTransition", "didTransition", "error", "loading",
+    "buildRouteInfoMetadata", "resolvedModelFor",
+})
+_ANTLR_HEADER = re.compile(r"Generated from\b.*\bby ANTLR\b|ANTLR.*Generated from\b", re.I)
+
+
+def _is_antlr_generated(path: str, cache: dict[str, bool]) -> bool:
+    """True when the first lines of *path* carry an ANTLR ``Generated from`` header."""
+    hit = cache.get(path)
+    if hit is None:
+        hit = False
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                head = "".join(fh.readline() for _ in range(5))
+            hit = bool(_ANTLR_HEADER.search(head))
+        except OSError:
+            hit = False
+        cache[path] = hit
+    return hit
+
+
+def _read_router_source(root: Optional[Union[str, Path]]) -> Optional[str]:
+    """``app/router.js`` with comments removed, or ``None`` when it cannot be read."""
+    if root is None:
+        return None
+    for name in ("router.js", "router.ts"):
+        try:
+            text = (Path(root) / "app" / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        return re.sub(r"(?m)(?<!:)//.*$", "", text)
+    return None
+
+
+def _make_ember_checker(root: Optional[Union[str, Path]]):
+    """Return ``is_ember_wired(file_path, kind)`` for the Ember convention rule.
+
+    Applies only when *root* is known and holds ``ember-cli-build.js``.  A route file
+    whose name is absent from ``app/router.js`` (a route commented out or removed) is
+    left to the normal checks so a truly dead route stays visible.
+    """
+    if root is None or not (Path(root) / "ember-cli-build.js").is_file():
+        return lambda file_path, kind, name=None: False
+    router: list[Optional[str]] = []
+
+    def route_declared(name: str) -> bool:
+        if not router:
+            router.append(_read_router_source(root))
+        src = router[0]
+        if src is None:
+            return True
+        segment = name.rsplit("/", 1)[-1]
+        if segment in _ROUTE_IMPLICIT or segment.endswith(("-loading", "-error")):
+            return True
+        if re.search(rf"(?<![\w-]){re.escape(segment)}(?![\w-])", src) is not None:
+            return True
+        # ``res-gpt.js`` is the route written ``this.route('resGPT')``.
+        flat = segment.replace("-", "").lower()
+        return any(
+            m.group(1).replace("-", "").lower() == flat
+            for m in re.finditer(r"""route\(\s*['"]([\w-]+)['"]""", src)
+        )
+
+    def is_ember_wired(
+        file_path: str, language: Optional[str], name: Optional[str] = None,
+    ) -> bool:
+        if language not in ("javascript", "typescript"):
+            return False
+        rel = _repo_relative(file_path, root)
+        if not rel:
+            return False
+        if _EMBER_TOOLING_PATH.match(rel):
+            return True
+        if not _EMBER_CONVENTION_PATH.match(rel):
+            return False
+        m = _EMBER_ROUTE_PATH.match(rel)
+        if not m:
+            return True
+        if route_declared(m.group(1)):
+            return True
+        return name in _EMBER_ROUTE_HOOKS
+
+    return is_ember_wired
+
+
+def _is_runtime_wired(node: Any) -> bool:
+    if _RUNTIME_WIRED_NAMES.match(node.name or ""):
+        return True
+    if getattr(node, "language", None) == "hcl":
+        return (node.extra or {}).get("hcl_type") == "local"
     return False
+
+
+def _is_imported_commonjs_default_export(
+    node: Any, incoming_kinds: dict[str, set[str]],
+) -> bool:
+    """True for ``module.exports = function ...`` in a file some other file imports.
+
+    The default export has no name a caller could use, so no CALLS edge reaches it;
+    the file's own IMPORTS_FROM edges are the evidence that it is used. A named
+    export (``exports.foo``) is called by name and goes through the normal checks.
+    """
+    if node.name != "module.exports" or node.language not in ("javascript", "typescript"):
+        return False
+    return "IMPORTS_FROM" in incoming_kinds.get(node.file_path, ())
+
+
+#: Class annotations (as the parser stores them in ``extra["decorators"]``) whose
+#: members a framework invokes: Spring advice classes and picocli commands.
+_MANAGED_CLASS_ANNOTATION = re.compile(
+    r"^(?:[\w.]+\.)?(?:ControllerAdvice|RestControllerAdvice|Command)(?:\s*\(.*)?$",
+    re.DOTALL,
+)
+_MIGRATION_PATH = re.compile(r"(^|/)(db/)?migrations?/|(^|/)V\d+(_\d+)*__[^/]*\.sql$", re.I)
+
+
+#: Class annotations that make Spring create and wire the class: nothing in the
+#: code names it, so a missing caller says nothing about whether it is used.
+_SPRING_WIRED_CLASS_ANNOTATION = re.compile(
+    r"^(?:[\w.]+\.)?(?:Component|Service|Repository|Controller|RestController|Configuration"
+    r"|ConfigurationProperties|ConfigurationPropertiesScan|SpringBootApplication)"
+    r"(?:\s*\(.*)?$",
+    re.DOTALL,
+)
+#: Beans whose properties are bound by name (``setFoo`` for ``foo``) or through a
+#: record's constructor, so their setters and record accessors have no caller.
+_SPRING_BOUND_CLASS_ANNOTATION = re.compile(
+    r"^(?:[\w.]+\.)?(?:ConfigurationProperties|Component)(?:\s*\(.*)?$", re.DOTALL,
+)
+# Flyway Java migrations: ``V1_25__Add_index`` (versioned) and ``R__Refresh_views`` (repeatable).
+# The migration runner finds them by class name and reflects on them; no code calls them.
+_FLYWAY_MIGRATION_NAME = re.compile(r"^(?:V\d+(?:[._]\d+)*|R)__\w+$")
+
+_JAVA_SETTER_NAME = re.compile(r"^set[A-Z]")
+
+
+def _java_class_annotations(cls: Any) -> list[str]:
+    """Annotations the parser stored on a Java class node, as written."""
+    names: list[str] = []
+    for key in ("decorators", "spring_annotations"):
+        value = cls.extra.get(key) or ()
+        names.extend([value] if isinstance(value, str) else value)
+    return names
+
+
+def _framework_managed_classes(store: GraphStore) -> set[str]:
+    """Qualified names of Java classes whose members a framework invokes."""
+    managed: set[str] = set()
+    for cls in store.get_nodes_by_kind(kinds=["Class"]):
+        if cls.language != "java":
+            continue
+        decorators = cls.extra.get("decorators") or ()
+        if isinstance(decorators, str):
+            decorators = [decorators]
+        if any(_MANAGED_CLASS_ANNOTATION.match(d) for d in decorators):
+            managed.add(cls.qualified_name)
+    return managed
+
+
+class _JavaWiring:
+    """Java classes Spring creates, and the record components of Java records."""
+
+    def __init__(self, store: GraphStore) -> None:
+        self.wired: set[str] = set()
+        self.property_bound: set[str] = set()
+        self.record_components: dict[str, frozenset[str]] = {}
+        for cls in store.get_nodes_by_kind(kinds=["Class"]):
+            if cls.language != "java":
+                continue
+            annotations = _java_class_annotations(cls)
+            if any(_SPRING_WIRED_CLASS_ANNOTATION.match(a) for a in annotations):
+                self.wired.add(cls.qualified_name)
+            if any(_SPRING_BOUND_CLASS_ANNOTATION.match(a) for a in annotations):
+                self.property_bound.add(cls.qualified_name)
+            components = cls.extra.get("record_components")
+            if components:
+                self.record_components[cls.qualified_name] = frozenset(components)
+
+    def skips(self, node: Any) -> bool:
+        """Is *node* something Java or Spring reaches without a call in the code?
+
+        * a constructor (``new C(...)``, an enum constant, a record's canonical
+          constructor, a private constructor of a utility class) -- the class is
+          judged on its own evidence;
+        * a class Spring wires (``@Component``, ``@RestController`` ...);
+        * the public setter of a ``@ConfigurationProperties`` / ``@Component``
+          class, which binding calls by property name;
+        * an accessor a record declares for one of its own components, which
+          serialisation, binding and ``record.component()`` reach;
+        * a Flyway Java migration (``V1_25__Add_index``, ``R__Refresh_views``) and its
+          methods, which the migration runner finds by class name.
+        """
+        if node.language != "java":
+            return False
+        if (node.extra or {}).get("synthesized"):
+            # Written by the compiler (Lombok, a record, an enum): nothing to delete.
+            return True
+        if node.kind == "Class":
+            return node.qualified_name in self.wired or bool(
+                _FLYWAY_MIGRATION_NAME.match(node.name)
+            )
+        if node.kind != "Function" or not node.parent_name:
+            return False
+        if _FLYWAY_MIGRATION_NAME.match(node.parent_name):
+            return True
+        extra = node.extra or {}
+        if extra.get("java_constructor"):
+            return True
+        parent_qn = f"{node.file_path}::{node.parent_name}"
+        params = (node.params or "").strip("() ")
+        if node.name in self.record_components.get(parent_qn, ()) and not params:
+            return True
+        return (
+            parent_qn in self.property_bound
+            and bool(_JAVA_SETTER_NAME.match(node.name))
+            and bool(params)
+        )
+
+
+def _is_framework_managed_member(node: Any, managed_classes: set[str]) -> bool:
+    """Is this a method of a class a framework drives (see ``_framework_managed_classes``)?"""
+    if node.kind != "Function" or not node.parent_name or not managed_classes:
+        return False
+    return f"{node.file_path}::{node.parent_name}" in managed_classes
+
+
+def _is_migration_table(node: Any) -> bool:
+    """Is this a table or view a SQL migration file creates? Nothing calls those."""
+    return (
+        node.kind == "Class"
+        and (node.extra or {}).get("sql_kind") in ("table", "view")
+        and bool(_MIGRATION_PATH.search(node.file_path.replace("\\", "/")))
+    )
 
 
 _MIN_PKG_SEGMENT_LEN = 4  # ignore short dirs like "src", "lib", "app"
@@ -1952,11 +2256,402 @@ def _csharp_member_scopes(conn: Any) -> dict[str, set[str]]:
     return scopes
 
 
+_HCL_APPLIED_TYPES = frozenset({"resource", "module", "output", "provider"})
+
+# Files whose functions a browser handler string can name.
+_HANDLER_LANGUAGES = frozenset({
+    "html", "javascript", "typescript", "tsx", "vue", "svelte", "jsx",
+})
+
+
+def _collect_use_evidence(conn: Any) -> tuple[dict[str, set[str]], set[str]]:
+    """Re-exported names per source file, and function names handler strings call.
+
+    ``reexport_names`` is set by the parser on the import edge of an
+    ``__init__.py`` or an ``export ... from`` statement; ``["*"]`` means every
+    public name of the target file. ``inline_handler`` marks a bare
+    ``REFERENCES`` edge made from ``onclick="fn(...)"`` text.
+    """
+    reexported: dict[str, set[str]] = {}
+    handlers: set[str] = set()
+    for kind, target, extra in conn.execute(
+        "SELECT kind, target_qualified, extra FROM edges "
+        "WHERE (kind = 'IMPORTS_FROM' AND instr(extra, 'reexport_names')) "
+        "OR (kind = 'REFERENCES' AND instr(extra, 'inline_handler'))"
+    ):
+        try:
+            data = json.loads(extra) if extra else {}
+        except ValueError:
+            continue
+        if kind == "REFERENCES":
+            if data.get("inline_handler"):
+                handlers.add(target.rsplit("::", 1)[-1])
+            continue
+        names = data.get("reexport_names")
+        if isinstance(names, list):
+            reexported.setdefault(target.split("::", 1)[0], set()).update(
+                n for n in names if isinstance(n, str)
+            )
+    return reexported, handlers
+
+
+def _is_reexported(node: Any, reexported: dict[str, set[str]]) -> bool:
+    names = reexported.get(node.file_path)
+    if not names:
+        return False
+    if node.name in names:
+        return True
+    return "*" in names and not node.name.startswith("_")
+
+
+class _SubtypeIndex:
+    """The classes that extend or implement a type, for the base-method rule.
+
+    An ``INHERITS`` target is either the base type's qualified name or, more often, the
+    bare name the source spelled. A bare name is followed only when exactly one type in
+    the graph carries it, so two unrelated ``Base`` classes never share inheritors.
+    """
+
+    #: How many inheritance levels below the declaring type are searched.
+    _MAX_DEPTH = 8
+
+    def __init__(self, conn: Any, base_targets: dict[str, set[str]]) -> None:
+        self._by_name: dict[str, set[str]] = {}
+        self._by_qualified: dict[str, set[str]] = {}
+        for source, targets in base_targets.items():
+            for target in targets:
+                if "::" in target:
+                    self._by_qualified.setdefault(target, set()).add(source)
+                else:
+                    # ``Base<T>`` and ``pkg.Base`` both name the type ``Base``.
+                    bare = target.split("<", 1)[0].split("[", 1)[0].rsplit(".", 1)[-1].strip()
+                    if bare:
+                        self._by_name.setdefault(bare, set()).add(source)
+        self._types: dict[str, list[str]] = {}
+        for name, qualified_name in conn.execute(
+            "SELECT name, qualified_name FROM nodes WHERE kind = 'Class'"
+        ):
+            self._types.setdefault(name, []).append(qualified_name)
+        self._memo: dict[str, tuple[str, ...]] = {}
+
+    def _direct(self, type_qn: str) -> set[str]:
+        found = set(self._by_qualified.get(type_qn, ()))
+        name = type_qn.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        if self._types.get(name) == [type_qn]:
+            found |= self._by_name.get(name, set())
+        return found
+
+    def subtypes_of(self, method: Any) -> tuple[str, ...]:
+        """Qualified names of every type below the type that declares *method*."""
+        suffix = "." + method.name
+        if not method.qualified_name.endswith(suffix):
+            return ()
+        type_qn = method.qualified_name[: -len(suffix)]
+        cached = self._memo.get(type_qn)
+        if cached is not None:
+            return cached
+        seen: set[str] = set()
+        frontier = {type_qn}
+        for _depth in range(self._MAX_DEPTH):
+            frontier = {
+                sub for one in frontier for sub in self._direct(one)
+                if sub not in seen and sub != type_qn
+            }
+            if not frontier:
+                break
+            seen |= frontier
+        result = self._memo[type_qn] = tuple(sorted(seen))
+        return result
+
+
+class _ServiceProviders:
+    """Java classes registered for ``ServiceLoader`` in a ``META-INF/services`` file.
+
+    The index does not hold those files, so they are read from the checkout: for a class
+    in ``<root>/java/<package path>/X.java`` the registry is ``<root>/resources/META-INF/
+    services`` (or ``<root>/java/META-INF/services``). Nothing is read when the checkout
+    is not on disk. ``reads`` lists every path looked at, for the source signature.
+    """
+
+    _MAX_FILES = 200
+    _MAX_BYTES = 64_000
+
+    def __init__(self) -> None:
+        self._registries: dict[str, dict[str, str]] = {}
+        self.reads: set[str] = set()
+
+    def _registry(self, directory: str) -> dict[str, str]:
+        known = self._registries.get(directory)
+        if known is not None:
+            return known
+        found: dict[str, str] = {}
+        self.reads.add(directory)
+        try:
+            entries = sorted(os.listdir(directory))[: self._MAX_FILES]
+        except OSError:
+            entries = []
+        for entry in entries:
+            path = os.path.join(directory, entry)
+            self.reads.add(path)
+            try:
+                if not os.path.isfile(path) or os.path.getsize(path) > self._MAX_BYTES:
+                    continue
+                text = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                provider = line.split("#", 1)[0].strip()
+                if provider:
+                    found.setdefault(provider, path)
+        self._registries[directory] = found
+        return found
+
+    def registered_in(self, node: Any) -> Optional[str]:
+        """The ``META-INF/services`` file that names the Java class *node*, or ``None``."""
+        package = node.extra.get("java_package")
+        if node.language != "java" or node.kind != "Class" or not isinstance(package, str):
+            return None
+        directory = node.file_path.replace("\\", "/").rpartition("/")[0]
+        package_path = package.replace(".", "/")
+        if not package or not directory.endswith("/" + package_path):
+            return None
+        source_root = directory[: -len(package_path) - 1]
+        owner = f"{node.parent_name.replace('.', '$')}$" if node.parent_name else ""
+        provider = f"{package}.{owner}{node.name}"
+        for services in (
+            source_root.rpartition("/")[0] + "/resources/META-INF/services",
+            source_root + "/META-INF/services",
+        ):
+            path = self._registry(services).get(provider)
+            if path:
+                return path
+        return None
+
+
+def _is_scala_entry_point(
+    node: Any,
+    base_targets: dict[str, set[str]],
+    class_methods: dict[tuple[str, str], set[str]],
+) -> bool:
+    """``main`` in an object, ``object ... extends App``, or an object with ``main``."""
+    if node.language != "scala":
+        return False
+    if node.kind == "Function":
+        return node.name == "main" and bool(node.parent_name)
+    if node.extra.get("scala_kind") != "object":
+        return False
+    parents = node.extra.get("scala_parents") or ()
+    bases = {
+        t.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+        for t in base_targets.get(node.qualified_name, ())
+    }
+    if "App" in bases or "App" in parents:
+        return True
+    return "main" in class_methods.get((node.file_path, node.name), ())
+
+
+# ``declare module 'x' {`` / ``declare global {`` at column 0: a TypeScript
+# augmentation block. Its members extend a type declared elsewhere.
+_TS_AUGMENTATION_RE = re.compile(
+    r"^(?:export\s+)?declare\s+(?:module\s+['\"][^'\"]+['\"]|global)\s*\{"
+)
+_JSX_LANGUAGES = frozenset({"javascript", "typescript", "tsx"})
+
+
+def _read_lines(path: str, cache: dict[str, Optional[list[str]]]) -> Optional[list[str]]:
+    """Source lines of *path*, read once per call; ``None`` if unreadable."""
+    if path not in cache:
+        try:
+            cache[path] = Path(path).read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            cache[path] = None
+    return cache[path]
+
+
+def _in_ts_augmentation(node: GraphNode, cache: dict[str, Optional[list[str]]]) -> bool:
+    """True if *node* sits inside an unclosed column-0 augmentation block."""
+    lines = _read_lines(node.file_path, cache)
+    if not lines or not node.line_start:
+        return False
+    for idx in range(min(node.line_start, len(lines)) - 1, -1, -1):
+        line = lines[idx]
+        if idx != node.line_start - 1 and line.startswith("}"):
+            return False
+        if _TS_AUGMENTATION_RE.match(line):
+            return True
+    return False
+
+
+def _used_as_jsx_value(
+    node: GraphNode, cache: dict[str, Optional[list[str]]], regexes: dict[str, re.Pattern[str]],
+) -> bool:
+    """True if the file uses ``attr={name}`` on a line other than the definition."""
+    lines = _read_lines(node.file_path, cache)
+    if not lines:
+        return False
+    pattern = regexes.get(node.name)
+    if pattern is None:
+        pattern = regexes[node.name] = re.compile(
+            r"\w[\w.-]*\s*=\s*\{\s*" + re.escape(node.name) + r"\s*\}"
+        )
+    for idx, line in enumerate(lines, start=1):
+        if idx == node.line_start:
+            continue
+        stripped = line.lstrip()
+        if stripped.startswith(("//", "/*", "*")):
+            continue
+        for match in pattern.finditer(line):
+            before = line[:match.start()]
+            # A match inside a string literal is text, not a JSX attribute.
+            if any(before.count(q) % 2 for q in ("'", '"', "`")):
+                continue
+            return True
+    return False
+
+
+# --- Next.js conventions, tooling-run files, same-file value references -------------------
+
+_NEXT_CONFIG_NAMES = ("next.config.js", "next.config.mjs", "next.config.ts")
+_NEXT_ROUTE_FILE = re.compile(
+    r"^(?:src/)?app/(?:.+/)?"
+    r"(?:page|layout|template|loading|error|global-error|not-found|default|route)"
+    r"\.(?:ts|tsx|js|jsx)$"
+)
+_NEXT_PAGES_FILE = re.compile(r"^(?:src/)?pages/.+\.(?:ts|tsx|js|jsx)$")
+_NEXT_ROOT_FILE = re.compile(
+    r"^(?:src/)?(?:middleware|proxy|instrumentation|instrumentation-client)\.(?:ts|js|mjs)$"
+)
+_NEXT_CONFIG_FILE = re.compile(r"^next\.config\.(?:js|mjs|ts)$")
+_NEXT_HTTP_VERBS = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+_NEXT_ROUTE_EXPORTS = frozenset(
+    {"generateMetadata", "generateStaticParams", "generateViewport", "metadata", "viewport"}
+)
+_NEXT_PAGES_EXPORTS = frozenset({"getServerSideProps", "getStaticProps", "getStaticPaths"})
+_NEXT_ROOT_EXPORTS = frozenset(
+    {"middleware", "proxy", "register", "onRequestError", "onRouterTransitionStart"}
+)
+_JS_TS_LANGUAGES = frozenset({"javascript", "typescript", "tsx"})
+_TOOLING_DIR_RE = re.compile(r"(?:^|/)(?:scripts|public|vendor|codemods)/")
+_TOOLING_GLOBAL_RE = re.compile(
+    r"(?:^|/)(?:global-setup|global-teardown|globalSetup|globalTeardown)\.[A-Za-z]+$"
+)
+_TOOLING_CONFIG_RE = re.compile(r"(?:^|/)(?:playwright[^/]*|vitest)\.config\.[A-Za-z]+$")
+_TEST_SUPPORT_RE = re.compile(
+    r"(?:^|/)(?:e2e|stories|__mocks__|\.storybook|cypress)/|\.(?:stories|spec|test)\.[^/]+$"
+)
+
+
+def is_test_support_path(file_path: str) -> bool:
+    """True for e2e/story/mock/spec paths, so a reviewer can triage them."""
+    return _TEST_SUPPORT_RE.search(file_path.replace("\\", "/")) is not None
+
+
+def _has_default_export(
+    node: GraphNode, cache: dict[str, Optional[list[str]]],
+) -> bool:
+    """True if the file default-exports *node* (``export default function Name``)."""
+    lines = _read_lines(node.file_path, cache)
+    if not lines:
+        return False
+    name = re.escape(node.name)
+    direct = re.compile(
+        rf"^\s*export\s+default\s+(?:async\s+)?(?:function\s*\*?|class|abstract\s+class)\s+{name}\b"
+    )
+    indirect = re.compile(rf"^\s*export\s+default\s+{name}\s*;?\s*$")
+    named = re.compile(rf"^\s*export\s*\{{[^}}]*\b{name}\s+as\s+default\b")
+    return any(direct.match(ln) or indirect.match(ln) or named.match(ln) for ln in lines)
+
+
+def _make_tooling_checker(
+    root: Optional[Union[str, Path]], cache: dict[str, Optional[list[str]]],
+):
+    """Return ``is_tooling_entry(node)`` for Next.js conventions and tooling-run files.
+
+    Next.js rules apply only when *root* holds ``next.config.{js,mjs,ts}`` (checked once).
+    Tooling rules (``scripts/``, ``public/``, ``vendor/``, ``codemods/``, Playwright and
+    Vitest config / global setup) apply to every JS/TS repo.  Any rule that must inspect
+    source reads it through *cache* and does not suppress when the file is unreadable.
+    """
+    has_next: list[bool] = []
+
+    def next_repo() -> bool:
+        if not has_next:
+            has_next.append(
+                root is not None and any((Path(root) / n).is_file() for n in _NEXT_CONFIG_NAMES)
+            )
+        return has_next[0]
+
+    def is_tooling_entry(node: GraphNode) -> bool:
+        if node.language not in _JS_TS_LANGUAGES:
+            return False
+        rel = _repo_relative(node.file_path, root) if root is not None else None
+        rel = (rel or "").replace("\\", "/")
+        if not rel:
+            return False
+        if _TOOLING_DIR_RE.search(rel) or _TOOLING_CONFIG_RE.search(rel):
+            return True
+        if _TOOLING_GLOBAL_RE.search(rel):
+            return _has_default_export(node, cache)
+        if not next_repo():
+            return False
+        if _NEXT_CONFIG_FILE.match(rel):
+            return True
+        if _NEXT_ROUTE_FILE.match(rel):
+            if node.name in _NEXT_HTTP_VERBS or node.name in _NEXT_ROUTE_EXPORTS:
+                return True
+            return _has_default_export(node, cache)
+        if _NEXT_PAGES_FILE.match(rel):
+            if node.name in _NEXT_PAGES_EXPORTS:
+                return True
+            return _has_default_export(node, cache)
+        if _NEXT_ROOT_FILE.match(rel):
+            return node.name in _NEXT_ROOT_EXPORTS or _has_default_export(node, cache)
+        return False
+
+    return is_tooling_entry
+
+
+def _used_as_value(
+    node: GraphNode, cache: dict[str, Optional[list[str]]], regexes: dict[str, re.Pattern[str]],
+) -> bool:
+    """True if the file passes ``name`` around as a value on a line other than its definition.
+
+    Covers ``arr.map(name)``, ``addEventListener('x', name)``, ``{ key: name }``,
+    ``alias = name;`` and ``name.bind(``.  Comment-only lines and matches inside string
+    literals (odd-quote guard) do not count.
+    """
+    lines = _read_lines(node.file_path, cache)
+    if not lines:
+        return False
+    pattern = regexes.get(node.name)
+    if pattern is None:
+        name = re.escape(node.name)
+        pattern = regexes[node.name] = re.compile(
+            rf"[(,]\s*{name}\s*[,)]|:\s*{name}\s*[,}}]|=\s*{name}\s*;"
+            rf"|(?<![\w$.]){name}\.bind\("
+        )
+    for idx, line in enumerate(lines, start=1):
+        if idx == node.line_start:
+            continue
+        if line.lstrip().startswith(("//", "/*", "*")):
+            continue
+        for match in pattern.finditer(line):
+            before = line[:match.start()]
+            if any(before.count(q) % 2 for q in ("'", '"', "`")):
+                continue
+            return True
+    return False
+
+
 def find_dead_code(
     store: GraphStore,
     kind: Optional[str] = None,
     file_pattern: Optional[str] = None,
     root: Optional[Union[str, Path]] = None,
+    include_generated: bool = False,
+    source_reads: Optional[set[str]] = None,
 ) -> list[dict[str, Any]]:
     """Find functions/classes with no callers, no test refs, no importers, and no references.
 
@@ -1977,11 +2672,21 @@ def find_dead_code(
         kind: Optional filter (e.g. ``"Function"`` or ``"Class"``).
         file_pattern: Optional file-path substring filter.
         root: Optional repo root path for computing ``relative_path``.
+        include_generated: Also report symbols in generated code (jOOQ, protobuf,
+            ``generated/`` directories). Left out by default: nobody edits those files,
+            so an unused generated accessor is not a deletion candidate.
+        source_reads: Optional out-parameter. When given, it receives every path whose
+            content or existence the answer depended on besides the graph (source files
+            read for JSX/value/augmentation/default-export checks, the ANTLR header of
+            each candidate file, and the repo-root config files). ``source_signature``
+            turns it into a value that changes when any of them changes.
 
     Returns:
         List of dead-code dicts with name, qualified_name, kind, file_path,
         relative_path, line, and language fields.
     """
+    managed_classes = _framework_managed_classes(store)
+    java_wiring = _JavaWiring(store)
     # Query candidate nodes.
     candidates = store.get_nodes_by_kind(
         kinds=[kind] if kind else ["Function", "Class"],
@@ -1992,6 +2697,14 @@ def find_dead_code(
     # relative to this root so ``tests/`` means the repository's own tests
     # and not a directory above the checkout (#1023).
     test_root = root or store.get_repo_root()
+    ember_wired = _make_ember_checker(test_root)
+    antlr_cache: dict[str, bool] = {}
+    # Per-file checks are pure in the path, and a file holds many candidates.
+    test_file_memo: dict[str, bool] = {}
+    generated_memo: dict[str, bool] = {}
+    ember_memo: dict[tuple[str, Optional[str], Optional[str]], bool] = {}
+    # Written call targets already folded into ``member_call_names``.
+    folded_targets: set[str] = set()
 
     def _package_segments(file_path: str) -> tuple[str, ...]:
         """Directory segments of *file_path* that could name a package.
@@ -2015,7 +2728,18 @@ def find_dead_code(
         the other way round: a wrong "this is dead" report sends a reviewer
         to delete working code, while over-suppressing only costs a hint.
         """
-        return _is_test_file(file_path, test_root, include_helper_dirs=True)
+        hit = test_file_memo.get(file_path)
+        if hit is None:
+            hit = test_file_memo[file_path] = _is_test_file(
+                file_path, test_root, include_helper_dirs=True,
+            )
+        return hit
+
+    def _is_generated(file_path: str) -> bool:
+        hit = generated_memo.get(file_path)
+        if hit is None:
+            hit = generated_memo[file_path] = is_generated_file(file_path, test_root)
+        return hit
 
     # Build set of class names referenced in function type annotations.
     type_ref_names = _collect_type_referenced_names(store)
@@ -2035,7 +2759,10 @@ def find_dead_code(
     base_targets: dict[str, set[str]] = {}
     importer_files: dict[str, set[str]] = {}
     csharp_member_scopes: dict[str, set[str]] | None = None
+    subtype_index: _SubtypeIndex | None = None
+    service_providers = _ServiceProviders()
     conn = store._conn
+    reexported_names, inline_handler_names = _collect_use_evidence(conn)
     for row in conn.execute(
         "SELECT e.kind, e.source_qualified, e.target_qualified, e.file_path, n.language, "
         f"CASE WHEN instr(e.extra, '\"{CLAIMED_ENDPOINT_KEY}\"') AND json_valid(e.extra) "
@@ -2043,11 +2770,13 @@ def find_dead_code(
         f"WHEN instr(e.extra, '\"{INHERITED_ENDPOINT_KEY}\"') AND json_valid(e.extra) "
         f"THEN json_extract(e.extra, '$.{INHERITED_ENDPOINT_KEY}') END, "
         f"CASE WHEN instr(e.extra, '\"{INHERITED_THROUGH_KEY}\"') AND json_valid(e.extra) "
-        f"THEN json_extract(e.extra, '$.{INHERITED_THROUGH_KEY}') END "
+        f"THEN json_extract(e.extra, '$.{INHERITED_THROUGH_KEY}') END, "
+        "CASE WHEN e.kind = 'CALLS' AND instr(e.extra, '\"class_receiver\"') "
+        "AND json_valid(e.extra) THEN json_extract(e.extra, '$.receiver_type') END "
         "FROM edges e LEFT JOIN nodes n ON n.qualified_name = e.source_qualified "
         "WHERE e.kind IN ('CALLS', 'TESTED_BY', 'IMPORTS_FROM', 'INHERITS', 'REFERENCES')"
     ):
-        edge_kind, source, target, file_path, language, claimed, through = row
+        edge_kind, source, target, file_path, language, claimed, through, class_receiver = row
         # The class hierarchy and import graph describe the code, not its use,
         # so a story still counts here. Only liveness evidence skips stories.
         if edge_kind == "INHERITS":
@@ -2058,9 +2787,19 @@ def find_dead_code(
         if _STORYBOOK_FILE_RE.search(file_path):
             continue
         incoming_kinds.setdefault(target, set()).add(edge_kind)
-        if edge_kind in ("CALLS", "INHERITS"):
+        if edge_kind in ("CALLS", "INHERITS") or (
+            # A type or ``Name.member`` use written without an import (Java and
+            # Scala same-package classes) names only the class.
+            edge_kind == "REFERENCES" and "/" not in target and "::" not in target
+        ):
             bare_files_by_language.setdefault((edge_kind, target, language), set()).add(file_path)
             bare_files_all.setdefault((edge_kind, target), set()).add(file_path)
+        if isinstance(class_receiver, str) and language == "java":
+            # ``Util.make()``: the file names ``Util`` as the receiver, whether or
+            # not the call itself resolved to one overload. That is a use of the class.
+            leaf = class_receiver.rsplit(".", 1)[-1]
+            bare_files_by_language.setdefault(("REFERENCES", leaf, language), set()).add(file_path)
+            bare_files_all.setdefault(("REFERENCES", leaf), set()).add(file_path)
         if edge_kind == "CALLS":
             # ``Util.make()`` with ``make`` inherited names no node, so its
             # target went back to ``make``, or on to ``Base.make`` when the
@@ -2081,6 +2820,11 @@ def find_dead_code(
                 # Elixir module. Bound suffixes by candidate name length, so
                 # long file paths do not create a quadratic set of irrelevant
                 # substrings.
+                # The result depends on the target alone, and 153k edges name far fewer
+                # distinct targets, so each is folded once.
+                if written_target in folded_targets:
+                    continue
+                folded_targets.add(written_target)
                 lowered_target = _ascii_fold(written_target)
                 for end, character in enumerate(lowered_target):
                     if character == ".":
@@ -2110,17 +2854,37 @@ def find_dead_code(
     ).fetchall():
         name_counts[row[0]] = row[1]
 
+    plausible_pairs: dict[tuple[str, str], bool] = {}
+
     def _is_plausible_caller(
-        edge_file: str, node_file: str, node_name: str = "",
+        edge_file: str, node_file: str, node_name: str = "", same_package: bool = False,
     ) -> bool:
         """A bare-name edge is plausible if it comes from the same file,
         from a file that has an IMPORTS_FROM edge whose target matches
         the node's file path, or the name is globally unique (no ambiguity)."""
         if edge_file == node_file:
             return True
+        if (
+            same_package
+            and edge_file.endswith(".java")
+            and node_file.endswith(".java")
+            and edge_file.rpartition("/")[0] == node_file.rpartition("/")[0]
+        ):
+            # Java: two files in one directory share a package, so a class name
+            # one writes without an import can only mean the other's class.
+            return True
         # Unique names (only one definition) have no ambiguity -- accept all callers.
         if node_name and name_counts.get(node_name, 0) == 1:
             return True
+        # Past this point the answer depends only on the two files, never on the name, and a
+        # name shared by many definitions asks the same file pair once per definition.
+        pair = (edge_file, node_file)
+        cached = plausible_pairs.get(pair)
+        if cached is None:
+            cached = plausible_pairs[pair] = _plausible_by_imports(edge_file, node_file)
+        return cached
+
+    def _plausible_by_imports(edge_file: str, node_file: str) -> bool:
         for imp_target in importer_files.get(edge_file, ()):
             # Strip "::name" suffix — workspace-resolved imports may include it
             imp_path = imp_target.split("::")[0] if "::" in imp_target else imp_target
@@ -2152,7 +2916,18 @@ def find_dead_code(
                         return True
         return False
 
+    class_methods: dict[tuple[str, str], set[str]] = {}
+    for method_file, method_parent, method_name in conn.execute(
+        "SELECT file_path, parent_name, name FROM nodes "
+        "WHERE kind = 'Function' AND language = 'scala' AND parent_name IS NOT NULL"
+    ):
+        class_methods.setdefault((method_file, method_parent), set()).add(method_name)
+
     dead: list[dict[str, Any]] = []
+    source_cache: dict[str, Optional[list[str]]] = {}
+    jsx_regexes: dict[str, re.Pattern[str]] = {}
+    value_regexes: dict[str, re.Pattern[str]] = {}
+    tooling_entry = _make_tooling_checker(test_root, source_cache)
 
     for node in candidates:
 
@@ -2160,8 +2935,43 @@ def find_dead_code(
         if node.is_test or _in_test_file(node.file_path):
             continue
 
+        if not include_generated and _is_generated(node.file_path):
+            continue
+
         # Skip ambient type declarations (.d.ts) — they describe external APIs.
         if node.file_path.endswith(".d.ts"):
+            continue
+
+        # Interfaces and type aliases (stored as Class) inside a
+        # ``declare module '...' {}`` / ``declare global {}`` block augment a
+        # type declared elsewhere (e.g. MUI theme), so nothing references them.
+        if (
+            node.kind == "Class"
+            and node.language in ("typescript", "tsx")
+            and _in_ts_augmentation(node, source_cache)
+        ):
+            continue
+
+        # A function handed to a JSX attribute (``onClick={handler}``) creates no
+        # call edge in graphs built before the parser learned that pattern.
+        if (
+            node.kind == "Function"
+            and node.language in _JSX_LANGUAGES
+            and _used_as_jsx_value(node, source_cache, jsx_regexes)
+        ):
+            continue
+
+        # Next.js file conventions and files run by external tooling (codemods,
+        # Playwright global setup, vendored/public assets) have no in-repo caller.
+        if tooling_entry(node):
+            continue
+
+        # A local function passed by name (``items.map(fn)``) has no call edge.
+        if (
+            node.kind == "Function"
+            and node.language in _JS_TS_LANGUAGES
+            and _used_as_value(node, source_cache, value_regexes)
+        ):
             continue
 
         # Skip dunder methods -- invoked by runtime, never have explicit callers.
@@ -2182,6 +2992,18 @@ def find_dead_code(
         if node.extra.get("verilog_kind"):
             continue
 
+        # A Step Functions state machine and its states run when the service
+        # executes them, so no CALLS edge reaches one: it is not dead code.
+        if node.language == "asl":
+            continue
+
+        # A Dockerfile build stage (``stage:0``, ``stage:builder``) is a Class
+        # node, but the builder runs it, not a call: nothing "uses" it in the
+        # CALLS sense, so it is never dead code. (CI jobs are not modelled as
+        # nodes, so they need no exclusion here.)
+        if node.language == "dockerfile" or node.extra.get("dockerfile_type"):
+            continue
+
         # The XSLT processor picks a template with a match from the input
         # document, named or not, so nothing calling it says nothing about
         # whether it runs.
@@ -2196,8 +3018,67 @@ def find_dead_code(
         if node.extra.get("abstract"):
             continue
 
+        # Terraform applies a root-module resource, module call, output and
+        # provider; nothing references them, so "unreferenced" says nothing.
+        # Variables and locals stay: an unused one really is dead.
+        if node.extra.get("hcl_type") in _HCL_APPLIED_TYPES:
+            continue
+
+        # Scala: ``main`` in an object, and an object that has one or extends
+        # ``App``, is a ``spark-submit --class`` / JVM entry point.
+        if _is_scala_entry_point(node, base_targets, class_methods):
+            continue
+
+        # Scala: a ``case object`` that extends a type is one value of an enumeration,
+        # used by its bare name (``Strategy.PreferX``), which leaves no edge. One with
+        # no parent type stays a candidate.
+        if node.extra.get("scala_kind") == "case_object" and node.extra.get("scala_parents"):
+            continue
+
+        # Re-exported from a package ``__init__.py`` or a ``export ... from``.
+        if not node.parent_name and _is_reexported(node, reexported_names):
+            continue
+
+        # Named by an inline handler string (``onclick="fn(...)"``).
+        if (
+            node.kind == "Function"
+            and not node.parent_name
+            and node.language in _HANDLER_LANGUAGES
+            and node.name in inline_handler_names
+        ):
+            continue
+
         # Skip entry points (by name pattern or decorator, not just "uncalled").
         if _is_entry_point(node):
+            continue
+
+        # Generated parser code (ANTLR) and Ember convention-resolved files.
+        ember_key = (node.file_path, node.language, node.name)
+        ember_hit = ember_memo.get(ember_key)
+        if ember_hit is None:
+            ember_hit = ember_memo[ember_key] = bool(
+                ember_wired(node.file_path, node.language, node.name)
+            )
+        if _is_antlr_generated(node.file_path, antlr_cache) or ember_hit:
+            continue
+
+        # A CommonJS default export is what a ``require`` of the file receives, and
+        # nothing calls it by that name, so a file that other files import keeps it.
+        if _is_imported_commonjs_default_export(node, incoming_kinds):
+            continue
+
+        # Java constructors, Spring-wired classes, bound setters and record accessors.
+        if java_wiring.skips(node):
+            continue
+
+        # Members of a Spring advice class or a picocli @Command class are reached
+        # through the framework, and a table created by a migration is never "called".
+        if _is_framework_managed_member(node, managed_classes) or _is_migration_table(node):
+            continue
+
+        # A @FeignClient interface is instantiated by Spring and reached through
+        # injection, never through a direct reference to the interface itself.
+        if node.extra.get("spring_feign_client"):
             continue
 
         # Check for callers (CALLS), test refs (TESTED_BY), importers (IMPORTS_FROM),
@@ -2324,6 +3205,11 @@ def find_dead_code(
             if ("INHERITS" in incoming_kinds.get(node.name, ())
                     and _bare_files(node.name, node.language or "", "INHERITS")):
                 incoming.add("INHERITS")
+        if node.kind == "Class" and "REFERENCES" not in incoming and any(
+            _is_plausible_caller(file, node.file_path, node.name, same_package=True)
+            for file in _bare_files(node.name, node.language or "", "REFERENCES")
+        ):
+            incoming.add("REFERENCES")
         has_callers = "CALLS" in incoming
         has_test_refs = bool(outgoing_tb)
         has_importers = "IMPORTS_FROM" in incoming
@@ -2380,6 +3266,17 @@ def find_dead_code(
                         if has_callers:
                             break
 
+            # The reverse: a method declared on a base class or interface is reached
+            # through an inheritor's override, so callers of ``Sub.method()`` keep
+            # ``Base.method()`` alive.
+            if node.kind == "Function" and node.parent_name and not has_callers:
+                if subtype_index is None:
+                    subtype_index = _SubtypeIndex(conn, base_targets)
+                has_callers = any(
+                    "CALLS" in incoming_kinds.get(f"{subtype_qn}.{node.name}", ())
+                    for subtype_qn in subtype_index.subtypes_of(node)
+                )
+
             if not has_callers:
                 if root:
                     try:
@@ -2388,7 +3285,7 @@ def find_dead_code(
                         rel = node.file_path
                 else:
                     rel = node.file_path
-                dead.append({
+                dead_row = {
                     "name": _sanitize_name(node.name),
                     "qualified_name": _sanitize_name(node.qualified_name),
                     "kind": node.kind,
@@ -2397,10 +3294,47 @@ def find_dead_code(
                     "relative_path": rel,
                     "line": node.line_start,
                     "language": node.language,
-                })
+                    "test_support": is_test_support_path(rel),
+                }
+                # ``ServiceLoader`` reads the class name from a resource file, which
+                # leaves no edge: name the file so the row says where it is registered.
+                provider_file = service_providers.registered_in(node)
+                if provider_file:
+                    dead_row["service_provider_file"] = (
+                        _repo_relative(provider_file, test_root) or provider_file
+                    )
+                dead.append(dead_row)
 
+    if source_reads is not None:
+        source_reads.update(service_providers.reads)
+        source_reads.update(source_cache)
+        source_reads.update(antlr_cache)
+        if test_root is not None:
+            root_path = Path(test_root)
+            source_reads.update(
+                str(root_path / name)
+                for name in (
+                    *_NEXT_CONFIG_NAMES, "ember-cli-build.js",
+                    "app/router.js", "app/router.ts",
+                )
+            )
     logger.info("find_dead_code: found %d dead symbols", len(dead))
     return dead
+
+
+def source_signature(paths: Any) -> tuple[tuple[str, Optional[int], Optional[int]], ...]:
+    """``(path, mtime_ns, size)`` for each path, ``None`` fields when it cannot be read.
+
+    Two equal signatures mean the files ``find_dead_code`` read are unchanged.
+    """
+    out: list[tuple[str, Optional[int], Optional[int]]] = []
+    for path in sorted(paths):
+        try:
+            st = Path(path).stat()
+            out.append((path, st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((path, None, None))
+    return tuple(out)
 
 
 # ---------------------------------------------------------------------------
@@ -2743,3 +3677,245 @@ def apply_refactor(
         result["edits_skipped"] = edits_skipped
     logger.info("apply_refactor: completed %s — %d edits applied", refactor_id, edits_applied)
     return result
+
+
+# ---------------------------------------------------------------------------
+# dead_code reply helpers (query-only, additive)
+# ---------------------------------------------------------------------------
+
+DEAD_CODE_CONFIDENCE = (
+    "Graph-only check: it cannot see Spring Data fragment classes (XImpl) extended by a "
+    "repository interface, META-INF/services entries, entity names used only in HQL/JPQL "
+    "strings, or reflection. Confirm those before deleting."
+)
+
+#: Returned as ``confidence_sql`` when the list holds SQL tables, views or routines.
+DEAD_CODE_SQL_CONFIDENCE = (
+    "SQL tables and routines are not linked to the code that uses them; search the code "
+    "for the name before treating one as unused."
+)
+
+
+#: Closed set of ``reason`` values on a dead-code row.
+DEAD_CODE_REASONS = (
+    "no_callers",
+    "test_support_code",
+    "interface_method_declaration_check_implementation",
+    "sql_routine",
+    "decorated_function_check_registration",
+    "nested_function_check_value_use",
+    "prototype_method_check_instance_dispatch",
+    "bean_accessor_check_reflection",
+    "subclass_method_check_base_dispatch",
+    "service_loader_provider_check_meta_inf",
+    "jpa_entity_check_query_strings",
+    "spring_data_impl_check_repository_interface",
+    "sql_object_check_code_usage",
+)
+
+#: The reasons a SQL row can carry. No edge joins application code to a SQL object, so
+#: "no callers" says nothing about whether one is used.
+DEAD_CODE_SQL_REASONS = frozenset({"sql_routine", "sql_object_check_code_usage"})
+
+#: The ``counts_by_kind_group`` keys that hold SQL rows.
+DEAD_CODE_SQL_KIND_GROUPS = frozenset({"sql_routine", "sql_table"})
+
+#: The suffix Spring Data looks for to find a repository's hand-written implementation.
+_SPRING_DATA_IMPL_SUFFIX = "Impl"
+
+#: ``get``/``is``/``set`` followed by an upper-case letter: a JavaBean accessor name.
+_BEAN_ACCESSOR_RE = re.compile(r"^(?:get|is|set)[A-Z]\w*$")
+#: The most lines a method may span and still count as a plain accessor.
+_BEAN_ACCESSOR_MAX_LINES = 5
+
+
+def is_sql_dead_code_row(row: dict[str, Any]) -> bool:
+    """True for a row whose symbol a SQL file defines (table, view or routine)."""
+    return str(row.get("language") or "").lower() == "sql"
+
+
+def dead_code_kind_group(row: dict[str, Any]) -> str:
+    """``sql_routine`` for a SQL function/procedure/trigger, ``sql_table`` for a SQL table
+    or view, else the lowercase kind."""
+    kind = str(row.get("kind") or "")
+    if is_sql_dead_code_row(row):
+        if kind == "Function":
+            return "sql_routine"
+        if kind == "Class":
+            return "sql_table"
+    return kind.lower() or "unknown"
+
+
+def _is_bean_accessor(node: GraphNode) -> bool:
+    """A Java method named ``getX``/``isX``/``setX`` with a bean-shaped signature and size.
+
+    Getters take no parameter, setters exactly one, and the body is a few lines. Jackson,
+    Spring data binding, JPA and Geode call these by reflection, so the graph sees no caller.
+    """
+    if node.language != "java" or not node.parent_name:
+        return False
+    if not _BEAN_ACCESSOR_RE.match(node.name):
+        return False
+    if (node.line_end or 0) - (node.line_start or 0) + 1 > _BEAN_ACCESSOR_MAX_LINES:
+        return False
+    params = (node.params or "").strip()
+    inner = params[1:-1].strip() if params.startswith("(") and params.endswith(")") else None
+    if inner is None:
+        return False
+    count = 0 if not inner else inner.count(",") + 1
+    return count == (1 if node.name.startswith("set") else 0)
+
+
+def _enclosing_function(store: GraphStore, node: GraphNode, spans: dict[str, list[Any]]) -> bool:
+    """True if another Function node of the same file spans *node* (a local ``def``)."""
+    if node.file_path not in spans:
+        spans[node.file_path] = [
+            (n.qualified_name, n.line_start or 0, n.line_end or 0)
+            for n in store.get_nodes_by_file(node.file_path)
+            if n.kind == "Function"
+        ]
+    start, end = node.line_start or 0, node.line_end or 0
+    return any(
+        qn != node.qualified_name and s <= start and e >= end and (s, e) != (start, end)
+        for qn, s, e in spans[node.file_path]
+    )
+
+
+def _dead_code_node_reason(
+    store: GraphStore,
+    row: dict[str, Any],
+    spans: dict[str, list[Any]],
+    base_cache: dict[str, bool],
+) -> Optional[str]:
+    """Reason for a row left at ``no_callers``, read from its node and edges, or ``None``."""
+    if row.get("kind") != "Function":
+        return None
+    node = store.get_node(str(row.get("qualified_name") or ""))
+    if node is None:
+        return None
+    decorators = node.extra.get("decorators")
+    if decorators:
+        return "decorated_function_check_registration"
+    if ".prototype." in node.name:
+        return "prototype_method_check_instance_dispatch"
+    if not node.parent_name and _enclosing_function(store, node, spans):
+        return "nested_function_check_value_use"
+    if _is_bean_accessor(node):
+        return "bean_accessor_check_reflection"
+    if node.parent_name:
+        parent_qn = f"{node.file_path}::{node.parent_name}"
+        if parent_qn not in base_cache:
+            base_cache[parent_qn] = any(
+                e.kind in ("IMPLEMENTS", "INHERITS") for e in store.get_edges_by_source(parent_qn)
+            )
+        if base_cache[parent_qn]:
+            return "subclass_method_check_base_dispatch"
+    return None
+
+
+def _dead_code_class_reason(store: GraphStore, row: dict[str, Any]) -> Optional[str]:
+    """Reason for a Java class row left at ``no_callers`` that a framework reaches by name."""
+    if row.get("kind") != "Class" or row.get("language") != "java":
+        return None
+    if row.get("service_provider_file"):
+        return "service_loader_provider_check_meta_inf"
+    node = store.get_node(str(row.get("qualified_name") or ""))
+    if node is None:
+        return None
+    decorators = node.extra.get("decorators")
+    if isinstance(decorators, (list, tuple)) and any(
+        isinstance(d, str) and d.split("(", 1)[0].rsplit(".", 1)[-1] == "Entity"
+        for d in decorators
+    ):
+        return "jpa_entity_check_query_strings"
+    name = node.name
+    if (
+        not node.parent_name
+        and name.endswith(_SPRING_DATA_IMPL_SUFFIX)
+        and len(name) > len(_SPRING_DATA_IMPL_SUFFIX)
+    ):
+        directory = node.file_path.rpartition("/")[0]
+        for other in store.get_nodes_by_name(name[: -len(_SPRING_DATA_IMPL_SUFFIX)]):
+            if (
+                other.kind == "Class"
+                and other.language == "java"
+                and other.extra.get("java_kind") == "interface"
+                and other.file_path.rpartition("/")[0] == directory
+            ):
+                return "spring_data_impl_check_repository_interface"
+    return None
+
+
+def dead_code_reasons(store: GraphStore, rows: list[dict[str, Any]]) -> list[str]:
+    """Return a short reason per dead-code row, from :data:`DEAD_CODE_REASONS`.
+
+    ``sql_routine``: a SQL routine, which application code rarely calls by name.
+    ``sql_object_check_code_usage``: a SQL table or view. Nothing in the graph joins
+    application code to a SQL object, so the row means "search the code for the name",
+    not "unused".
+    ``interface_method_declaration_check_implementation``: a method whose parent type
+    has implementors/subtypes, so the declaration may be reached through an
+    implementation. ``test_support_code``: the symbol sits in a test helper path.
+    Five more reasons mark a row that is probably still in use although the graph sees no
+    caller; each stays in the list under its own name: ``decorated_function_check_registration``
+    (a decorator may register it), ``nested_function_check_value_use`` (a local function,
+    usually passed or returned by name), ``prototype_method_check_instance_dispatch``
+    (a JavaScript ``X.prototype.m``, called through an instance),
+    ``bean_accessor_check_reflection`` (a short Java getter or setter) and
+    ``subclass_method_check_base_dispatch`` (a method of a class that extends or implements
+    another type, so a call through the base type reaches it).
+    Three reasons mark a Java class that a framework finds by name:
+    ``service_loader_provider_check_meta_inf`` (named in a ``META-INF/services`` file, which
+    the row gives as ``service_provider_file``), ``jpa_entity_check_query_strings`` (an
+    ``@Entity``, which HQL/JPQL strings and mappings name; one no query names is unused) and
+    ``spring_data_impl_check_repository_interface`` (``XImpl`` beside an interface ``X``:
+    Spring Data wires it into the repository).
+    ``no_callers`` is the general case. Best effort: any lookup failure falls back to
+    ``no_callers``.
+    """
+    reasons: list[str] = []
+    parent_cache: dict[str, bool] = {}
+    spans: dict[str, list[Any]] = {}
+    base_cache: dict[str, bool] = {}
+    for row in rows:
+        reason = "no_callers"
+        try:
+            qn = str(row.get("qualified_name") or "")
+            group = dead_code_kind_group(row)
+            if group == "sql_routine":
+                reason = "sql_routine"
+            elif group == "sql_table":
+                reason = "sql_object_check_code_usage"
+            elif row.get("kind") == "Function" and "." in qn.split("::", 1)[-1]:
+                file_part, _, scoped = qn.partition("::")
+                parent_qn = f"{file_part}::{scoped.rsplit('.', 1)[0]}"
+                if parent_qn not in parent_cache:
+                    parent_cache[parent_qn] = any(
+                        e.kind in ("IMPLEMENTS", "INHERITS")
+                        for e in store.get_edges_by_target(parent_qn)
+                    )
+                if parent_cache[parent_qn]:
+                    reason = "interface_method_declaration_check_implementation"
+            if reason == "no_callers" and row.get("test_support"):
+                reason = "test_support_code"
+            if reason == "no_callers":
+                reason = (
+                    _dead_code_node_reason(store, row, spans, base_cache)
+                    or _dead_code_class_reason(store, row)
+                    or reason
+                )
+        except Exception:  # best effort only
+            reason = "no_callers"
+        reasons.append(reason)
+    return reasons
+
+
+def annotate_dead_code(store: GraphStore, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copies of *rows*, in the same order, each with its ``reason``.
+
+    The input rows are not changed (they are shared through the snapshot cache).
+    """
+    return [
+        {**row, "reason": reason}
+        for row, reason in zip(rows, dead_code_reasons(store, rows))
+    ]

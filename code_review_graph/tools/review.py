@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import sqlite3
 from pathlib import Path, PurePath
 from typing import Any
 
 from ..changes import (  # noqa: F401
+    _OVERALL_RISK_LINE,
     DiffRanges,
     analyze_changes,
     compute_risk_score,
@@ -18,8 +21,10 @@ from ..changes import (  # noqa: F401
 from ..context_history import CallInfo
 from ..context_savings import attach_context_savings, estimate_file_tokens
 from ..errors import ChangeDiscoveryError
+from ..flow_twins import shared_twin_reads, with_shared_twin_reads
 from ..flows import get_affected_flows as _get_affected_flows
-from ..graph import GraphNode, GraphStore, edge_to_dict, node_to_dict
+from ..graph import GraphNode, GraphStore, _sanitize_name, edge_to_dict, node_to_dict
+from ..graph_counts import graph_stamp
 from ..hints import generate_hints, get_session
 from ..incremental import (
     discover_review_changes,
@@ -27,7 +32,17 @@ from ..incremental import (
     path_within_repo,
     resolve_review_base,
 )
+from ..new_code import score_new_code
+from ..paging import (
+    CursorError,
+    Page,
+    make_scope,
+    paginate,
+    paginate_groups,
+    shown_range,
+)
 from ..parser import is_test_file, normalize_file_path
+from ..pr_blast_radius import PullRequestError
 from ._common import (
     _bounded,
     _error_response,
@@ -37,6 +52,7 @@ from ._common import (
     _unmatched_file_warning,
     _validate_positive_int,
 )
+from .change_scope import discover_changes_with_scope, record_explicit_scope, scoped
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +65,24 @@ logger = logging.getLogger(__name__)
 _MAX_REVIEW_NODES = 100
 _MAX_REVIEW_EDGES = 150
 _MAX_REVIEW_FILES = 200
+#: Names listed per file, and files listed, in the ``pull_request`` section of a pull request
+#: review; the totals beside them always count everything.
 _MAX_REVIEW_SOURCE_LINES = 800
 _MAX_LINES_PER_FILE = 500
 _MAX_CHANGED_FUNCTIONS = 100
 _MAX_DETECT_SOURCE_LINES = 600
 # Symbols a diff deleted, each with up to three users: ~180 tokens a row.
 _MAX_REMOVED_SYMBOLS = 25
+
+
+def _digest_of(*parts: Any) -> str:
+    """Short digest of the exact rows a cursor pages over (changed files, row names).
+
+    A review's rows come from a git diff recomputed on every call, not from one graph
+    row set, so a cursor also records what the list held and is refused once it differs.
+    """
+    text = json.dumps(parts, default=str, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 # The source budget above used to be spent first come first served over the
 # changed-file list, which is the order Git happened to emit. One
@@ -127,7 +155,7 @@ _MAX_DETECT_FLOWS = 200
 # step detail should use get_affected_flows_tool, so the embedded copy keeps
 # per-flow metadata only.
 _DETECT_FLOW_FIELDS = (
-    "id", "name", "criticality", "depth", "node_count", "file_count",
+    "id", "name", "flow_key", "file", "criticality", "depth", "node_count", "file_count",
 )
 
 
@@ -431,6 +459,66 @@ def _render_regions(
 # ---------------------------------------------------------------------------
 
 
+class PullRequestScopeNotes(list):  # type: ignore[type-arg]
+    """A ``notes`` list that also receives the files the pull request adds.
+
+    ``_pull_request_scope`` keeps its ``(changed_files, base_ref)`` return; a caller that
+    wants the added files passes one of these and reads ``added_files`` afterwards: a
+    ``(path, calls, imports, is_test, bases)`` row per parsed added file, ``calls`` as in
+    ``pr_blast_radius.added_file_calls``. Setting ``added_limit`` first makes the scope
+    parse only that many added files (and no modified file at all); ``added_unread`` then
+    counts the added files left unparsed.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.added_files: list[tuple[str, list[Any], list[str], bool, list[str]]] = []
+        self.added_limit: int | None = None
+        self.added_unread: int = 0
+        self.timings: dict[str, int] = {}
+        #: ``base_resolved``, ``head_resolved``, ``merge_base``, ``base_kind`` of the load.
+        self.commits: dict[str, Any] = {}
+
+
+def _pull_request_scope(
+    store: Any, root: Path, pr: int | None, head: str | None, base: str,
+    max_depth: int, notes: list[str],
+) -> tuple[list[str], str]:
+    """Resolve ``pr`` / ``head`` to ``(changed_files, base_ref)`` the way detect_changes does.
+
+    Loads the pull request through :func:`load_pull_request` (same base rule: the default
+    ``HEAD~1`` means "the remote's default branch"), records the explicit scope and appends
+    the loader's notes. Raises ``ValueError`` (``PullRequestError``) when it cannot be read.
+    """
+    from .pr_tools import load_pull_request
+
+    lean = isinstance(notes, PullRequestScopeNotes) and notes.added_limit is not None
+    loaded = load_pull_request(
+        store, str(root), pr, head, None if base == "HEAD~1" else base, max_depth,
+        added_only=lean, added_limit=notes.added_limit if lean else None,  # type: ignore[attr-defined]
+    )
+    changed = [c.path for c in loaded["changes"]]
+    record_explicit_scope(
+        "pull_request" if pr is not None else "head", len(changed),
+        base=loaded["base_ref"], head=loaded["head_sha"],
+    )
+    if isinstance(notes, PullRequestScopeNotes):
+        from .pr_tools import resolved_commit_fields
+
+        notes.timings = dict(loaded.get("timings") or {})
+        notes.commits = resolved_commit_fields(loaded, None if base == "HEAD~1" else base)
+    if isinstance(notes, PullRequestScopeNotes) and loaded.get("found"):
+        notes.added_files = [
+            (r.path, r.added_calls, r.added_imports, r.added_is_test, r.added_bases)
+            for r in loaded["found"]["files"]
+            if r.status == "added" and r.parsed
+        ]
+        notes.added_unread = int(loaded["found"].get("added_unread", 0))
+    notes.extend(loaded["notes"])
+    return changed, loaded["base_ref"]
+
+
+@scoped
 def get_review_context(
     changed_files: list[str] | None = None,
     max_depth: int = 2,
@@ -441,6 +529,9 @@ def get_review_context(
     detail_level: str = "standard",
     max_results: int = 50,
     max_files: int = 25,
+    cursor: str | None = None,
+    pr: int | None = None,
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Generate a focused review context from changed files.
 
@@ -464,10 +555,24 @@ def get_review_context(
             (default 25, capped at 200). A whole-repo diff otherwise inlined
             every tracked file's source. Snippets additionally share an
             800-line budget and ``max_lines_per_file`` is capped at 500.
+        cursor: ``next_cursor`` from the previous reply, to read the next page
+            of changed files. Omit it for the first page. A cursor is opaque
+            and only valid for the same base, changed-file list, depth and
+            detail level on the same graph; ``"minimal"`` has no pages.
+        pr: A pull request number; its changed files are read as detect_changes_tool
+            reads them (``base`` then names the branch it merges into, default the
+            remote's default branch). ``include_source`` is not available in this mode.
+        head: A ref or commit to read the changed files from, instead of ``pr``.
 
     Returns:
         Structured review context with subgraph, source snippets, and
-        review guidance, plus a ``truncated`` flag. ``changed_files`` is
+        review guidance, plus a ``truncated`` flag. When more changed files
+        remain, ``next_cursor`` (also ``context.next_cursor``) is the ``cursor`` that
+        returns the next page (``context.offset`` names where a later page starts). Only
+        the risk-ranked changed files are paged, each page with its own
+        ``file_risk`` and source snippets; ``impacted_files``, the ``graph``
+        lists and ``review_guidance`` describe the whole change, so they are
+        on the first page only and stay bounded by ``max_results``. ``changed_files`` is
         ordered by the risk score ``detect_changes`` reports (highest
         first, reported per file in ``file_risk``), and both the file cap
         and the shared source-line budget are spent in that order. The
@@ -486,10 +591,25 @@ def get_review_context(
         # usable base, because the snippets are cut to the regions that base
         # changed. Discovery resolves it as part of the chain, on the short
         # discovery budget, so it is never resolved twice.
-        if changed_files is None:
-            changed_files, base = discover_review_changes(root, base)
+        if pr is not None or head:
+            if changed_files is not None:
+                return _error_response(
+                    "give changed_files or a pull request (pr/head), not both"
+                )
+            try:
+                changed_files, base = _pull_request_scope(
+                    store, root, pr, head, base, max_depth, [],
+                )
+            except PullRequestError as exc:
+                return _error_response(str(exc))
+            include_source = False
+        elif changed_files is None:
+            changed_files, base = discover_changes_with_scope(
+                root, base, discover=discover_review_changes,
+            )
         else:
             base = resolve_review_base(root, base)
+            record_explicit_scope("changed_files", len(changed_files), base=base)
 
         if not changed_files:
             return {
@@ -510,14 +630,35 @@ def get_review_context(
             detail_level=detail_level, files=len(changed_files), depth=max_depth,
         )
         impact = store.get_impact_radius(graph_files, max_depth=max_depth)
+        # Dependents no edge leads to: the users of a Terraform module folder that is linked
+        # through another of its files, and the users of a changed workflow or action. They
+        # join the impacted nodes and files, and the risk is the band
+        # ``get_impact_radius_tool`` gives these files (users in other repos count).
+        from .query import extend_impact_with_units
+
+        unit_fields: dict[str, Any] = {}
+        unit_lines = ""
+        try:
+            extended, unit_fields, unit_lines = extend_impact_with_units(
+                store, root, graph_files, impact, max_depth,
+            )
+            if extended is not None:
+                impact = extended
+        except Exception as exc:  # noqa: BLE001 - an extra; the review still answers
+            logger.warning("Module and workflow dependents could not be read: %s", exc)
         impacted_count = impact.get("total_impacted", len(impact["impacted_nodes"]))
-        risk = (
+        risk = unit_fields.get("impact_risk") or (
             "unknown" if not graph_files else
             "high" if impacted_count > 20 else
             "medium" if impacted_count > 5 else "low"
         )
+        unit_reply = {k: v for k, v in unit_fields.items() if k != "impact_risk"}
 
         if detail_level == "minimal":
+            if cursor:
+                raise CursorError(
+                    'detail_level="minimal" has no pages; call again without a cursor'
+                )
 
             key_entities = [
                 n.name for n in impact["changed_nodes"][:5]
@@ -574,6 +715,7 @@ def get_review_context(
                     "get_impact_radius_tool",
                 ],
             }
+            _add_unit_dependents(result, unit_reply, unit_lines)
             attach_context_savings(result, original_tokens=original_tokens, call=history_call)
             return result
 
@@ -592,9 +734,16 @@ def get_review_context(
                 for i, rel in enumerate(changed_files)
             )
         ]
-        shown_files, files_total, files_cut = _bounded(
-            ranked_files, max_files, _MAX_REVIEW_FILES,
+        page = paginate(
+            ranked_files, max_files, _MAX_REVIEW_FILES, cursor,
+            scope=make_scope(
+                "get_review_context_tool", base=base, changed_files=changed_files,
+                max_depth=max_depth, detail_level=detail_level,
+            ),
+            stamp=graph_stamp(store, _digest_of(changed_files, ranked_files)),
         )
+        shown_files, files_total, files_cut = page.items, page.total, page.truncated
+        later_page = page.offset > 0
         impacted_files, impacted_total, impacted_cut = _bounded(
             impact["impacted_files"], max_files, _MAX_REVIEW_FILES,
         )
@@ -617,18 +766,24 @@ def get_review_context(
             "file_risk": {
                 rel: round(file_risk.get(rel, 0.0), 4) for rel in shown_files
             },
-            "impacted_files": impacted_files,
-            "impacted_files_total": impacted_total,
-            "graph": {
-                "changed_nodes": [node_to_dict(n) for n in changed_nodes],
-                "changed_nodes_total": changed_nodes_total,
-                "impacted_nodes": [node_to_dict(n) for n in impacted_nodes],
-                "impacted_nodes_total": impacted_nodes_total,
-                "edges": [edge_to_dict(e) for e in edges],
-                "edges_total": edges_total,
-            },
-            "truncated": truncated,
         }
+        if not later_page:
+            context.update({
+                "impacted_files": impacted_files,
+                "impacted_files_total": impacted_total,
+                "graph": {
+                    "changed_nodes": [node_to_dict(n) for n in changed_nodes],
+                    "changed_nodes_total": changed_nodes_total,
+                    "impacted_nodes": [node_to_dict(n) for n in impacted_nodes],
+                    "impacted_nodes_total": impacted_nodes_total,
+                    "edges": [edge_to_dict(e) for e in edges],
+                    "edges_total": edges_total,
+                },
+            })
+        # Later pages carry the changed files only; the whole-change lists were
+        # on the first page, so their cut no longer says anything about this one.
+        context["truncated"] = page.truncated if later_page else truncated
+        context.update(page.fields())
 
         # Add source snippets for the bounded file list, spending a shared
         # line budget. Snippets were 109k of a 134k-token worst case: without
@@ -728,20 +883,24 @@ def get_review_context(
             if graph_files
             else "- None of these files are in the graph, so the blast radius is unknown."
         )
-        context["review_guidance"] = guidance
-
-        summary_parts = [
-            f"Review context for {files_total} changed file(s)"
-            + _shown_of(len(shown_files), files_total) + ":",
-            f"  - {changed_nodes_total} directly changed nodes"
-            + _shown_of(len(changed_nodes), changed_nodes_total),
-            f"  - {impacted_nodes_total} impacted nodes"
-            f" in {impacted_total} files"
-            + _shown_of(len(impacted_nodes), impacted_nodes_total),
-            "",
-            "Review guidance:",
-            guidance,
-        ]
+        header = (
+            f"Review context for {files_total} changed file(s)" + shown_range(page) + ":"
+        )
+        if later_page:
+            summary_parts = [header]
+        else:
+            context["review_guidance"] = guidance
+            summary_parts = [
+                header,
+                f"  - {changed_nodes_total} directly changed nodes"
+                + _shown_of(len(changed_nodes), changed_nodes_total),
+                f"  - {impacted_nodes_total} impacted nodes"
+                f" in {impacted_total} files"
+                + _shown_of(len(impacted_nodes), impacted_nodes_total),
+                "",
+                "Review guidance:",
+                guidance,
+            ]
         if unmatched_files:
             summary_parts.append(_unmatched_file_warning(unmatched_files))
 
@@ -754,7 +913,10 @@ def get_review_context(
             "summary": "\n".join(summary_parts),
             "context": context,
         }
+        _add_unit_dependents(result, unit_reply, unit_lines)
         attach_context_savings(result, original_tokens=original_tokens, call=history_call)
+        if context.get("next_cursor"):
+            result["next_cursor"] = context["next_cursor"]
         return result
     except ChangeDiscoveryError as exc:
         # Distinct from the "no changed files" answer above, and deliberately
@@ -764,6 +926,15 @@ def get_review_context(
         return _error_response(str(exc))
     finally:
         store.close()
+
+
+def _add_unit_dependents(result: dict[str, Any], fields: dict[str, Any], lines: str) -> None:
+    """Put ``terraform_module_units`` and ``workflow_users`` and their lines in *result*."""
+    if not fields:
+        return
+    result.update(fields)
+    if lines:
+        result["summary"] += "\n" + lines
 
 
 def _generate_review_guidance(
@@ -872,12 +1043,15 @@ def _generate_review_guidance(
 # ---------------------------------------------------------------------------
 
 
+@scoped
 def get_affected_flows_func(
     changed_files: list[str] | None = None,
     base: str = "HEAD~1",
     repo_root: str | None = None,
     detail_level: str = "standard",
     max_flows: int = 50,
+    pr: int | None = None,
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Find execution flows affected by changed files.
 
@@ -911,8 +1085,16 @@ def get_affected_flows_func(
     """
     store, root = _get_store(repo_root)
     try:
-        if changed_files is None:
-            changed_files, base = discover_review_changes(root, base)
+        if pr is not None or head:
+            if changed_files is not None:
+                raise ValueError("give changed_files or a pull request (pr/head), not both")
+            changed_files, base = _pull_request_scope(store, root, pr, head, base, 2, [])
+        elif changed_files is None:
+            changed_files, base = discover_changes_with_scope(
+                root, base, discover=discover_review_changes,
+            )
+        else:
+            record_explicit_scope("changed_files", len(changed_files))
 
         if not changed_files:
             return {
@@ -926,7 +1108,8 @@ def get_affected_flows_func(
         # Convert to absolute paths for graph lookup. Graph identity uses
         # POSIX separators (#774), so normalize the joined paths.
         abs_files = [normalize_file_path(root / f) for f in changed_files]
-        result = _get_affected_flows(store, abs_files)
+        with shared_twin_reads(store):
+            result = _get_affected_flows(store, abs_files)
 
         total = result["total"]
         flows = result["affected_flows"]
@@ -940,6 +1123,9 @@ def get_affected_flows_func(
         limit = ceiling if max_flows <= 0 else min(max_flows, ceiling)
         truncated = total > limit
         flows = flows[:limit]
+        from .flows_tools import attach_flow_keys
+
+        attach_flow_keys(store, root, flows)
         if detail_level == "minimal":
             flows = _project(flows, _DETECT_FLOW_FIELDS)
         else:
@@ -972,6 +1158,138 @@ def get_affected_flows_func(
 # ---------------------------------------------------------------------------
 
 
+def _pull_request_rows(info: dict[str, Any]) -> list[dict[str, str]]:
+    """Every added and removed symbol of a pull request as one ordered list of rows.
+
+    Files keep the order the pull request lists them in, and within a file the added symbols
+    come before the removed ones, so a cursor pages through the same sequence on every call.
+    """
+    rows: list[dict[str, str]] = []
+    for path in dict.fromkeys([*info["added_symbols"], *info["removed_symbols"]]):
+        for change, by_file in (("added", info["added_symbols"]),
+                                ("removed", info["removed_symbols"])):
+            rows.extend(
+                {"file": path, "change": change, "name": name} for name in by_file.get(path, [])
+            )
+    return rows
+
+
+def _new_code_section(
+    new_code: dict[str, Any], page: Page | None,
+) -> dict[str, Any]:
+    """The ``new_code`` part of a pull request review: totals, and one page of scored rows."""
+    section: dict[str, Any] = {
+        "production_added": new_code["production_added"],
+        "tests_added": new_code["tests_added"],
+        "untested": new_code["untested"],
+        "score": new_code["score"],
+        "capped": bool(new_code.get("capped")),
+    }
+    if page is None:
+        return section
+    rows = []
+    for row in page.items:
+        shown = {**row, "file": _sanitize_name(row["file"]), "name": _sanitize_name(row["name"])}
+        if "parent" in row:
+            shown["parent"] = _sanitize_name(row["parent"])
+        if "tests" in row:
+            shown["tests"] = [_sanitize_name(name) for name in row["tests"]]
+        rows.append(shown)
+    section["symbols"] = rows
+    section["symbols_truncated"] = page.truncated
+    return section
+
+
+def _label_config_changes(analysis: dict[str, Any], changes: dict[str, str]) -> None:
+    """Say on each changed config path how the pull request changed it (added, changed,
+    removed), and count them in the summary."""
+    counts: dict[str, int] = {}
+    # A row's ``qualified_name`` is sanitised; the keys are the raw names.
+    by_row = {_sanitize_name(k): v for k, v in changes.items()}
+    for key in ("changed_yaml_paths", "changed_json_paths"):
+        for row in analysis.get(key, []):
+            label = by_row.get(row.get("qualified_name", ""))
+            if label:
+                row["change"] = label
+                counts[label] = counts.get(label, 0) + 1
+    if counts:
+        analysis["summary"] = str(analysis.get("summary") or "") + (
+            "\n  - Config paths: "
+            + ", ".join(f"{counts[k]} {k}" for k in ("added", "changed", "removed") if k in counts)
+        )
+
+
+def _pull_request_section(
+    info: dict[str, Any], detail_level: str, rows_page: Page | None = None,
+    new_page: Page | None = None,
+) -> dict[str, Any]:
+    """The ``pull_request`` part of a pull request review.
+
+    ``minimal`` carries the two commits and the totals only. Otherwise the added and removed
+    symbol names of one page of rows (see :func:`_pull_request_rows`) are listed per file, and
+    ``symbols_truncated`` says when rows remain on a later page. The totals count every
+    symbol either way. Names are sanitised like any node name sent to a client.
+
+    ``new_code`` scores the production symbols the pull request adds (see ``new_code.py``):
+    totals at every level, and one page of scored rows beyond ``minimal``.
+    """
+    section: dict[str, Any] = {
+        "head": info["head"], "base": info["base"],
+        "added_symbols_total": sum(len(names) for names in info["added_symbols"].values()),
+        "removed_symbols_total": sum(len(names) for names in info["removed_symbols"].values()),
+        "new_code": _new_code_section(info["new_code"], new_page),
+    }
+    if detail_level == "minimal" or rows_page is None:
+        return section
+    added: dict[str, list[str]] = {}
+    removed: dict[str, list[str]] = {}
+    for row in rows_page.items:
+        target = added if row["change"] == "added" else removed
+        target.setdefault(_sanitize_name(row["file"]), []).append(_sanitize_name(row["name"]))
+    section["added_symbols"] = added
+    section["removed_symbols"] = removed
+    section["symbols_truncated"] = rows_page.truncated
+    return section
+
+
+def _fold_in_new_code(
+    result: dict[str, Any], new_code: dict[str, Any], page: Page | None,
+) -> None:
+    """Make a pull request's risk score count the code it adds, and say so in the summary.
+
+    The score of a change is its riskiest symbol, so the overall score becomes the higher of
+    the changed symbols' and the riskiest new symbol's. ``risk_breakdown`` keeps both.
+    """
+    changed = float(result.get("risk_score") or 0.0)
+    added = float(new_code["score"])
+    result["risk_breakdown"] = {"changed_symbols": round(changed, 4), "new_code": added}
+    if added > changed:
+        summary = str(result.get("summary") or "")
+        result["summary"] = summary.replace(
+            _OVERALL_RISK_LINE.format(changed), _OVERALL_RISK_LINE.format(added), 1,
+        )
+        result["risk_score"] = added
+    if not new_code["production_added"]:
+        return
+    line = (
+        f"\n  - New code: {new_code['production_added']} production symbol(s) added, "
+        f"{new_code['untested']} with no test in this pull request"
+    )
+    rows = new_code["rows"]
+    if rows and rows[0]["score"] > 0:
+        top = rows[0]
+        line += (
+            f"; riskiest {' '.join(_sanitize_name(str(top['name'])).split())} "
+            f"({top['score']:.2f}: {'; '.join(top['reasons'])})"
+        )
+    if new_code.get("capped"):
+        line += "; the pull request holds more symbols than are scored (capped)"
+    if page is not None and page.total > len(page.items) and page.offset == 0:
+        line += f"; {len(page.items)} of {page.total} scored rows shown"
+    result["summary"] = str(result.get("summary") or "") + line
+
+
+@scoped
 def detect_changes_func(
     base: str = "HEAD~1",
     changed_files: list[str] | None = None,
@@ -981,6 +1299,9 @@ def detect_changes_func(
     detail_level: str = "standard",
     max_results: int = 25,
     max_flows: int = 20,
+    cursor: str | None = None,
+    pr: int | None = None,
+    head: str | None = None,
 ) -> dict[str, Any]:
     """Detect changes and produce risk-scored review guidance.
 
@@ -991,7 +1312,10 @@ def detect_changes_func(
     Args:
         base: Git ref to diff against (default: HEAD~1).
         changed_files: Explicit list of changed file paths (relative to repo
-            root).  Auto-detected from git diff if omitted.
+            root).  Auto-detected from git diff if omitted.  When none of the
+            given files has diff lines, their production symbols are treated as
+            changed so risk and test gaps are computed; the reply then carries
+            ``changed_symbols_assumed: true`` and the summary says so.
         include_source: If True, include source code snippets for changed
             functions.  Default: False.
         max_depth: Impact radius depth for BFS traversal.  Default: 2.
@@ -1003,23 +1327,98 @@ def detect_changes_func(
             Default: "standard".
         max_results: Maximum changed functions, YAML paths and test gaps to return
             (default 25, capped at 200). ``changed_functions_total`` and
-            ``test_gaps_total`` report the untruncated counts.
+            ``test_gaps_total`` report the untruncated counts. A test gap is a changed
+            production symbol with no *direct* test (a TESTED_BY edge): ``coverage`` is
+            ``"none"`` when no test reaches it and ``"indirect"`` when a test only reaches
+            it through a caller, and ``test_gaps_uncovered`` / ``test_gaps_indirect`` count
+            the two. That is stricter than query_graph's ``tests_for``, which also lists
+            transitive and inferred tests.
         max_flows: Maximum affected flows to embed (default 20, capped at
             200). The embedded flows carry per-flow metadata only; use
             get_affected_flows_tool for step detail. See #849.
+        cursor: ``next_cursor`` from the previous reply, to read the next page
+            of changed functions. For a pull request the same cursor also reads the
+            next page of its added and removed symbols, each list by ``max_results``
+            rows a page. Omit it for the first page. A cursor is opaque
+            and only valid for the same base, changed-file list, depth and
+            detail level on the same graph; ``"minimal"`` has no pages.
+        pr: A pull request number. The files the pull request changes are read from
+            ``refs/pull/<pr>/head`` (fetched into a temporary repository), parsed in memory and
+            compared with the graph, so new files and unmerged code are covered. ``base``
+            then names the branch the pull request merges into (default: the remote's
+            default branch). ``include_source`` is not available in this mode.
+        head: A ref or commit to read the changed files from, instead of ``pr``.
+            A full commit SHA, or a branch the checkout lacks, is fetched from origin first.
 
     Returns:
         Risk-scored analysis with changed functions, YAML paths, affected
-        flows, test gaps, and review priorities, plus ``truncated``.
+        flows, test gaps, and review priorities, plus ``truncated``. When
+        more changed functions remain, ``next_cursor`` is the ``cursor`` that
+        returns the next page (``offset`` names where a later page starts).
+        Only ``changed_functions`` is paged; a later page carries just those
+        rows with the risk score and totals. The other lists (YAML and JSON
+        paths, test gaps, flows, removed symbols, changed files) are on the
+        first page only and stay bounded by ``max_results`` and ``max_flows``,
+        so the first page's ``truncated`` can be true without ``next_cursor``.
     """
     _validate_positive_int(max_results, "max_results")
     _validate_positive_int(max_flows, "max_flows")
 
     store, root = _get_store(repo_root)
     notes: list[str] = []
+    files_given = changed_files is not None
     try:
         # Detect changed files if not provided.
-        if changed_files is None:
+        pr_nodes: list[GraphNode] | None = None
+        pr_info: dict[str, Any] | None = None
+        if pr is not None or head:
+            if changed_files is not None:
+                raise ValueError("give changed_files or a pull request (pr/head), not both")
+            from .pr_tools import load_pull_request
+
+            loaded = load_pull_request(
+                store, str(root), pr, head, None if base == "HEAD~1" else base, max_depth,
+            )
+            base = loaded["base_ref"]
+            pr_changes = loaded["changes"]
+            changed_files = [c.path for c in pr_changes]
+            record_explicit_scope(
+                "pull_request" if pr is not None else "head", len(changed_files),
+                base=loaded["base_ref"], head=loaded["head_sha"],
+            )
+            notes.extend(loaded["notes"])
+            found = loaded["found"]
+            pr_nodes = []
+            pr_info = {
+                "head": loaded["head_sha"][:12], "base": loaded["base_ref"][:12],
+                "added_symbols": {}, "removed_symbols": {}, "config_changes": {},
+                "new_code": score_new_code(
+                    symbol for report in (found["files"] if found else [])
+                    for symbol in report.new_symbols
+                ),
+            }
+            seen_qns: set[str] = set()
+            for report in (found["files"] if found else []):
+                # Config paths the pull request adds, changes or removes are not in the graph
+                # (the base has no new path), so they come from the in-memory parse.
+                for config_change, config_node in report.config:
+                    if config_node.qualified_name not in seen_qns:
+                        seen_qns.add(config_node.qualified_name)
+                        pr_nodes.append(config_node)
+                        pr_info["config_changes"][config_node.qualified_name] = config_change
+                for qn in report.changed_qns:
+                    node = store.get_node(qn)
+                    if node is not None and qn not in seen_qns:
+                        seen_qns.add(qn)
+                        pr_nodes.append(node)
+                if report.added:
+                    pr_info["added_symbols"][report.path] = list(report.added)
+                if report.removed:
+                    pr_info["removed_symbols"][report.path] = list(report.removed)
+                if not report.parsed:
+                    notes.append(f"{report.path}: {report.note}")
+            include_source = False
+        elif changed_files is None:
             # discover_review_changes carries require_vcs through the whole
             # chain: the "no changed files" answer below is an all-clear, and
             # a git that could not be run (or overran the discovery budget)
@@ -1027,14 +1426,23 @@ def detect_changes_func(
             # {"status": "error"} instead, so a client can tell "nothing to
             # review" from "could not look". A base Git does not know is
             # reported the same way.
-            changed_files, base = discover_review_changes(root, base, notes=notes)
+            changed_files, base = discover_changes_with_scope(
+                root, base, notes=notes, discover=discover_review_changes,
+            )
         else:
             base = resolve_review_base(root, base)
+            record_explicit_scope("changed_files", len(changed_files), base=base)
 
         if not changed_files:
+            empty = "No changed files detected."
+            if pr_info is not None:
+                from .pr_tools import no_change_summary
+
+                empty = no_change_summary(loaded, empty)
             return {
                 "status": "ok",
-                "summary": "No changed files detected.",
+                "summary": empty,
+                "already_merged": bool(pr_info is not None and loaded["already_merged"]),
                 "risk_score": 0.0,
                 "changed_functions": [],
                 "changed_yaml_paths": [],
@@ -1043,6 +1451,11 @@ def detect_changes_func(
                 "test_gaps": [],
                 "review_priorities": [],
             }
+
+        if cursor and detail_level == "minimal":
+            raise CursorError(
+                'detail_level="minimal" has no pages; call again without a cursor'
+            )
 
         original_tokens = estimate_file_tokens(root, changed_files)
 
@@ -1054,7 +1467,7 @@ def detect_changes_func(
         # Lenient on purpose: the changed-file list above is already known
         # to be non-empty, so an unreadable line-level diff costs precision,
         # not honesty. analyze_changes records the degradation.
-        diff_ranges = parse_diff_ranges(str(root), base)
+        diff_ranges = {} if pr_nodes is not None else parse_diff_ranges(str(root), base)
         # Remap to absolute paths so they match graph file_paths. The
         # remapped ranges keep the old side of any pure-deletion hunk, which
         # is what lets analyze_changes name the symbols a diff removed.
@@ -1062,7 +1475,7 @@ def detect_changes_func(
             diff_ranges = DiffRanges(diff_ranges)
         abs_ranges = diff_ranges.remapped(root)
 
-        analysis = analyze_changes(
+        analysis = with_shared_twin_reads(store, analyze_changes)(
             store,
             changed_files=abs_files,
             changed_ranges=abs_ranges if abs_ranges else None,
@@ -1073,15 +1486,109 @@ def detect_changes_func(
             # memoised per commit, capped, and fails soft, so a cold first run
             # costs one bounded walk and every later call is free.
             include_churn=True,
+            changed_nodes=pr_nodes,
         )
+
+        if pr_info is not None and pr_info["config_changes"]:
+            _label_config_changes(analysis, pr_info["config_changes"])
+
+        # Files named explicitly with no diff lines in them (a diff elsewhere, or none at
+        # all) have no changed symbols to score, and an answer of risk 0.00 and no test gaps
+        # reads as an all-clear. Take the production symbols the files define as changed
+        # instead, so risk and test gaps are computed, and say so.
+        symbols_assumed = False
+        if (
+            files_given and pr_info is None and not cursor
+            and not analysis.get("changed_functions")
+            and not analysis.get("changed_yaml_paths")
+            and not analysis.get("changed_json_paths")
+            and not analysis.get("removed_symbols_total")
+        ):
+            assumed_nodes = [
+                node
+                for fp in abs_files
+                for node in store.get_nodes_by_file(fp)
+                if not (node.is_test or is_test_file(node.file_path, root))
+            ]
+            if assumed_nodes:
+                analysis = with_shared_twin_reads(store, analyze_changes)(
+                    store,
+                    changed_files=abs_files,
+                    repo_root=str(root),
+                    base=base,
+                    include_churn=True,
+                    changed_nodes=assumed_nodes,
+                )
+                symbols_assumed = analysis.get("changed_functions") is not None and bool(
+                    analysis.get("changed_functions")
+                    or analysis.get("changed_yaml_paths")
+                    or analysis.get("changed_json_paths")
+                )
+                if symbols_assumed:
+                    analysis["summary"] += (
+                        f"\n  - Assumed changed: no diff lines were found in the "
+                        f"{len(changed_files)} given file(s) against {base}, so their "
+                        "production symbols are treated as changed "
+                        "(changed_symbols_assumed=true)"
+                    )
+
+        # The changed functions are the paged list. The cursor is bound to the exact
+        # review (base, changed files, depth, detail level), to the graph, and to the
+        # ordered function names, since a diff is recomputed on every call.
+        page = None
+        rows_page: Page | None = None
+        new_page: Page | None = None
+        later_page = False
+        source_funcs = analysis.get("changed_functions", [])
+        if detail_level != "minimal":
+            scope = make_scope(
+                "detect_changes_tool", base=base, changed_files=changed_files,
+                max_depth=max_depth, detail_level=detail_level,
+            )
+            names = [f.get("qualified_name") for f in analysis.get("changed_functions", [])]
+            if pr_info is None:
+                page = paginate(
+                    analysis.get("changed_functions", []), max_results, _MAX_CHANGED_FUNCTIONS,
+                    cursor, scope=scope,
+                    stamp=graph_stamp(store, _digest_of(changed_files, names)),
+                )
+                later_page = page.offset > 0
+            else:
+                # A pull request pages its changed functions, its symbol rows and its scored
+                # new code together, one cursor for all, each by at most ``max_results``
+                # rows a page.
+                pr_rows = _pull_request_rows(pr_info)
+                new_rows = pr_info["new_code"]["rows"]
+                size = min(max_results, _MAX_CHANGED_FUNCTIONS)
+                both = paginate_groups(
+                    [analysis.get("changed_functions", []), pr_rows, new_rows], size, 3 * size,
+                    3 * _MAX_CHANGED_FUNCTIONS, cursor, scope=scope,
+                    stamp=graph_stamp(store, _digest_of(
+                        changed_files, names, pr_info["head"], pr_rows, new_rows,
+                    )),
+                )
+                later_page = both.offset > 0
+                page = Page(
+                    list(both.groups[0]), len(analysis.get("changed_functions", [])),
+                    both.group_offsets[0],
+                    both.next_cursor,
+                )
+                rows_page = Page(
+                    list(both.groups[1]), len(pr_rows), both.group_offsets[1], both.next_cursor,
+                )
+                new_page = Page(
+                    list(both.groups[2]), len(new_rows), both.group_offsets[2], both.next_cursor,
+                )
+            source_funcs = page.items
 
         # Optionally include source snippets for changed functions, spending a
         # shared line budget. Inlining every changed function body turned a
-        # whole-repo diff into a 30k-token ``changed_functions`` list.
+        # whole-repo diff into a 30k-token ``changed_functions`` list. The budget is
+        # spent on the page being returned, in order.
         if include_source:
             budget = _MAX_DETECT_SOURCE_LINES
             followed = followed_files(store)
-            for func in analysis.get("changed_functions", []):
+            for func in source_funcs:
                 if budget <= 0:
                     break
                 fp = func.get("file_path")
@@ -1120,15 +1627,28 @@ def detect_changes_func(
                 "test_gap_count": len(analysis.get("test_gaps", [])),
                 "removed_symbol_count": analysis.get("removed_symbols_total", 0),
                 "review_priorities": top_priorities,
+                "test_gaps_uncovered": analysis.get("test_gaps_uncovered", 0),
+                "test_gaps_indirect": analysis.get("test_gaps_indirect", 0),
                 # Minimal mode still has to say when the score it reports is
                 # missing the change-frequency term.
                 "churn_status": analysis.get("churn_status", "off"),
             }
+        elif later_page:
+            result = {
+                "status": "ok",
+                "summary": (
+                    f"Changed function(s) of this review: {page.total}" + shown_range(page)
+                    + "\n  - The other lists are on the first page."
+                ),
+                "risk_score": analysis.get("risk_score", 0.0),
+                "changed_functions": page.items,
+                "changed_functions_total": page.total,
+                "truncated": page.truncated,
+                **page.fields(),
+            }
         else:
-            funcs, funcs_total, funcs_cut = _bounded(
-                analysis.get("changed_functions", []),
-                max_results, _MAX_CHANGED_FUNCTIONS,
-            )
+            assert page is not None
+            funcs, funcs_total, funcs_cut = page.items, page.total, page.truncated
             gaps, gaps_total, gaps_cut = _bounded(
                 analysis.get("test_gaps", []),
                 max_results, _MAX_CHANGED_FUNCTIONS,
@@ -1200,16 +1720,70 @@ def detect_changes_func(
                 "affected_flows": _project(flows, _DETECT_FLOW_FIELDS),
                 "affected_flows_total": flows_total,
                 "truncated": any_cut,
+                **page.fields(),
             }
+        if symbols_assumed:
+            result["changed_symbols_assumed"] = True
+        if not later_page:
+            # Dependents no changed symbol leads to: the users of a Terraform module whose
+            # folder is linked through another file, and the users of a changed workflow.
+            # ``risk_score`` scores changed symbols and keeps its meaning; ``impact_risk``
+            # is the band ``get_impact_radius_tool`` gives these files.
+            from .query import impact_unit_fields
+
+            try:
+                unit_fields, unit_lines = impact_unit_fields(store, root, abs_files)
+            except Exception as exc:  # noqa: BLE001 - an extra; the review still answers
+                logger.warning("Module and workflow dependents could not be read: %s", exc)
+                unit_fields, unit_lines = {}, ""
+            if unit_fields:
+                result.update(unit_fields)
+                if unit_lines:
+                    result["summary"] += "\n" + unit_lines
+        if pr_info is not None:
+            result["pull_request"] = _pull_request_section(
+                pr_info, detail_level, rows_page, new_page,
+            )
+            if detail_level == "minimal":
+                # The analysis only counts symbols a pure-deletion hunk removed from a
+                # file; the pull request counts every symbol its head lacks (a rewritten
+                # test file, say). One response must carry one number.
+                result["removed_symbol_count"] = max(
+                    result["removed_symbol_count"],
+                    result["pull_request"]["removed_symbols_total"],
+                )
+            if rows_page is not None and rows_page.total:
+                result["summary"] += (
+                    f"\n  - Pull request symbol(s): {rows_page.total}{shown_range(rows_page)}"
+                )
+            _fold_in_new_code(result, pr_info["new_code"], new_page)
         if notes:
             # Said once, first: the review covers different files than the
             # base the caller asked for would have.
             result["summary"] = "\n".join(
                 [*(f"Note: {note}" for note in notes), result["summary"]]
             )
+        no_symbols_note = None
+        if (
+            pr_info is None and not later_page and changed_files
+            and not analysis.get("changed_functions")
+            and not analysis.get("changed_yaml_paths")
+            and not analysis.get("changed_json_paths")
+            and not analysis.get("removed_symbols_total")
+        ):
+            no_symbols_note = (
+                f"No changed symbols were found in {len(changed_files)} file(s): the files "
+                f"were given without a diff against {base}, so risk "
+                f"{float(result.get('risk_score') or 0.0):.2f} reflects changed symbols only; "
+                "see get_impact_radius_tool for the blast radius of the whole file"
+            )
+            result["changed_symbols_found"] = False
+            result["summary"] = f"{result['summary']}\n  - {no_symbols_note}"
         result["_hints"] = generate_hints(
             "detect_changes_tool", result, get_session()
         )
+        if no_symbols_note is not None:
+            result["_hints"].setdefault("warnings", []).insert(0, no_symbols_note)
         attach_context_savings(
             result,
             original_tokens=original_tokens,

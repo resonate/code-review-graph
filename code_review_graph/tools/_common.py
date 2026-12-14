@@ -11,6 +11,7 @@ from typing import Any
 
 from ..graph import GraphStore, _sanitize_name
 from ..incremental import find_project_root, get_db_path
+from ..paging import Page, paginate
 from ..parser import normalize_file_path
 
 _PROVENANCE_READ_TIMEOUT_SECONDS = 0.05
@@ -244,6 +245,33 @@ def _open_graph_store(db_path: Path, command: str):
         return GraphStore(db_path)
 
 
+def _graph_has_file_under_root(store: GraphStore, root: Path) -> bool:
+    """Whether one File node sits under *root*: the case ``assert_graph_serves_root`` accepts.
+
+    That check reads every File row (sorted) to find the first path under the root, which on a
+    graph file on a network disk is a scattered read of the whole node table before any tool
+    has answered. A graph built for this root holds such a path, and one range read on the
+    ``file_path`` index finds it. A hit means the check would return without raising, so the
+    check is skipped; no hit (a graph of relative paths, another spelling of the root, a
+    foreign graph) runs the full check, which decides as it always did.
+    """
+    from ..incremental import _canonical_repo_root
+
+    prefix = normalize_file_path(_canonical_repo_root(root))
+    prefix = prefix if prefix.endswith("/") else prefix + "/"
+    # Every string that starts with *prefix* sorts in [prefix, prefix with its last character
+    # bumped); the prefix ends in "/", so the bound is the same text ending in "0".
+    upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+    try:
+        row = store._conn.execute(
+            "SELECT 1 FROM nodes WHERE file_path >= ? AND file_path < ? AND kind = 'File' LIMIT 1",
+            (prefix, upper),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 def _get_store(
     repo_root: str | None = None,
     *,
@@ -267,7 +295,8 @@ def _get_store(
         db_path = get_db_path(root)
     store = _open_graph_store(db_path, "build") if recover_corrupt else GraphStore(db_path)
     try:
-        assert_graph_serves_root(root, store)
+        if not _graph_has_file_under_root(store, root):
+            assert_graph_serves_root(root, store)
     except BaseException:
         store.close()
         raise
@@ -377,6 +406,18 @@ def _validate_positive_int(value: int, name: str) -> int:
     return value
 
 
+def _relative_to_root(value: str, root: Path | None) -> str:
+    """Drop the repository root from a stored path or qualified name.
+
+    Graphs built with absolute paths repeat the checkout folder in every row.
+    A value that does not start with the root is returned as stored.
+    """
+    if root is None:
+        return value
+    prefix = f"{normalize_file_path(root)}/"
+    return value[len(prefix):] if value.startswith(prefix) else value
+
+
 def _bounded(
     items: "list[Any]", max_results: int, hard_cap: int,
 ) -> tuple[list[Any], int, bool]:
@@ -388,6 +429,29 @@ def _bounded(
     total = len(items)
     limit = min(max_results, hard_cap)
     return list(items[:limit]), total, total > limit
+
+
+def _page_together(
+    lists: "dict[str, list[Any]]",
+    limit: int,
+    hard_cap: int,
+    cursor: "str | None",
+    *,
+    scope: str,
+    stamp: str,
+) -> "tuple[dict[str, list[Any]], Page]":
+    """Page several lists of one reply with a single shared offset.
+
+    Every list shows rows ``offset`` to ``offset + min(limit, hard_cap)`` of its own
+    rows, so the first page is each list cut at the cap, as ``_bounded`` cuts it. The
+    returned page describes the longest list: it carries the next cursor while any list
+    has rows left, and its ``total`` is that longest length, not any one list's. A list
+    shorter than the offset comes back empty.
+    """
+    longest = max((len(rows) for rows in lists.values()), default=0)
+    page = paginate(list(range(longest)), limit, hard_cap, cursor, scope=scope, stamp=stamp)
+    end = page.offset + min(limit, hard_cap)
+    return {k: list(rows[page.offset:end]) for k, rows in lists.items()}, page
 
 
 def _shown_of(shown: int, total: int) -> str:

@@ -32,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .amqp_join import EXCHANGE_PREFIX, has_amqp_edges
 from .constants import GIT_TIMEOUT
 from .graph import _sanitize_name
 from .incremental import _load_ignore_patterns, _should_ignore
@@ -139,6 +140,14 @@ LANGUAGE_GAPS: tuple[LanguageGap, ...] = (
             "java aop pointcuts (within/args/target/this, cross-aspect "
             "refs, compound booleans) and reflective calls are not "
             "resolved (#592)"
+        ),
+    ),
+    LanguageGap(
+        languages=frozenset({"java"}),
+        patterns=frozenset({"publishers_of", "listeners_of"}),
+        note=(
+            "java spring events: publishEvent(new X()) and @EventListener/"
+            "@TransactionalEventListener are indexed; ApplicationListener is not"
         ),
     ),
     LanguageGap(
@@ -286,6 +295,188 @@ def _confirmed_note(target: str, current: bool) -> str:
         "'", target,
         "' is indexed and no such edge is recorded; graph currency unverified",
     )
+
+
+_HTTP_HANDLER_RE = re.compile(
+    r"(?:^|_)(?:endpoint|handler|view|route|callback)(?:$|_)|"
+    r"^(?:get|post|put|patch|delete)_\w+$|^(?:do|handle|serve)_\w+$",
+)
+
+
+def _served_routes(store: Any, node: Any) -> str:
+    """``GET /a, POST /b`` for the endpoints a function has a HANDLES edge to."""
+    try:
+        seen: list[str] = []
+        for edge in store.get_edges_by_source(node.qualified_name):
+            if edge.kind != "HANDLES":
+                continue
+            extra = edge.extra or {}
+            label = f"{extra.get('http_method', '')} {extra.get('route', '')}".strip()
+            if label and label not in seen:
+                seen.append(label)
+        return ", ".join(seen[:5])
+    except Exception:
+        return ""
+
+
+def _route_note(pattern: str, target: str, node: Any, store: Any = None) -> str | None:
+    """Reword a zero for a route query whose target may be a route the graph missed.
+
+    ``handlers_of`` takes an *endpoint* and ``endpoints_for`` a *handler*. A zero
+    for a decorated function, or one named like an HTTP handler, is not proof
+    that it serves no route: the route may be registered where the parser does
+    not look (a router object it could not tell from another object, a
+    registration built at run time, a framework it does not read).
+    """
+    if pattern not in ("handlers_of", "endpoints_for"):
+        return None
+    kind = getattr(node, "kind", "")
+    if kind == "Endpoint":
+        return None
+    extra = getattr(node, "extra", None) or {}
+    decorated = bool(extra.get("decorators"))
+    name = str(getattr(node, "name", "") or "")
+    if not (decorated or _HTTP_HANDLER_RE.search(name)):
+        return None
+    if pattern == "handlers_of":
+        served = _served_routes(store, node)
+        if served:
+            return _interpolated_target(
+                "'", target,
+                "' is a handler, not an endpoint: handlers_of takes an endpoint. "
+                f"It serves {served}; use endpoints_for to list them",
+            )
+        return _interpolated_target(
+            "'", target,
+            "' is a function, not an endpoint, so no HANDLES edge points at it: "
+            "handlers_of takes an endpoint (use endpoints_for to list the routes "
+            "this function serves); this 0 does not mean it serves none",
+        )
+    return _interpolated_target(
+        "route may not be statically visible: no HANDLES edge leaves '", target,
+        "' (checked FastAPI/Flask route decorators, add_api_route and add_url_rule); "
+        "not proof it serves none",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Zeros that are about what a pattern reads, not about the code
+# ---------------------------------------------------------------------------
+
+# The in-edge kind each "who uses X" pattern reads, and the pattern that reads a kind.
+# ``inheritors_of`` is not a reader here: "no subclasses" is a fact about a called
+# function whatever calls it, so its zero keeps the confirmed wording.
+_PATTERN_IN_KINDS: dict[str, frozenset[str]] = {
+    "callers_of": frozenset({"CALLS"}),
+    "references_to": frozenset({"REFERENCES"}),
+    "importers_of": frozenset({"IMPORTS_FROM"}),
+}
+_KIND_PATTERN = {
+    "CALLS": "callers_of",
+    "REFERENCES": "references_to",
+    "IMPORTS_FROM": "importers_of",
+    "INHERITS": "inheritors_of",
+    "IMPLEMENTS": "inheritors_of",
+}
+# Patterns whose zero for an SQL node says nothing: no edge of theirs ends at SQL.
+_SQL_UNLINKED_PATTERNS = frozenset({
+    "callers_of", "references_to", "importers_of", "inheritors_of", "tests_for", "callees_of",
+})
+_LINK_KINDS = ("CALLS", "REFERENCES", "IMPORTS_FROM", "INHERITS", "IMPLEMENTS", "TESTED_BY")
+_WORKFLOW_DIR = re.compile(r"(?:^|/)\.github/workflows/[^/]+\.ya?ml$")
+_ACTIONS_PREFIX = "external:github-actions:"
+
+
+def _other_in_edges_note(store: Any, pattern: str, target: str, node: Any) -> str | None:
+    """Say which in-edges the target does have when the pattern reads another kind.
+
+    ``references_to`` reads REFERENCES only, so a method with 128 bound CALLS answers 0.
+    That 0 is true of REFERENCES and says nothing about use: name the kinds and the
+    pattern that reads them.
+    """
+    read = _PATTERN_IN_KINDS.get(pattern)
+    if read is None:
+        return None
+    rows = store._conn.execute(
+        "SELECT kind, COUNT(*) FROM edges WHERE target_qualified = ? GROUP BY kind",
+        (node.qualified_name,),
+    ).fetchall()
+    others = sorted(
+        (str(kind), int(count)) for kind, count in rows
+        if kind in _KIND_PATTERN and kind not in read and count
+    )
+    if not others:
+        return None
+    counts = ", ".join(f"{count} {kind}" for kind, count in others)
+    use = ", ".join(dict.fromkeys(_KIND_PATTERN[kind] for kind, _count in others))
+    return _interpolated_target(
+        "'", target,
+        f"' has {counts} in-edge(s), which {pattern} does not read: use {use}",
+    )
+
+
+def _language_links_exist(store: Any, language: str) -> bool:
+    """Whether any link edge ends at a node of *language* (one indexed probe per kind)."""
+    marks = ",".join("?" for _ in _LINK_KINDS)
+    row = store._conn.execute(
+        "SELECT 1 FROM nodes n WHERE n.language = ? AND EXISTS ("  # nosec B608
+        f"SELECT 1 FROM edges e WHERE e.target_qualified = n.qualified_name "
+        f"AND e.kind IN ({marks})) LIMIT 1",
+        (language, *_LINK_KINDS),
+    ).fetchone()
+    return row is not None
+
+
+def _unlinked_kind_note(store: Any, pattern: str, target: str, node: Any) -> str | None:
+    """Say a zero is about a node kind the graph does not link, not about the code.
+
+    Three cases, each checked against the graph so the sentence stops being said the day
+    an indexer starts writing those links: SQL tables and routines (nodes only), HCL
+    blocks asked for callees (their links are REFERENCES, never CALLS), and GitHub
+    Actions workflow files (a ``uses:`` is stored as ``external:github-actions:...``).
+    """
+    language = str(getattr(node, "language", "") or "").lower()
+    file_path = normalize_file_path(str(getattr(node, "file_path", "") or ""))
+    if language == "sql" and pattern in _SQL_UNLINKED_PATTERNS:
+        if _language_links_exist(store, "sql"):
+            return None
+        return _interpolated_target(
+            "'", target,
+            "' is SQL: tables and routines are indexed but not linked to their users, "
+            "so this 0 is not evidence; search the code",
+        )
+    if language == "hcl" and pattern == "callees_of":
+        # A file is asked about through its blocks: the edges carry the file they are in.
+        column = "file_path" if getattr(node, "kind", "") == "File" else "source_qualified"
+        row = store._conn.execute(
+            f"SELECT COUNT(*) FROM edges WHERE {column} = ? AND kind = 'REFERENCES'",  # nosec B608
+            (node.file_path if column == "file_path" else node.qualified_name,),
+        ).fetchone()
+        count = int(row[0])
+        if not count:
+            return None
+        return _interpolated_target(
+            "'", target,
+            f"' is HCL: its {count} outgoing link(s) are REFERENCES, which callees_of "
+            "does not read",
+        )
+    if (
+        language == "yaml"
+        and pattern in ("importers_of", "references_to", "callers_of")
+        and _WORKFLOW_DIR.search(file_path)
+    ):
+        tail = "/.github/workflows/" + file_path.rsplit("/", 1)[-1]
+        like = tail.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        row = store._conn.execute(
+            "SELECT COUNT(*) FROM edges WHERE kind = 'IMPORTS_FROM' "
+            "AND (target_qualified LIKE ? ESCAPE '\\' OR target_qualified LIKE ? ESCAPE '\\')",
+            (f"{_ACTIONS_PREFIX}%{like}", f"{_ACTIONS_PREFIX}%{like}@%"),
+        ).fetchone()
+        return (
+            "GitHub Actions `uses:` links are not file edges "
+            f"({int(row[0])} here name this file); ask cross_repo_requests_tool origin=workflow"
+        )
+    return None
 
 
 def _live_git_head(root: Path) -> str | None:
@@ -455,6 +646,49 @@ def _staleness(
 # ---------------------------------------------------------------------------
 
 
+def _amqp_unindexed_note(store: GraphStore, pattern: str, target: str) -> str | None:
+    """Say a zero for an AMQP exchange means nothing when no AMQP edge is indexed at all.
+
+    ``listeners_of`` and ``publishers_of`` on ``external:rabbitmq:<exchange>`` answer from
+    edges that end at an exchange. A graph with none (an older index, or a repo that does not
+    use RabbitMQ) cannot say whether the exchange has listeners, so the 0 is about the graph,
+    not the brokers. An empty graph keeps its own note. When some AMQP edge is indexed this
+    returns ``None`` and the usual note applies.
+    """
+    if pattern not in ("listeners_of", "publishers_of") or not target.startswith(EXCHANGE_PREFIX):
+        return None
+    if store.get_stats().total_nodes == 0 or has_amqp_edges(store):
+        return None
+    return (
+        "no AMQP bindings are indexed in this graph (no edge ends at "
+        f"{EXCHANGE_PREFIX}...), so this 0 says nothing about the brokers; rebuild the graph "
+        "with a version that indexes exchange bindings, or search the code directly"
+    )
+
+
+def _edge_only_target_note(store: GraphStore, pattern: str, target: str) -> str | None:
+    """Say an ``external:`` target is in the graph as an edge end even though it has no node.
+
+    Queues, topics and exchanges are written as the end of edges and never as nodes, so
+    "no node matches" would wrongly call a target the graph knows "not indexed". When other
+    edges end there, say which kinds, so the 0 is read as "none of the kind asked for".
+    """
+    if not target.startswith("external:"):
+        return None
+    rows = store._conn.execute(
+        "SELECT kind, COUNT(*) FROM edges WHERE target_qualified = ? GROUP BY kind ORDER BY kind",
+        (target,),
+    ).fetchall()
+    if not rows:
+        return None
+    kinds = ", ".join(f"{kind} {count}" for kind, count in rows)
+    return _interpolated_target(
+        f"no {pattern} edge ends at '",
+        target,
+        f"', but other edges do ({kinds}): the target is in the graph",
+    )
+
+
 def empty_query_confidence(
     store: GraphStore,
     root: Path,
@@ -470,7 +704,13 @@ def empty_query_confidence(
     believing, and saying so is what stops an agent grepping anyway.
     """
     try:
+        amqp_note = _amqp_unindexed_note(store, pattern, target)
+        if amqp_note:
+            return _bounded(amqp_note)
         if node is None:
+            edge_only_note = _edge_only_target_note(store, pattern, target)
+            if edge_only_note:
+                return _bounded(edge_only_note)
             if store.get_stats().total_nodes == 0:
                 return _bounded(
                     "graph is empty: nothing is indexed, so this 0 says "
@@ -480,15 +720,31 @@ def empty_query_confidence(
             if stale:
                 return _bounded(stale if _is_untracked_note(stale)
                                 else unresolved_stale_note(target))
+            if target.startswith("external:"):
+                return _bounded(_interpolated_target(
+                    "no edges for this target: nothing ends at '", target,
+                    "' (an edge end, not a node)",
+                ))
             return _bounded(not_indexed_note(target))
 
         stale, current = _staleness(store, root, getattr(node, "file_path", None))
         if stale:
             return _bounded(stale)
 
+        # What the pattern does not read comes before the language caveats: it is a
+        # fact about this target with a next step, where a caveat is only a maybe.
+        for unread in (_other_in_edges_note, _unlinked_kind_note):
+            unread_note = unread(store, pattern, target, node)
+            if unread_note:
+                return _bounded(unread_note)
+
         gap = gap_note(getattr(node, "language", None), pattern)
         if gap:
             return _bounded(gap)
+
+        route_note = _route_note(pattern, target, node, store)
+        if route_note:
+            return _bounded(route_note)
 
         return _bounded(_confirmed_note(target, current))
     except Exception:

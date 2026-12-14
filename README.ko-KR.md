@@ -237,11 +237,13 @@ code-review-graph build              # once: new file types and fixes reach only
   <img src="diagrams/diagram9_language_coverage.png" alt="분류별 언어 지원: 웹, 백엔드, 시스템, 모바일, 스크립팅, 셸, 도메인, 설정, 기타, 그리고 Jupyter와 Databricks 노트북" width="90%" />
 </p>
 
-파서는 함수, 클래스, 임포트, 호출 지점, 상속, 테스트를 추출합니다. 문법이 있는 곳에서는 Tree-sitter를, 그 밖에는 목적에 맞춘 폴백을 씁니다. 지원: Python, JavaScript/TypeScript/TSX(`.mjs`, `.cjs`, `.mts`, `.cts` 포함), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin(`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, 셸 스크립트, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL(Oracle)과 dbt 모델, Terraform/OpenTofu(`.tf`, 그리고 `.hcl` 파일 안의 Terraform 블록. Terraform 블록이 없는 `.hcl` 파일은 파일 노드만 남김), Ansible YAML(플레이북, 롤, 태스크), Spring Boot 애플리케이션 설정(`application.properties`, `application.yml`, `application.yaml`과 그 `application-<profile>` 변형. 키 이름과 값의 타입만 기록하고 값은 절대 기록하지 않음), 값 없이 구조만 담는 일반 YAML(`locales/` 같은 폴더의 번역 파일은 파일 노드만 생성), XSLT 스타일시트(`.xsl`, `.xslt`), 값 없이 구조만 담는 JSON(`.json`. 번역, 테스트, 문서, 예제, 데이터 파일은 파일 노드만 남기고 lock 파일은 건너뜀), Vue/Svelte SFC, HTML 페이지(`.html`, `.htm`. 인라인 스크립트, 그리고 id가 있는 `div`, `section`, `article` 블록을 `DocSection` 노드로), Astro 파일(TypeScript 문법으로 파싱), Jupyter와 Databricks 노트북(`.ipynb`, 그리고 Databricks `.py` 내보내기), Perl XS 파일(`.xs`), Robot Framework 파일(`.robot`, `.resource`), Liquid 템플릿(`.liquid`). 다른 `.properties` 파일은 소스 코드로 취급하지 않습니다.
+파서는 함수, 클래스, 임포트, 호출 지점, 상속, 테스트를 추출합니다. 문법이 있는 곳에서는 Tree-sitter를, 그 밖에는 목적에 맞춘 폴백을 씁니다. 지원: Python, JavaScript/TypeScript/TSX(`.mjs`, `.cjs`, `.mts`, `.cts` 포함), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin(`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, 셸 스크립트, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL(Oracle)과 dbt 모델, Terraform/OpenTofu(`.tf`, 그리고 `.hcl` 파일 안의 Terraform 블록. Terraform 블록이 없는 `.hcl` 파일은 파일 노드만 남김), Ansible YAML(플레이북, 롤, 태스크), Spring Boot 애플리케이션 설정(`application.properties`, `application.yml`, `application.yaml`과 그 `application-<profile>` 변형. 키 이름과 값의 타입만 기록하고 값은 절대 기록하지 않음), 값 없이 구조만 담는 일반 YAML(`locales/` 같은 폴더의 번역 파일은 파일 노드만 생성), XSLT 스타일시트(`.xsl`, `.xslt`), 값 없이 구조만 담는 JSON(`.json`. 번역, 테스트, 문서, 예제, 데이터 파일은 파일 노드만 남기고 lock 파일은 건너뜀), Vue/Svelte SFC, HTML 페이지(`.html`, `.htm`. 인라인 스크립트, 그리고 id가 있는 `div`, `section`, `article` 블록을 `DocSection` 노드로), Astro 파일(TypeScript 문법으로 파싱), Jupyter와 Databricks 노트북(`.ipynb`, 그리고 Databricks `.py` 내보내기), Perl XS 파일(`.xs`), Robot Framework 파일(`.robot`, `.resource`), AWS Step Functions 상태 머신(`.asl.json`, `.asl`; 상태와 전이만 담고 매개변수나 값은 담지 않습니다), Liquid 템플릿(`.liquid`), Ember Handlebars 템플릿(`.hbs`). 다른 `.properties` 파일은 소스 코드로 취급하지 않습니다. Dockerfile(`Dockerfile`, `Dockerfile.*`, `*.Dockerfile`, `Containerfile`, 스테이지와 `FROM`·`COPY --from` 이미지만), GitHub Actions 워크플로(`uses:` 참조만), Terragrunt `.hcl` 파일(`source`, `include`, `dependency`만)은 `external:` 대상에 대한 참조로 색인되며 값은 저장되지 않습니다.
 
 PHP 프로젝트에는 저장소 범위로 제한된 Composer PSR-4 해석, Blade 템플릿 참조, 그리고 소스에 명시적인 프레임워크 임포트, 모델 상속, 수신자 근거가 드러날 때의 Laravel Route 및 Eloquent 엣지가 추가됩니다. `routes/*.php`의 정적 Laravel 라우트는 리터럴 그룹 접두사까지 포함해 Endpoint 노드와 컨트롤러로 가는 HANDLES 엣지를 만듭니다.
 
-Java 프로젝트에는 Spring 의존성 주입 호출 해석, 요청 엔드포인트와 WebFlux 라우트, 스케줄 트리거, 애플리케이션 이벤트의 발행자에서 리스너로 가는 엣지, Spring AOP 어드바이스에서 대상으로 가는 엣지, Temporal 워크플로와 액티비티 엣지가 추가됩니다. 각 리졸버는 파싱 이후에 실행되며, 주입된 필드나 발행된 이벤트, 워크플로 스텁이 저장소 안에서 보여야 합니다.
+Java 프로젝트에는 Spring 의존성 주입 호출 해석, 요청 엔드포인트와 WebFlux 라우트, OpenFeign 클라이언트 요청, 스케줄 트리거, 애플리케이션 이벤트의 발행자에서 리스너로 가는 엣지, Spring AOP 어드바이스에서 대상으로 가는 엣지, Temporal 워크플로와 액티비티 엣지가 추가됩니다. 각 리졸버는 파싱 이후에 실행되며, 주입된 필드나 발행된 이벤트, 워크플로 스텁이 저장소 안에서 보여야 합니다.
+
+Ember.js 프로젝트에는 규칙 기반 해석이 적용됩니다. 모든 표기의 `@service`와 `service()` 주입(`this.get('x')` 호출 포함)은 서비스 파일에, `store.findRecord('post')`와 `belongsTo('post')`는 모델에, `.hbs` 템플릿의 컴포넌트·헬퍼·모디파이어 호출은 해당 파일에, `<app>/...` 형태의 임포트는 가리키는 파일에, `router.js`의 라우트는 이를 처리하는 라우트·컨트롤러·템플릿에 연결됩니다. 리졸버는 파싱 뒤에 실행되며 그래프만 읽고, 템플릿 텍스트나 리터럴 값은 저장하지 않습니다. 자세한 내용은 [docs/EMBER.md](docs/EMBER.md)를 참고하세요.
 
 </details>
 
@@ -415,7 +417,9 @@ jobs:
 | **증분 업데이트** | 해시가 바뀐 파일만 다시 파싱합니다. 파일이 약 3,000개인 저장소에서 파일 두 개 편집은 훅 경로로 약 2.5초입니다([측정값](docs/REPRODUCING.md#incremental-update-latency)). |
 | **언어와 노트북 지원** | 위의 [언어 지원](#언어-지원과-노트북)을 보세요. |
 | **프레임워크를 아는 PHP 파싱** | 저장소 범위로 제한된 Composer PSR-4 임포트, Blade 템플릿 참조, 근거에 기반한 Laravel Route에서 컨트롤러로 가는 엣지와 Eloquent 관계 엣지 |
-| **프레임워크를 아는 Java 파싱** | Spring 의존성 주입 호출 해석, 요청 엔드포인트와 WebFlux 라우트, 스케줄 트리거, 애플리케이션 이벤트의 발행자에서 리스너로 가는 엣지, Spring AOP 어드바이스 엣지, Temporal 워크플로와 액티비티 엣지, 그리고 값 없이 색인되는 Spring Boot 설정 키 |
+| **프레임워크를 아는 Java 파싱** | Spring 의존성 주입 호출 해석, 요청 엔드포인트와 WebFlux 라우트, OpenFeign 클라이언트 요청, 스케줄 트리거, 애플리케이션 이벤트의 발행자에서 리스너로 가는 엣지, Spring AOP 어드바이스 엣지, Temporal 워크플로와 액티비티 엣지, 그리고 값 없이 색인되는 Spring Boot 설정 키 |
+| **프레임워크를 아는 Ember 파싱** | 서비스와 컨트롤러 주입, Ember Data 모델 이름, 템플릿에서 컴포넌트로의 참조, `<app>/...` 모듈 임포트, `router.js` 라우트를 Ember 이름 규칙으로 연결하며 템플릿 텍스트나 값은 저장하지 않습니다 |
+| **인프라 참조** | GitHub Actions의 `uses:`, Dockerfile의 `FROM`과 `COPY --from`, Terragrunt의 `source`, `include`, `dependency`가 `external:` 대상으로 가는 엣지가 되어, 공유 워크플로, 베이스 이미지, 모듈을 쓰는 파일을 찾을 수 있습니다. 이 파일들의 다른 값은 저장하지 않으며, URL의 자격 증명과 ref 이외의 쿼리 문자열도 버립니다 |
 | **영향 범위 분석** | 변경으로 영향을 받을 법한 함수, 클래스, 파일 |
 | **자동 업데이트 훅** | 편집기 훅, git 훅(커밋 전, 그리고 checkout, merge, rebase 후), watch 모드가 작업 중에 그래프를 갱신 |
 | **시맨틱 검색** | 선택적 벡터 임베딩. sentence-transformers, Google Gemini, MiniMax, Voyage AI 또는 OpenAI 호환 엔드포인트 |
@@ -594,7 +598,7 @@ alias = "project-b"
 </details>
 
 <details>
-<summary><strong>MCP 도구 30개</strong></summary>
+<summary><strong>MCP 도구 32개</strong></summary>
 <br>
 
 그래프를 만들고 나면 어시스턴트가 이 도구들을 씁니다. 읽기만 하는 도구 25개에는 `readOnlyHint: true`가 붙어 있어 클라이언트가 묻지 않고 실행할 수 있습니다. 쓰기를 하는 도구 5개(`build_or_update_graph_tool`, `run_postprocess_tool`, `embed_graph_tool`, `apply_refactor_tool`, `generate_wiki_tool`)에는 붙어 있지 않습니다.
@@ -631,6 +635,9 @@ alias = "project-b"
 | `get_wiki_page_tool` | 위키 페이지 하나 |
 | `list_repos_tool` | 등록된 저장소 |
 | `cross_repo_search_tool` | 등록된 저장소 검색. `repos`로 대상을 좁힐 수 있음 |
+| `cross_repo_requests_tool` | Spring Feign 호출을 다른 등록된 저장소에서 대응하는 엔드포인트와 연결. Feign 서비스 이름은 선택적 별칭 파일이나 저장소가 선언하는 이름(Spring 애플리케이션 이름, ECS 서비스, ECR 저장소; [docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md) 참고)으로 저장소에 닿습니다. `origin="awssdk"`는 AWS SDK 호출을 연결하며, 프로파일별로 Spring 설정에서 읽은 이름도 포함합니다(리소스 이름만 저장; [docs/INFRASTRUCTURE_REFERENCES.md](docs/INFRASTRUCTURE_REFERENCES.md#aws-names-held-in-spring-configuration) 참고) |
+| `pr_blast_radius_tool` | 풀 리퀘스트의 변경 파일(새 파일 포함)을 Git에서 읽고 기준 그래프를 따라 영향 범위를 구합니다 |
+| `transitions_of_tool` | Step Functions 상태 머신 하나의 모든 전이를 한 번의 호출로 반환합니다 (출발, 도착, 종류, Choice 조건, 줄 번호) |
 
 **MCP 프롬프트**(워크플로 템플릿 5개):
 `review_changes`, `architecture_map`, `debug_issue`, `onboard_developer`, `pre_merge_check`
@@ -670,6 +677,7 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 |----------|-------------|---------|
 | `CRG_GIT_TIMEOUT` | Git 작업의 제한 시간(초, build / update / watch) | `30` |
 | `CRG_DISCOVERY_TIMEOUT` | 리뷰 도구나 명령에 파일 목록이 주어지지 않았을 때 변경 내용을 찾는 각 Git 명령의 제한 시간(초). 초과하면 오류를 반환하며 '변경 없음'으로 보고하지 않음 | `5`(`CRG_GIT_TIMEOUT`을 직접 설정하면 그 값) |
+| `CRG_DEFAULT_IGNORE` | 모든 저장소에 적용되는 추가 제외 패턴으로, 각 저장소의 `.code-review-graphignore`에 더해 쓰입니다(문법 동일, 쉼표 또는 줄바꿈으로 구분). 예: `src/generated/**,.claude/**`. 저장소의 `.code-review-graphignore`에 `!path` 줄을 쓰면 이 패턴이 제외하는 경로를 살릴 수 있습니다. 패턴이 200개를 넘거나 하나가 256자를 넘거나 제어 문자가 있거나 `!`로 시작하면 오류입니다 | - |
 | `CRG_DATA_DIR` | 그래프 데이터베이스와 생성물이 놓이는 디렉터리. `install`이 쓴 파일의 기록은 저장소의 `.code-review-graph/`에 남습니다 | - |
 | `CRG_HOME` | 사용자별 상태를 두는 폴더: 다중 저장소 등록부(`registry.json`), 데몬의 `watch.toml`, 데몬의 pid와 상태 파일, `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | `1`로 두면 생성된 git 훅이 연결된 git worktree에서도 실행 | - |
@@ -686,6 +694,10 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 | `CRG_MAX_TRANSITIVE_FRONTIER` | `tests_for`와 `detect-changes`가 테스트를 찾을 때 홉마다 따라가는 피호출자의 최대 수. 이름순으로 앞의 것을 남기므로 같은 그래프는 언제나 같은 답을 줌 | `50` |
 | `CRG_CALLER_TEST_ROUTE_DEPTH` | 테스트가 없는 변경 심벌에 대해 테스트된 호출자를 찾으며 들어오는 `CALLS`를 거슬러 올라갈 홉 수. 커버리지가 아니라 참고 정보로 보고됩니다 | `2` |
 | `CRG_CALLER_TEST_ROUTE_MAX_CALLERS` | 그 테스트된 호출자를 찾는 동안 검사할 최대 호출자 수 | `500` |
+| `CRG_SERVICE_ALIASES_FILE` | Feign 서비스 이름을 등록된 저장소에 매핑하는 JSON 또는 YAML 파일의 경로(`{"alias": "repo", "prefix:billing-api-": "billing-api"}`); [docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md) 참고 | 설정 안 함 |
+| `CRG_CROSS_REPO_BUDGET_SECONDS` | `cross_repo_search_tool` 또는 `cross_repo_requests_tool` 한 번의 호출이 새 저장소 시작을 멈추고 나머지를 `skipped_repos`에 나열하기까지의 시간(초). `0`은 제한 없음 | `300` |
+| `CRG_CROSS_REPO_WORKERS` | `cross_repo_search_tool` 한 번의 호출이 동시에 검색하는 저장소 수. `1`은 하나씩 검색합니다. 32보다 큰 값은 32로 처리됩니다 | `4` |
+| `CRG_CROSS_REPO_WARMUP` | `1`이면 멀티 저장소 서버에서 백그라운드 스레드가 시작되어 `CRG_CROSS_REPO_WARMUP_ORIGINS`(쉼표로 구분한 목록)의 각 origin에 대해 범위를 지정하지 않은 `cross_repo_requests_tool` 호출을 시작 후와 저장소 그래프가 바뀐 뒤에 다시 실행합니다. 첫 클라이언트 호출은 캐시에서 응답합니다. 공유 풀에서 한 번에 하나의 origin만 처리하며, `CRG_CROSS_REPO_WARMUP_MAX_SECONDS`(1800)가 지나면 새 origin을 시작하지 않고 `CRG_CROSS_REPO_WARMUP_INTERVAL_SECONDS`(60)마다 폴링합니다 | 꺼짐; origin은 `awssdk,feign,js` |
 | `CRG_TOOL_TIMEOUT` | 읽기 전용 MCP 도구의 제한 시간(초. `0`이면 해제). 쓰기 작업(build / postprocess / embed / wiki / apply-refactor)에는 적용되지 않음 | `0` |
 | `CRG_CHURN_WINDOW_DAYS` | `detect-changes --churn`의 커밋 수를 세는 기간 | `90` |
 | `CRG_CONTEXT_HISTORY` | `1`로 설정하면 각 `context_savings` 추정치를 로컬 로그 `.code-review-graph/context-history.jsonl`에 기록합니다. `code-review-graph context-history`로 확인합니다. 토큰 수, 도구 이름, 타임스탬프, 상세 수준, 파일 수와 깊이를 남기며 파일 이름, 경로, 소스 코드는 남기지 않고 외부로 보내지 않습니다 | - |
@@ -742,7 +754,7 @@ code-review-graph embed --provider voyage --model voyage-code-3
 
 #### 도구 필터링
 
-CRG는 기본으로 MCP 도구 30개를 노출합니다. 서버를 일부로 제한하려면 `--tools`나 `CRG_TOOLS` 환경 변수를 쓰세요.
+CRG는 기본으로 MCP 도구 32개를 노출합니다. 서버를 일부로 제한하려면 `--tools`나 `CRG_TOOLS` 환경 변수를 쓰세요.
 
 ```bash
 # CLI flag

@@ -7,7 +7,9 @@ import sqlite3
 import subprocess
 from typing import Any
 
+from ..communities import config_community_ids
 from ..errors import ChangeDiscoveryError
+from ..graph_counts import count_edges, count_files, count_nodes
 from ..incremental import (
     discover_review_changes,
     get_db_path,
@@ -35,8 +37,13 @@ def get_minimal_context(
     changed_files: list[str] | None = None,
     repo_root: str | None = None,
     base: str = "HEAD~1",
+    skip_discovery: bool = False,
 ) -> dict[str, Any]:
     """Return minimum context an agent needs to start any task (~100 tokens).
+
+    ``skip_discovery`` leaves out the Git change lookup when no ``changed_files`` are given:
+    a server that holds each repository's default branch has no working tree to diff, so the
+    lookup could only time out on a busy host and report a degraded answer.
 
     Combines graph stats, top communities, top flows, risk score,
     and suggested next tools into an ultra-compact response.
@@ -63,8 +70,9 @@ def get_minimal_context(
     store, root = _get_store(str(root))
     try:
         # 1. Quick stats
-        stats = store.get_stats()
-        if stats.total_nodes == 0:
+        # Three counts, kept per graph state (a full get_stats scans every node and edge).
+        total_nodes = count_nodes(store)
+        if total_nodes == 0:
             return _not_ready(
                 "empty_graph",
                 "The graph database contains no nodes. Build the graph before requesting context.",
@@ -103,6 +111,8 @@ def get_minimal_context(
             if changed_files:
                 files: list[str] | None = changed_files
                 base = resolve_review_base(root, base)
+            elif skip_discovery:
+                files = None
             else:
                 files, base = discover_review_changes(root, base)
         except ChangeDiscoveryError as exc:
@@ -114,9 +124,10 @@ def get_minimal_context(
         if files:
             try:
                 from ..changes import analyze_changes
+                from ..flow_twins import with_shared_twin_reads
 
                 abs_files = [normalize_file_path(root / f) for f in files]
-                analysis = analyze_changes(
+                analysis = with_shared_twin_reads(store, analyze_changes)(
                     store, abs_files, repo_root=str(root), base=base,
                     # Same reason as detect_changes: without this the
                     # change-frequency term is pinned at zero for every
@@ -146,9 +157,13 @@ def get_minimal_context(
         communities: list[str] = []
         try:
             rows = store._conn.execute(
-                "SELECT name FROM communities ORDER BY size DESC LIMIT 3"
+                "SELECT id, name FROM communities ORDER BY size DESC, id"
             ).fetchall()
-            communities = [r[0] for r in rows]
+            # Config document communities (data files) lead a repository of data
+            # and say nothing about its code; they are used only when nothing else is.
+            config_ids = config_community_ids(store)
+            code_rows = [r for r in rows if r[0] not in config_ids]
+            communities = [r[1] for r in (code_rows or rows)[:3]]
         except sqlite3.OperationalError:  # nosec B110 — table may not exist yet
             logger.debug("communities table not yet populated")
 
@@ -188,8 +203,8 @@ def get_minimal_context(
 
         # Build summary
         summary_parts = [
-            f"{stats.total_nodes} nodes, {stats.total_edges} edges"
-            f" across {stats.files_count} files.",
+            f"{total_nodes} nodes, {count_edges(store)} edges"
+            f" across {count_files(store)} files.",
         ]
         if risk != "unknown":
             summary_parts.append(f"Risk: {risk} ({risk_score:.2f}).")

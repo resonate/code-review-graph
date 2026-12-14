@@ -82,7 +82,8 @@ class TestJavaNameFieldEdges:
             "}\n",
             tmp_path,
         )
-        assert names == {"Color", "next"}
+        # ``values`` and ``valueOf`` are the members the compiler adds to every enum.
+        assert names == {"Color", "next", "values", "valueOf"}
 
     def test_unicode_identifiers(self, tmp_path):
         names = _java_funcs(

@@ -3,7 +3,7 @@
 After the core Tree-sitter parse (full_build or incremental_update), five
 post-processing steps must run to populate derived tables:
 
-1. Resolve evidence-backed bare edge endpoints
+1. Resolve evidence-backed bare edge endpoints (and AWS names read from Spring config)
 2. Compute node signatures
 3. Sync the FTS5 search index (per-file delta, or a full rebuild)
 4. Trace execution flows
@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .graph import GraphStore
+from .signatures import format_signature
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,9 @@ def run_post_processing(
     warnings: list[str] = []
 
     _resolve_bare_endpoints(store, result, warnings)
+    _resolve_config_names(store, result, warnings)
+    _resolve_env_names(store, result, warnings)
+    _resolve_param_names(store, result, warnings)
     _compute_signatures(store, result, warnings)
     _sync_fts_index(store, result, warnings, changed_files)
     _trace_flows(store, result, warnings)
@@ -103,6 +107,53 @@ def _resolve_bare_endpoints(
         )
 
 
+def _resolve_config_names(
+    store: GraphStore,
+    result: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Record per-profile resource names for AWS edges whose name lives in Spring config."""
+    from .aws_config_names import resolve_config_names
+
+    try:
+        result["config_names"] = resolve_config_names(store._conn)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        logger.warning("Config name resolution failed: %s", e)
+        warnings.append(f"Config name resolution failed: {type(e).__name__}: {e}")
+
+
+def _resolve_env_names(
+    store: GraphStore,
+    result: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Name AWS edges whose resource is an environment variable, from the deploying unit."""
+    from .aws_env_names import resolve_env_names
+
+    try:
+        result["env_names"] = resolve_env_names(store._conn)
+    except (sqlite3.Error, OSError, ValueError) as e:
+        logger.warning("Environment name resolution failed: %s", e)
+        warnings.append(f"Environment name resolution failed: {type(e).__name__}: {e}")
+
+
+def _resolve_param_names(
+    store: GraphStore,
+    result: dict[str, Any],
+    warnings: list[str],
+) -> None:
+    """Name AWS calls whose resource is a parameter, from the static values every caller passes."""
+    from .aws_param_names import resolve_param_names
+
+    try:
+        result["param_names"] = resolve_param_names(
+            store._conn, repo_root=store.get_repo_root(),
+        )
+    except (sqlite3.Error, OSError, ValueError) as e:
+        logger.warning("Parameter name resolution failed: %s", e)
+        warnings.append(f"Parameter name resolution failed: {type(e).__name__}: {e}")
+
+
 def _compute_signatures(
     store: GraphStore,
     result: dict[str, Any],
@@ -113,21 +164,8 @@ def _compute_signatures(
         rows = store.get_nodes_without_signature()
         signature_rows: list[tuple[str, int]] = []
         for row in rows:
-            node_id, name, kind, params, ret = (
-                row[0],
-                row[1],
-                row[2],
-                row[3],
-                row[4],
-            )
-            if kind in ("Function", "Test"):
-                sig = f"def {name}({params or ''})"
-                if ret:
-                    sig += f" -> {ret}"
-            elif kind == "Class":
-                sig = f"class {name}"
-            else:
-                sig = name
+            node_id, name, kind, params, ret, language = tuple(row[:6])
+            sig = format_signature(name, kind, params, ret, language)
             signature_rows.append((sig[:512], node_id))
         # Single transaction via executemany instead of one autocommitted
         # UPDATE per node (issue #721).

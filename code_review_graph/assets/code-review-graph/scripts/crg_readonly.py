@@ -19,6 +19,8 @@ QUERY_PATTERNS = (
     "children_of",
     "tests_for",
     "inheritors_of",
+    "next_states_of",
+    "previous_states_of",
     "triggers_of",
     "triggered_by",
     "publishers_of",
@@ -27,9 +29,13 @@ QUERY_PATTERNS = (
     "advised_by",
     "handlers_of",
     "endpoints_for",
+    "requests_of",
+    "requesters_of",
     "consumers_of",
     "file_summary",
     "path_to",
+    "external_targets",
+    "endpoints",
 )
 SEARCH_KINDS = ("File", "Class", "Function", "Type", "Test")
 READ_ONLY_COMMANDS = {

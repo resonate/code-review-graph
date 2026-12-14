@@ -19,6 +19,7 @@ from ..build_state import (
     read_build_state,
 )
 from ..constants import normalize_file_path
+from ..flows import flows_dirty
 from ..incremental import (
     VERIFIED_FILE_COUNT_KEY,
     _prepare_db_path,
@@ -31,6 +32,7 @@ from ..incremental import (
     resolve_incremental_base,
 )
 from ..locking import WriteLock, write_lock_path
+from ..signatures import format_signature
 from ._common import _get_store, _resolve_root
 
 logger = logging.getLogger(__name__)
@@ -259,6 +261,26 @@ def _run_postprocess(
     warnings: list[str] = []
     build_result["postprocess_level"] = postprocess
 
+    if not skip_resolvers:
+        # Edges were written even at level "none"; their config-held names are filled in here.
+        try:
+            from code_review_graph.aws_config_names import resolve_config_names
+
+            build_result["config_names"] = resolve_config_names(store._conn)
+        except (sqlite3.Error, OSError, ValueError) as e:
+            logger.warning("Config name resolution failed: %s", e)
+            warnings.append(f"Config name resolution failed: {type(e).__name__}: {e}")
+        # The environment and parameter passes read what ``aws_config_names`` left, so they
+        # follow it. Without them here only ``run_post_processing`` (watch, ``postprocess``)
+        # bound names, and no build or update the indexer runs ever did.
+        from code_review_graph.postprocessing import (
+            _resolve_env_names,
+            _resolve_param_names,
+        )
+
+        _resolve_env_names(store, build_result, warnings)
+        _resolve_param_names(store, build_result, warnings)
+
     if postprocess == "none":
         _run_embedding_refresh(
             store,
@@ -285,7 +307,7 @@ def _run_postprocess(
         and build_result.get("files_updated") == 0
         and not build_result.get("stale_files_removed")
         # A C# rebind with no source change still owes the flows a rebuild.
-        and store.get_metadata("csharp_flows_dirty") != "1"
+        and not flows_dirty(store)
     )
 
     # Resolve bare and C++ scoped call targets before derived graph steps.
@@ -319,21 +341,8 @@ def _run_postprocess(
         rows = store.get_nodes_without_signature()
         signature_rows: list[tuple[str, int]] = []
         for row in rows:
-            node_id, name, kind, params, ret = (
-                row[0],
-                row[1],
-                row[2],
-                row[3],
-                row[4],
-            )
-            if kind in ("Function", "Test"):
-                sig = f"def {name}({params or ''})"
-                if ret:
-                    sig += f" -> {ret}"
-            elif kind == "Class":
-                sig = f"class {name}"
-            else:
-                sig = name
+            node_id, name, kind, params, ret, language = tuple(row[:6])
+            sig = format_signature(name, kind, params, ret, language)
             signature_rows.append((sig[:512], node_id))
         # Single transaction via executemany instead of one autocommitted
         # UPDATE per node (issue #721).
@@ -643,7 +652,7 @@ def build_or_update_graph(
                 }
             failed = [str(item.get("file", "?")) for item in result["errors"]]
             if result["files_updated"] == 0 and not failed and not (
-                postprocess == "full" and store.get_metadata("csharp_flows_dirty") == "1"
+                postprocess == "full" and flows_dirty(store)
             ):
                 summary = (
                     "No changes detected. Graph is up to date."
@@ -936,21 +945,8 @@ def run_postprocess(
             rows = store.get_nodes_without_signature()
             signature_rows: list[tuple[str, int]] = []
             for row in rows:
-                node_id, name, kind, params, ret = (
-                    row[0],
-                    row[1],
-                    row[2],
-                    row[3],
-                    row[4],
-                )
-                if kind in ("Function", "Test"):
-                    sig = f"def {name}({params or ''})"
-                    if ret:
-                        sig += f" -> {ret}"
-                elif kind == "Class":
-                    sig = f"class {name}"
-                else:
-                    sig = name
+                node_id, name, kind, params, ret, language = tuple(row[:6])
+                sig = format_signature(name, kind, params, ret, language)
                 signature_rows.append((sig[:512], node_id))
             # Single transaction via executemany instead of one autocommitted
             # UPDATE per node (issue #721).

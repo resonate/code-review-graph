@@ -75,7 +75,7 @@ def test_exact_name_survives_the_search_cap(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callers_of", "process", str(root))
+    result = query_graph("callers_of", "process", str(root), strict=True)
 
     assert result["status"] == "ok"
     assert result["target"] == wanted
@@ -90,7 +90,7 @@ def test_exact_name_is_case_sensitive(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callers_of", "process", str(root))
+    result = query_graph("callers_of", "process", str(root), strict=True)
 
     assert result["status"] == "ok"
     assert result["target"] == wanted
@@ -128,7 +128,7 @@ def test_two_real_symbols_stay_ambiguous_without_the_fuzzy_noise(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callers_of", "process", str(root))
+    result = query_graph("callers_of", "process", str(root), strict=True)
 
     assert result["status"] == "ambiguous"
     assert result["candidate_count"] == 2
@@ -145,7 +145,7 @@ def test_exact_count_survives_the_candidate_cap(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callers_of", "process", str(root))
+    result = query_graph("callers_of", "process", str(root), strict=True)
 
     assert result["status"] == "ambiguous"
     assert result["candidate_count"] == 25
@@ -168,7 +168,7 @@ def test_test_symbols_can_still_be_asked_about_by_name(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callees_of", "test_load", str(root))
+    result = query_graph("callees_of", "test_load", str(root), resolution="all")
 
     assert result["status"] == "ok"
     assert result["target"] == wanted
@@ -221,7 +221,7 @@ def test_standard_ambiguous_answer_keeps_both_keys(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callers_of", "process", str(root))
+    result = query_graph("callers_of", "process", str(root), strict=True)
 
     assert result["candidates"] == result["disambiguation"]
     assert {"qualified_name", "name", "kind", "file_path", "line_start"} <= set(
@@ -242,7 +242,7 @@ def test_long_checkout_path_candidates_can_still_be_selected(tmp_path, detail):
         store.close()
     assert len(first) > 256
 
-    ambiguous = query_graph("callers_of", "process", str(root), detail_level=detail)
+    ambiguous = query_graph("callers_of", "process", str(root), detail_level=detail, strict=True)
 
     names = [row["qualified_name"] for row in ambiguous["candidates"]]
     assert len(set(names)) == 2
@@ -287,7 +287,7 @@ def test_resolved_callees_come_before_guesses(tmp_path, detail):
     finally:
         store.close()
 
-    result = query_graph("callees_of", caller, str(root), detail_level=detail)
+    result = query_graph("callees_of", caller, str(root), detail_level=detail, resolution="all")
 
     assert result["results"][0]["name"] == "real_callee"
     assert "target_resolution" not in result["results"][0]
@@ -315,7 +315,7 @@ def test_every_callee_is_seen_before_a_repeat(tmp_path):
     finally:
         store.close()
 
-    result = query_graph("callees_of", caller, str(root))
+    result = query_graph("callees_of", caller, str(root), resolution="all")
 
     assert [row["name"] for row in result["results"]] == [
         "real_callee", "len", "real_callee",

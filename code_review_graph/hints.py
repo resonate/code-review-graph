@@ -166,6 +166,42 @@ _WORKFLOW: dict[str, list[dict[str, str]]] = {
     ],
 }
 
+# Mode/shape-specific workflows. ``refactor_tool`` serves three modes; the
+# rename-oriented default must not be offered after dead_code or suggest.
+_SHAPE_WORKFLOW: dict[str, list[dict[str, str]]] = {
+    "refactor_tool:dead_code": [
+        {
+            "tool": "query_graph_tool",
+            "suggestion": "Confirm a candidate has no callers (callers_of) before deleting it",
+        },
+        {
+            "tool": "get_impact_radius_tool",
+            "suggestion": "Check what depends on a candidate before removal",
+        },
+    ],
+    "refactor_tool:suggest": [
+        {
+            "tool": "get_community_tool",
+            "suggestion": "Inspect the community behind a suggestion",
+        },
+        {
+            "tool": "detect_changes_tool",
+            "suggestion": "Check risk of the code a suggestion touches",
+        },
+    ],
+}
+
+
+def _workflow_key(tool_name: str, result: dict[str, Any]) -> str:
+    """Workflow key for a tool, refined by the reply shape where modes differ."""
+    if tool_name == "refactor_tool":
+        if "dead_code" in result:
+            return "refactor_tool:dead_code"
+        if "suggestions" in result:
+            return "refactor_tool:suggest"
+    return tool_name
+
+
 # Maximum items per hints category returned to the caller.
 _MAX_PER_CATEGORY = 3
 
@@ -250,8 +286,8 @@ def generate_hints(
 
         {
             "next_steps": [{"tool": ..., "suggestion": ...}, ...],
-            "related": [...],
-            "warnings": [...],
+            "related": [...],   # omitted when empty
+            "warnings": [...],  # omitted when empty
         }
 
     At most ``_MAX_PER_CATEGORY`` items per list.  Tools already called
@@ -261,7 +297,7 @@ def generate_hints(
     session.record_tool_call(tool_name)
     session.inferred_intent = infer_intent(session)
 
-    next_steps = _build_next_steps(tool_name, session)
+    next_steps = _build_next_steps(_workflow_key(tool_name, result), session)
     warnings = _extract_warnings(result)
     # Build related BEFORE tracking, so that the current result's files
     # are not yet in files_touched and can appear as suggestions.
@@ -270,11 +306,13 @@ def generate_hints(
     # Collect files/nodes from result for session tracking.
     _track_result(result, session)
 
-    return {
-        "next_steps": next_steps[:_MAX_PER_CATEGORY],
-        "related": related[:_MAX_PER_CATEGORY],
-        "warnings": warnings[:_MAX_PER_CATEGORY],
-    }
+    hints: dict[str, Any] = {"next_steps": next_steps[:_MAX_PER_CATEGORY]}
+    # Empty lists are omitted: they cost tokens and carry no information.
+    if related:
+        hints["related"] = related[:_MAX_PER_CATEGORY]
+    if warnings:
+        hints["warnings"] = warnings[:_MAX_PER_CATEGORY]
+    return hints
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +347,7 @@ def _build_next_steps(
 ) -> list[dict[str, str]]:
     """Return next-step suggestions, filtering already-called tools."""
     called = set(session.tools_called)
-    candidates = _WORKFLOW.get(tool_name, [])
+    candidates = _SHAPE_WORKFLOW.get(tool_name) or _WORKFLOW.get(tool_name, [])
     out: list[dict[str, str]] = []
     for c in candidates:
         if c["tool"] not in called:

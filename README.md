@@ -237,14 +237,16 @@ Instead of feeding a whole corpus to the model, the graph returns a slice shaped
   <img src="diagrams/diagram9_language_coverage.png" alt="Language coverage by category: Web, Backend, Systems, Mobile, Scripting, Shells, Domain, Config and Other, plus Jupyter and Databricks notebooks" width="90%" />
 </p>
 
-The parser extracts functions, classes, imports, call sites, inheritance and tests, using Tree-sitter where a grammar exists and targeted fallbacks elsewhere. Supported: Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle) and dbt models, Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte SFCs, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb`, plus Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), and Liquid templates (`.liquid`). Other `.properties` files are not treated as source code.
+The parser extracts functions, classes, imports, call sites, inheritance and tests, using Tree-sitter where a grammar exists and targeted fallbacks elsewhere. Supported: Python, JavaScript/TypeScript/TSX (including `.mjs`, `.cjs`, `.mts` and `.cts`), Go, Rust, Java, C/C++, C#, VB.NET, Ruby, Kotlin (`.kt`, `.kts`), Swift, PHP, Scala, Solidity, Dart, R, Perl, Lua/Luau, Objective-C, shell scripts, Elixir, Zig, PowerShell, Julia, ReScript, GDScript, Nix, Verilog/SystemVerilog, SQL/PL/SQL (Oracle) and dbt models, Terraform/OpenTofu (`.tf`, and Terraform blocks in `.hcl` files; an `.hcl` file with no Terraform blocks keeps only a file node), Ansible YAML (playbooks, roles, tasks), Spring Boot application config (`application.properties`, `application.yml`, `application.yaml` and their `application-<profile>` variants; key names and value types only, never values), value-free generic YAML structure (translation files in folders such as `locales/` become file nodes only), XSLT stylesheets (`.xsl`, `.xslt`), value-free JSON structure (`.json`; translation, test, docs, example and data files keep only a file node, and lock files are skipped), Vue/Svelte SFCs, HTML pages (`.html`, `.htm`; inline scripts, plus `div`, `section` and `article` blocks with an id as `DocSection` nodes), Astro files (parsed with the TypeScript grammar), Jupyter and Databricks notebooks (`.ipynb`, plus Databricks `.py` exports), Perl XS files (`.xs`), Robot Framework files (`.robot`, `.resource`), AWS Step Functions state machines (`.asl.json`, `.asl`; states and transitions, never parameters or values), Liquid templates (`.liquid`), and Ember Handlebars templates (`.hbs`). Other `.properties` files are not treated as source code. Dockerfiles (`Dockerfile`, `Dockerfile.*`, `*.Dockerfile`, `Containerfile`; stages, `FROM` and `COPY --from` images only), GitHub Actions workflows (`uses:` references only) and Terragrunt `.hcl` files (`source`, `include`, `dependency` only) are indexed as references to `external:` targets, never as values.
 
 PHP projects also get repository-bounded Composer PSR-4 resolution, Blade template references,
 and Laravel Route and Eloquent edges when the source shows explicit framework imports, model
 inheritance and receiver evidence. Static Laravel routes in `routes/*.php` emit Endpoint nodes
 and controller HANDLES edges, including literal group prefixes.
 
-Java projects get Spring dependency-injection call resolution, request endpoints and WebFlux routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice-to-target edges, and Temporal workflow and activity edges. Each resolver runs after the parse and needs the injected field, published event or workflow stub to be visible in the repository.
+Java projects get Spring dependency-injection call resolution, request endpoints and WebFlux routes, OpenFeign client requests, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice-to-target edges, and Temporal workflow and activity edges. Each resolver runs after the parse and needs the injected field, published event or workflow stub to be visible in the repository.
+
+Ember.js projects get convention-based resolution: `@service` and `service()` injection in every spelling (including `this.get('x')` calls) is bound to the service file, `store.findRecord('post')` and `belongsTo('post')` to the model, component, helper and modifier invocations in `.hbs` templates to their files, `<app>/...` imports to the files they name, and `router.js` routes to the route, controller and template that handle them. The resolver runs after the parse, reads only the graph, and never stores template text or literal values; see [docs/EMBER.md](docs/EMBER.md).
 
 </details>
 
@@ -418,7 +420,9 @@ Updates, impact analysis, search, visualisation, CI reviews, refactoring and mul
 | **Incremental updates** | Re-parses only files whose hash changed. On a ~3,000-file repo a two-file edit takes ~2.5 s on the hook path ([measured](docs/REPRODUCING.md#incremental-update-latency)). |
 | **Language and notebook support** | See [Language coverage](#language-coverage-and-notebooks) above. |
 | **Framework-aware PHP parsing** | Repository-bounded Composer PSR-4 imports, Blade template references, evidence-gated Laravel Route-to-controller and Eloquent relationship edges |
-| **Framework-aware Java parsing** | Spring dependency-injection call resolution, request endpoints and WebFlux routes, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice edges, Temporal workflow and activity edges, and Spring Boot config keys indexed without their values |
+| **Framework-aware Java parsing** | Spring dependency-injection call resolution, request endpoints and WebFlux routes, OpenFeign client requests, scheduled triggers, application-event publisher-to-listener edges, Spring AOP advice edges, Temporal workflow and activity edges, and Spring Boot config keys indexed without their values |
+| **Framework-aware Ember parsing** | Service and controller injection, Ember Data model names, template-to-component references, `<app>/...` module imports and `router.js` routes bound by the Ember naming convention, with no template text or values stored |
+| **Infrastructure references** | GitHub Actions `uses:`, Dockerfile `FROM` and `COPY --from`, and Terragrunt `source`, `include` and `dependency` become edges to `external:` targets, so "which files use this shared workflow, base image or module" has an answer; no other value in those files is stored, and URL credentials and query strings other than the ref are dropped |
 | **Blast-radius analysis** | Which functions, classes and files are likely affected by a change |
 | **Auto-update hooks** | Editor hooks, git hooks (before each commit, after checkout, merge and rebase) and watch mode update the graph as you work |
 | **Semantic search** | Optional vector embeddings via sentence-transformers, Google Gemini, MiniMax, Voyage AI, or any OpenAI-compatible endpoint |
@@ -597,7 +601,7 @@ See [docs/COMMANDS.md](docs/COMMANDS.md#standalone-daemon-cli-crg-daemon) for th
 </details>
 
 <details>
-<summary><strong>30 MCP tools</strong></summary>
+<summary><strong>33 MCP tools</strong></summary>
 <br>
 
 The assistant uses these once the graph is built. The 25 tools that only read carry `readOnlyHint: true`, so a client can run them without asking; the five that write (`build_or_update_graph_tool`, `run_postprocess_tool`, `embed_graph_tool`, `apply_refactor_tool`, `generate_wiki_tool`) do not.
@@ -623,7 +627,7 @@ The assistant uses these once the graph is built. The 25 tools that only read ca
 | `get_community_tool` | One community |
 | `get_architecture_overview_tool` | Architecture overview from community structure |
 | `detect_changes_tool` | Risk-scored change impact analysis |
-| `get_hub_nodes_tool` | Most-connected nodes |
+| `get_hub_nodes_tool` | Most-connected nodes, ranked by resolved edges (`rank_by`), with `resolved_share` |
 | `get_bridge_nodes_tool` | Chokepoints by betweenness centrality |
 | `get_knowledge_gaps_tool` | Structural weaknesses, untested hotspots and import cycles |
 | `get_surprising_connections_tool` | Unexpected cross-community coupling |
@@ -634,6 +638,11 @@ The assistant uses these once the graph is built. The 25 tools that only read ca
 | `get_wiki_page_tool` | One wiki page |
 | `list_repos_tool` | Registered repositories |
 | `cross_repo_search_tool` | Search registered repositories; `repos` limits the search to a subset |
+| `cross_repo_requests_tool` | Join Spring Feign calls to the endpoints they reach in other registered repositories; Feign service names reach repositories through an optional alias file or the names a repo declares (Spring application name, ECS service, ECR repository; see [docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md)); `origin="awssdk"` joins AWS SDK calls, including names read per profile from Spring configuration (only resource names are stored; see [docs/INFRASTRUCTURE_REFERENCES.md](docs/INFRASTRUCTURE_REFERENCES.md#aws-names-held-in-spring-configuration)) |
+| `pr_blast_radius_tool` | What a pull request's changed files reach, new files included, read from Git and reached through the base graph |
+| `transitions_of_tool` | Every transition of one Step Functions state machine in a single call: from, to, kind (Next, Choice, Default, Catch), Choice condition and line |
+
+The change tools (`detect_changes_tool`, `get_review_context_tool`, `get_impact_radius_tool`, `get_affected_flows_tool`, `pr_blast_radius_tool`) review the last commit when a call names no `pr`, `head`, `base` or `changed_files`, and label it in a `scope` object; see the tool reference in docs/COMMANDS.md.
 
 **MCP prompts** (5 workflow templates):
 `review_changes`, `architecture_map`, `debug_issue`, `onboard_developer`, `pre_merge_check`
@@ -673,6 +682,7 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 |----------|-------------|---------|
 | `CRG_GIT_TIMEOUT` | Timeout in seconds for Git operations (build, update, watch) | `30` |
 | `CRG_DISCOVERY_TIMEOUT` | Timeout in seconds for each Git command that discovers what changed, when a review tool or command was not given an explicit file list. Running out reports an error, never "no changes" | `5`, or `CRG_GIT_TIMEOUT` when you set that explicitly |
+| `CRG_DEFAULT_IGNORE` | Extra ignore patterns applied to every repository, in addition to its own `.code-review-graphignore` (same glob syntax; separated by commas or newlines). For example `src/generated/**,.claude/**`. A `!path` line in a repository's `.code-review-graphignore` spares a path these patterns exclude. Too many (over 200) or too long (over 256 characters) patterns, control characters and `!` entries are an error | - |
 | `CRG_DATA_DIR` | Directory for graph databases and generated artefacts. `install`'s record of the files it wrote stays in `.code-review-graph/` in the repository | - |
 | `CRG_HOME` | Folder for per-user state: the multi-repo registry (`registry.json`), the daemon's `watch.toml`, its pid and state files, and `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | Set to `1` to let the generated git hooks run in linked git worktrees | - |
@@ -689,6 +699,10 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 | `CRG_MAX_TRANSITIVE_FRONTIER` | Maximum callees followed per hop when `tests_for` and `detect-changes` look for tests. The first by name are kept, so one graph always gives one answer | `50` |
 | `CRG_CALLER_TEST_ROUTE_DEPTH` | Hops to walk up incoming `CALLS` when looking for a tested caller of an untested changed symbol. Reported as a note, never as coverage | `2` |
 | `CRG_CALLER_TEST_ROUTE_MAX_CALLERS` | Maximum callers examined while looking for that tested caller | `500` |
+| `CRG_SERVICE_ALIASES_FILE` | Path of a JSON or YAML file mapping Feign service names to registered repositories (`{"alias": "repo", "prefix:billing-api-": "billing-api"}`); see [docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md) | unset |
+| `CRG_CROSS_REPO_BUDGET_SECONDS` | Seconds one `cross_repo_search_tool` or `cross_repo_requests_tool` call may run before it stops starting new repos and lists the rest in `skipped_repos`. `0` means no limit | `300` |
+| `CRG_CROSS_REPO_WORKERS` | How many repos one `cross_repo_search_tool` call searches at once. `1` searches them one after another. Values above 32 are cut to 32 | `4` |
+| `CRG_CROSS_REPO_WARMUP` | `1` starts a background thread on a multi-repo server that makes the unscoped `cross_repo_requests_tool` call for each origin in `CRG_CROSS_REPO_WARMUP_ORIGINS` (comma list; also `search`, off by default, which reads every graph's stamp and warms the `nodes` pages the first registry-wide `cross_repo_search_tool` call scans, and changes no answer) after start and again once the repos' graphs changed, so the first client call is served from the caches. One origin at a time on the shared pool; stops starting origins after `CRG_CROSS_REPO_WARMUP_MAX_SECONDS` (1800); polls every `CRG_CROSS_REPO_WARMUP_INTERVAL_SECONDS` (60). A second flag, `CRG_GIT_WARMUP=1`, runs the two read-only Git commands change discovery uses (`git diff --relative --name-status` against `HEAD~1`, and the untracked-file scan) once in each registered repo after start, so a freshly started task's cold disk cache does not make a client's first `get_impact_radius_tool` or `detect_changes_tool` call on a large repo fail with "git timed out"; it stops starting repos after `CRG_GIT_WARMUP_MAX_SECONDS` (900) and sets `GIT_OPTIONAL_LOCKS=0`, so it writes nothing | off; origins `awssdk,feign,js` |
 | `CRG_TOOL_TIMEOUT` | Timeout in seconds for read-only MCP tools (`0` disables). Does not bound the tools that write: build, postprocess, embed, wiki and apply-refactor | `0` |
 | `CRG_CHURN_WINDOW_DAYS` | Window for `detect-changes --churn` commit counts | `90` |
 | `CRG_CONTEXT_HISTORY` | Set to `1` to keep a local log of each `context_savings` estimate in `.code-review-graph/context-history.jsonl`; read it with `code-review-graph context-history`. Holds token counts, tool names, a timestamp, a detail level and file and depth counts, never file names, paths or source text, and is never sent anywhere | - |
@@ -745,7 +759,7 @@ code-review-graph embed --provider voyage --model voyage-code-3
 
 #### Tool Filtering
 
-CRG exposes 30 MCP tools by default. To limit the server to a subset, use `--tools` or the `CRG_TOOLS` environment variable:
+CRG exposes 33 MCP tools by default. To limit the server to a subset, use `--tools` or the `CRG_TOOLS` environment variable:
 
 ```bash
 # CLI flag

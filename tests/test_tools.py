@@ -713,7 +713,7 @@ class TestQueryGraphCallTargetFallbacks:
         result = query_graph(
             pattern="callees_of",
             target=f"{self.dispatch_file}::dispatcher",
-            repo_root=str(self.root),
+            repo_root=str(self.root), resolution="all",
         )
 
         assert result["status"] == "ok"
@@ -989,7 +989,12 @@ class TestQueryGraphCallTargetFallbacks:
     def test_inheritors_of_caveats_java_package_matches_even_with_an_import(
         self, tmp_path, monkeypatch, with_import,
     ):
-        """Retain both candidates; an imported file does not prove type binding."""
+        """A Java subtype is listed under the base its package or import names.
+
+        The INHERITS target is bound to that class node at build time, so the
+        match is exact and carries no bare-name caveat; a child that imports
+        the other ``JBase`` is not an inheritor of this one.
+        """
         self._build_repo(tmp_path, monkeypatch, {
             "ja/JBase.java": "package ja; public class JBase {}",
             "ja/JSub.java": "package ja; public class JSub extends JBase {}",
@@ -1004,9 +1009,9 @@ class TestQueryGraphCallTargetFallbacks:
                 "inheritors_of", f"{(tmp_path / 'ja' / 'JBase.java').as_posix()}::JBase",
                 str(tmp_path), detail_level=detail_level,
             )
-            assert {item["name"]: item.get("inferred_by") for item in result["results"]} == {
-                "JSub": "bare_name", "Child": "bare_name",
-            }
+            assert {item["name"]: item.get("inferred_by") for item in result["results"]} == (
+                {"JSub": None, "Child": None} if with_import else {"JSub": None}
+            )
 
     @pytest.mark.parametrize("ambiguous", [False, True])
     def test_inheritors_of_streams_bare_matches_and_keeps_counts(
@@ -1992,6 +1997,27 @@ class TestCommunityTools:
             kind="CALLS", source=f"{db_py}::query",
             target=f"{db_py}::connect", file_path=db_py, line=10,
         ))
+        # A third member, so the db cluster is not folded into auth as thin.
+        self.store.upsert_node(NodeInfo(
+            kind="Function", name="close",
+            file_path=db_py,
+            line_start=42, line_end=48, language="python",
+        ))
+        self.store.upsert_edge(EdgeInfo(
+            kind="CALLS", source=f"{db_py}::close",
+            target=f"{db_py}::connect", file_path=db_py, line=44,
+        ))
+        # A class owning all three, like AuthService owns the auth functions.
+        self.store.upsert_node(NodeInfo(
+            kind="Class", name="Pool",
+            file_path=db_py,
+            line_start=3, line_end=49, language="python",
+        ))
+        for member in ("query", "connect", "close"):
+            self.store.upsert_edge(EdgeInfo(
+                kind="CONTAINS", source=f"{db_py}::Pool",
+                target=f"{db_py}::{member}", file_path=db_py,
+            ))
 
         # Cross-cluster edge: login -> query
         self.store.upsert_edge(EdgeInfo(
@@ -2883,6 +2909,7 @@ class TestGraphProvenance:
         result = asyncio.run(underlying(repo_root=str(repo)))
 
         envelope = result.pop("_graph")
+        result.pop("_cost")  # stamped on every offloaded reply (loop 4)
         assert result == expected
         assert envelope["updated_at"] == "2000-01-02T03:04:05"
         assert envelope["built_on_branch"] == "main"

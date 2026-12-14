@@ -8,6 +8,7 @@ Supports impact-radius queries and subgraph extraction.
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import logging
@@ -17,7 +18,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
 
     from .parser import EdgeInfo, NodeInfo
 
+from . import graph_totals
 from .constants import (
     BFS_ENGINE,
     CALLER_TEST_ROUTE_DEPTH,
@@ -54,6 +56,19 @@ from .constants import (
 )
 from .errors import GraphStoreError, is_lock_error
 from .inheritance import InheritanceIndex
+from .java_calls import (
+    CHAIN_BOUND_KEY,
+    CHAIN_RECEIVER_KEY,
+    INHERITED_FIELD_BOUND_KEY,
+    UNDECLARED_RECEIVER_KEY,
+    OverloadChooser,
+    chain_call_updates,
+    drop_wrong_arity_candidates,
+    inherited_field_call_updates,
+    self_call_impossible,
+    static_import_candidates,
+)
+from .java_synthesized import EXPRESSION_RECEIVER_KEY, SYNTHESIZED_KEY
 from .migrations import (
     LATEST_VERSION,
     TARGET_RESOLUTION_EXPR,
@@ -61,6 +76,11 @@ from .migrations import (
     get_schema_version,
     run_migrations,
     target_resolution_expr,
+)
+from .python_resolver import (
+    PYTHON_SCOPED_BINDING_KEY,
+    python_module_attribute_target,
+    python_related_directory_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,7 +141,10 @@ def _ambiguous_collision_extra(extra: dict, base: str, candidates: list[str]) ->
     # The unsuffixed definition first, then a stable order, so a re-store and
     # a settle pass write the same list.
     candidates = sorted(candidates, key=lambda candidate: (candidate != base, candidate))
-    marked = {key: value for key, value in extra.items() if key not in _AMBIGUITY_KEYS}
+    marked = {
+        key: value for key, value in extra.items()
+        if key not in _AMBIGUITY_KEYS and key != OVERLOAD_BY_ARITY_KEY
+    }
     marked.update({
         "ambiguous_targets": candidates[:_COLLISION_CANDIDATE_LIMIT],
         "ambiguous_target_count": len(candidates),
@@ -133,11 +156,20 @@ def _ambiguous_collision_extra(extra: dict, base: str, candidates: list[str]) ->
     return marked
 
 
+def _arity_bound_extra(extra: dict, base: str) -> dict:
+    """*extra* for a call bound to one overload by its argument count."""
+    bound = _bound_collision_extra(extra)
+    bound[_COLLISION_ENDPOINT_KEY] = base
+    bound[OVERLOAD_BY_ARITY_KEY] = True
+    return bound
+
+
 def _bound_collision_extra(extra: dict) -> dict:
     """*extra* once its collision has gone and one definition is left."""
     bound = {
         key: value for key, value in extra.items()
-        if key not in _AMBIGUITY_KEYS and key != _COLLISION_ENDPOINT_KEY
+        if key not in _AMBIGUITY_KEYS
+        and key not in (_COLLISION_ENDPOINT_KEY, OVERLOAD_BY_ARITY_KEY)
     }
     if bound.get("confidence_tier") == _COLLISION_AMBIGUOUS_TIER:
         bound.pop("confidence_tier")
@@ -491,6 +523,9 @@ class FlowAdjacency:
     has_tested_by: set[str]
     nodes_by_qn: dict[str, "GraphNode"]
     nodes_by_id: dict[int, "GraphNode"]
+    #: entry qualified name -> flow name, for entries whose own name does not say
+    #: what they are (a Terraform root module's ``main.tf``).
+    flow_names: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -554,14 +589,26 @@ _SCORE_INFERRED = 0.8
 _SCORE_AMBIGUOUS = 0.4
 _SCORE_UNRESOLVED = 0.2
 
+#: Set on a Java call bound to the one overload that takes as many parameters
+#: as the call passes arguments. The collision identity stays under
+#: ``collision_endpoint`` so every later pass chooses again from the same facts.
+OVERLOAD_BY_ARITY_KEY = "overload_by_arity"
+
 #: Keys a resolver leaves on an edge it bound. Each means the source did not
 #: name this node outright.
 _RESOLVER_BOUND_KEYS = (
     "bare_call_target",
     "bare_tested_by_source",
     "cpp_scoped_target",
+    "ember_resolved",
+    "jooq_resolved",
+    "js_default_resolved",
     INHERITED_ENDPOINT_KEY,
+    CHAIN_BOUND_KEY,
+    INHERITED_FIELD_BOUND_KEY,
+    OVERLOAD_BY_ARITY_KEY,
     "rescript_open_module",
+    "scala_resolved",
     "scoped_resolved",
     "spring_resolved",
     "temporal_resolved",
@@ -570,6 +617,12 @@ _RESOLVER_BOUND_KEYS = (
 #: Receivers that are the calling object itself, so the call means a method of
 #: the caller's class or one it inherits.
 _SELF_RECEIVERS = frozenset({"this", "$this", "self"})
+#: Edge ``extra`` keys the parser writes when a call has a receiver or a
+#: receiver expression. A call with none of them is a plain ``name()`` call.
+_RECEIVER_EVIDENCE_KEYS = (
+    "receiver_binding", "receiver_form", "receiver_type", "receiver_resolution",
+    "receiver_class", "receiver_module", "receiver_constant", "receiver_scope",
+)
 #: Receivers that start the lookup at the caller's parent.
 _SUPER_RECEIVERS = frozenset({"super", "base"})
 #: Languages whose parser records a receiver's declared type, so a receiver
@@ -741,7 +794,10 @@ _IMPACT_AOP_DIRECTION_CASE = (
 )
 
 
-def _impact_candidate_sql(resolution_guard: str) -> str:
+_IMPACT_PIN_INDEXES = ("idx_edges_source_kind", "idx_edges_target_kind")
+
+
+def _impact_candidate_sql(resolution_guard: str, pin_indexes: bool = True) -> str:
     """One hop of the impact relaxation.
 
     *resolution_guard* is either the empty string or a fixed predicate chosen
@@ -762,7 +818,32 @@ def _impact_candidate_sql(resolution_guard: str) -> str:
     on ``kind`` alone and rescanned every IMPORTS_FROM row once per
     directory: 18 seconds of a 19-second kubernetes traversal, against 1.5
     with the plan pinned. ``tests/test_import_scope.py`` asserts the plan.
+
+    The first two branches are pinned the same way when *pin_indexes* is
+    true (the default): joined plainly they scanned the whole edges table on
+    every hop (``SCAN e``). The pin only fixes the join order and index, so
+    the rows are identical. The caller passes false when either index is
+    missing, which drops every ``INDEXED BY`` (the directory branch too, which
+    would otherwise raise "no such index") and gives plain joins.
     """
+    out_join = "JOIN edges e ON e.source_qualified = f.node_qn"
+    dir_join = (
+        "JOIN edges e ON e.target_qualified = d.dir AND e.kind = 'IMPORTS_FROM'"
+    )
+    in_join = "JOIN edges e ON e.target_qualified = f.node_qn"
+    if pin_indexes:
+        out_join = (
+            "CROSS JOIN edges e INDEXED BY idx_edges_source_kind "
+            "ON e.source_qualified = f.node_qn"
+        )
+        in_join = (
+            "CROSS JOIN edges e INDEXED BY idx_edges_target_kind "
+            "ON e.target_qualified = f.node_qn"
+        )
+        dir_join = (
+            "CROSS JOIN edges e INDEXED BY idx_edges_target_kind "
+            "ON e.target_qualified = d.dir AND e.kind = 'IMPORTS_FROM'"
+        )
     return f"""
     INSERT INTO _impact_next (node_qn, score)
     SELECT node_qn, MAX(score)
@@ -770,22 +851,21 @@ def _impact_candidate_sql(resolution_guard: str) -> str:
         SELECT e.target_qualified AS node_qn,
                f.score * COALESCE(p.weight, ?) * ? AS score
         FROM _impact_frontier f
-        JOIN edges e ON e.source_qualified = f.node_qn
+        {out_join}
         LEFT JOIN _impact_policies p ON p.kind = e.kind
         WHERE {_IMPACT_AOP_DIRECTION_CASE} = ?{resolution_guard}
         UNION ALL
         SELECT e.source_qualified AS node_qn,
                f.score * COALESCE(p.weight, ?) * ? AS score
         FROM _impact_frontier f
-        JOIN edges e ON e.target_qualified = f.node_qn
+        {in_join}
         LEFT JOIN _impact_policies p ON p.kind = e.kind
         WHERE {_IMPACT_AOP_DIRECTION_CASE} = ?{resolution_guard}
         UNION ALL
         SELECT e.source_qualified AS node_qn,
                d.score * COALESCE(p.weight, ?) * ? AS score
         FROM _impact_frontier_dirs d
-        CROSS JOIN edges e INDEXED BY idx_edges_target_kind
-          ON e.target_qualified = d.dir AND e.kind = 'IMPORTS_FROM'
+        {dir_join}
         LEFT JOIN _impact_policies p ON p.kind = e.kind
         WHERE COALESCE(p.direction, ?) = ?
     ) candidates
@@ -1002,6 +1082,17 @@ def discard_corrupt_database(db_path: str | Path) -> bool:
         removed = True
     return removed
 
+
+
+def _identity_return_type(language: Optional[str], return_type: Optional[str]) -> Optional[str]:
+    """The return type as it counts towards a definition's ``:S`` identity.
+
+    Java overloads differ by their parameters, never by the return type alone,
+    so the type adds nothing there. Leaving it out keeps the identity of every
+    overloaded Java method what it was before Java return types were stored
+    (round 16), so an identity cited earlier still names the same method.
+    """
+    return None if language == "java" else return_type
 
 class GraphStore:
     """SQLite-backed code knowledge graph."""
@@ -1301,7 +1392,7 @@ class GraphStore:
             node.parent_name,
             node.language,
             node.params,
-            node.return_type,
+            _identity_return_type(node.language, node.return_type),
             node.modifiers,
             node.is_test,
         )
@@ -1315,7 +1406,7 @@ class GraphStore:
             row["parent_name"],
             row["language"] or "",
             row["params"],
-            row["return_type"],
+            _identity_return_type(row["language"], row["return_type"]),
             row["modifiers"],
             bool(row["is_test"]),
         )
@@ -1611,11 +1702,33 @@ class GraphStore:
             return known[base]
 
         updates: list[tuple[str, str, str, float, str, str | None, int]] = []
+        inheritance_cache: list[InheritanceIndex] = []
+
+        def inheritance() -> InheritanceIndex:
+            if not inheritance_cache:
+                import_targets, _, raw_imports = self._import_evidence()
+                inheritance_cache.append(
+                    InheritanceIndex(conn, import_targets, raw_imports),
+                )
+            return inheritance_cache[0]
+
+        chooser = OverloadChooser(conn, inheritance)
 
         def settle(row: sqlite3.Row, column: str, extra: dict, base: str) -> None:
             candidates = current(base)
             endpoint = row[column]
-            if len(candidates) > 1:
+            chosen = (
+                chooser.choose(extra, candidates)
+                if len(candidates) > 1
+                and row["kind"] == "CALLS"
+                and column == "target_qualified"
+                else None
+            )
+            if chosen is not None:
+                new_endpoint = chosen
+                new_extra = _arity_bound_extra(extra, base)
+                score, tier, resolution = _SCORE_INFERRED, TIER_INFERRED, "direct"
+            elif len(candidates) > 1:
                 new_endpoint = _plain_collision_name(base)
                 new_extra = _ambiguous_collision_extra(extra, base, candidates)
                 score, tier, resolution = (
@@ -1651,6 +1764,9 @@ class GraphStore:
             extra = _load_collision_extra(row["extra"])
             base = extra.get(_COLLISION_ENDPOINT_KEY)
             column = next((c for k, c, _ in endpoints if k == row["kind"]), None)
+            if "ember_raw" in extra and extra.get("ember_resolved") is True:
+                # ``ember_resolver`` chose the member by its kind (see below).
+                continue
             if isinstance(base, str) and column is not None:
                 handled.add(row["id"])
                 settle(row, column, extra, base)
@@ -1662,8 +1778,23 @@ class GraphStore:
                     f"FROM edges WHERE kind = ? AND {column} = ? AND {other} != ?",
                     (kind, base, base),
                 ).fetchall():
-                    if row["id"] not in handled:
-                        settle(row, column, _load_collision_extra(row["extra"]), base)
+                    if row["id"] in handled:
+                        continue
+                    collision_extra = _load_collision_extra(row["extra"])
+                    if "scala_resolved" in collision_extra:
+                        # ``scala_resolver`` bound this call from declarations
+                        # and scopes: a ``new Foo`` reaches the class, never its
+                        # companion object.
+                        continue
+                    if (
+                        "ember_raw" in collision_extra
+                        and collision_extra.get("ember_resolved") is True
+                    ):
+                        # ``ember_resolver`` bound this call from the file's own
+                        # evidence: ``this.x()`` runs the method ``x``, never the
+                        # action of the same name, and ``this.send('x')`` the action.
+                        continue
+                    settle(row, column, collision_extra, base)
 
         if not updates:
             return 0
@@ -1687,6 +1818,7 @@ class GraphStore:
     def remove_file_data(self, file_path: str) -> None:
         """Remove all nodes and edges associated with a file."""
         file_path = normalize_file_path(file_path)
+        graph_totals.drop(self._conn)
         self._conn.execute("DELETE FROM nodes WHERE file_path = ?", (file_path,))
         self._conn.execute("DELETE FROM edges WHERE file_path = ?", (file_path,))
         self._invalidate_cache()
@@ -1728,6 +1860,7 @@ class GraphStore:
                         "(SELECT qualified_name FROM nodes WHERE file_path = ?)",
                         (file_path,),
                     )
+                graph_totals.drop(self._conn)
                 self._conn.execute(
                     "DELETE FROM edges WHERE file_path = ? OR source_qualified IN "
                     "(SELECT qualified_name FROM nodes WHERE file_path = ?) OR "
@@ -1854,6 +1987,7 @@ class GraphStore:
                 )
                 for row in stored
             )
+            graph_totals.drop(self._conn)
             self._conn.execute("DELETE FROM edges WHERE file_path = ?", (normalized,))
             self._insert_edges(
                 self._aligned_edges(normalized, edges, collisions), time.time(),
@@ -1901,6 +2035,7 @@ class GraphStore:
         # Same-file definitions that share a base qualified name keep their
         # own rows (#585). Plan identities before the old rows are deleted.
         identities = self._plan_file_identities(normalized, nodes)
+        graph_totals.drop(self._conn)
         self._conn.execute("DELETE FROM nodes WHERE file_path = ?", (normalized,))
         self._conn.execute("DELETE FROM edges WHERE file_path = ?", (normalized,))
 
@@ -2071,11 +2206,17 @@ class GraphStore:
             ]
             if len(starting_targets) == 1:
                 target = starting_targets[0]
-        elif edge.source == edge.target and any(
-            source == qualified for _, _, qualified in target_candidates
+        elif (
+            edge.source == edge.target
+            and not edge.file_path.endswith(".java")
+            and any(source == qualified for _, _, qualified in target_candidates)
         ):
             # A recursive call inside a collided definition resolves to that
-            # definition, the one whose lines hold the call.
+            # definition, the one whose lines hold the call. Not in Java: the
+            # collided definitions there are overloads, and ``get(id)`` calling
+            # ``get(id, false)`` reads the same as recursion at parse time. Such
+            # a call falls through to the ambiguous branch below, and the settle
+            # pass picks the overload by argument count (round 14).
             target = source
         elif target_candidates and edge.kind in _COLLISION_CALL_KINDS:
             # Nothing at the call says which definition it means, and the
@@ -2110,6 +2251,29 @@ class GraphStore:
     def get_metadata(self, key: str) -> Optional[str]:
         row = self._conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
         return row["value"] if row else None
+
+    def stored_counts(self) -> dict[str, Any] | None:
+        """Totals the last write pass stored, when they describe this file as it is now.
+
+        ``None`` (missing, stale or unreadable) means: count the rows. See ``graph_totals``.
+        """
+        return graph_totals.read(self._conn)
+
+    def drop_stored_counts(self) -> None:
+        """Forget the stored totals (a write pass is about to change the graph)."""
+        graph_totals.drop(self._conn)
+        self._conn.commit()
+
+    def record_graph_counts(self) -> bool:
+        """Count the graph once and store the totals with the state they describe.
+
+        Called when a build, an update or a ``forget`` ends. Returns ``False`` when the
+        connection holds an open transaction or the graph changed while counting; readers
+        then simply count for themselves.
+        """
+        if self._conn.in_transaction:
+            return False
+        return graph_totals.write(self._conn)
 
     def get_repo_root(self) -> Optional[str]:
         """Absolute root of the repository this graph describes, if known.
@@ -2320,6 +2484,7 @@ class GraphStore:
         max_frontier: int | None = None,
         *,
         include_helper_routes: bool = True,
+        include_callee_routes: bool = True,
     ) -> list[dict]:
         """Find tests covering a node, including indirect (transitive) coverage.
 
@@ -2335,7 +2500,15 @@ class GraphStore:
            is a pointer to a test, not a record of coverage, so risk scoring
            must not count it.
 
-        Returns a list of dicts with node fields plus ``indirect: bool``.
+        Returns a list of dicts with node fields plus ``indirect: bool``, direct
+        tests first, then indirect ones by path length. An indirect row also
+        carries ``hops`` (CALLS hops on the route) and ``route``: ``"helper"``
+        (a test reaches the symbol through test helpers) or ``"callee"`` (the
+        test covers something the symbol calls, found by step 2; ``via`` names
+        that callee). A callee test shows the symbol runs code that is tested,
+        not that the symbol is: pass ``include_callee_routes=False`` for the
+        tests that do cover it. Only resolved edges are followed on either
+        route; a bare name no node answers to is never walked.
 
         ``max_frontier`` caps the CALLS fan-out per BFS hop to prevent O(N*M)
         query explosion on hub functions in large graphs. Defaults to
@@ -2376,7 +2549,7 @@ class GraphStore:
         target_file = row["file_path"] if row else ""
         target_parent = row["parent_name"] if row else None
 
-        def _node_dict(qn: str, indirect: bool) -> dict | None:
+        def _node_dict(qn: str, indirect: bool, **extra: Any) -> dict | None:
             row = conn.execute(
                 "SELECT * FROM nodes WHERE qualified_name = ?", (qn,)
             ).fetchone()
@@ -2388,6 +2561,7 @@ class GraphStore:
                 "file_path": row["file_path"],
                 "kind": row["kind"],
                 "indirect": indirect,
+                **extra,
             }
 
         # Direct TESTED_BY (source=production, target=test). See: #515
@@ -2490,7 +2664,7 @@ class GraphStore:
         # string hash seed, so cutting it unsorted kept different callees in
         # every new process. Callees with a node go first, since the rest are skipped.
         frontier = sorted(set(input_qns))
-        for _ in range(max_depth):
+        for hop in range(1, max_depth + 1 if include_callee_routes else 1):
             next_frontier: set[str] = set()
             for qn in frontier:
                 for row in conn.execute(
@@ -2522,7 +2696,9 @@ class GraphStore:
                     tgt = row["target_qualified"]
                     if tgt not in seen:
                         seen.add(tgt)
-                        d = _node_dict(tgt, indirect=True)
+                        d = _node_dict(
+                            tgt, indirect=True, hops=hop, route="callee", via=callee,
+                        )
                         if d:
                             results.append(d)
 
@@ -2533,10 +2709,17 @@ class GraphStore:
                 for test in route["tests"]:
                     if test not in seen:
                         seen.add(test)
-                        d = _node_dict(test, indirect=True)
+                        d = _node_dict(
+                            test, indirect=True, hops=route["depth"], route="helper",
+                        )
                         if d:
                             results.append(d)
 
+        # Direct first, then helper routes, then callee tests, each by path
+        # length. The sort is stable, so the order within a rank is unchanged.
+        results.sort(key=lambda r: (
+            r["indirect"], r.get("route") == "callee", r.get("hops", 0),
+        ))
         return results
 
     def get_ambiguous_call_tests(self, qualified_name: str) -> list[str]:
@@ -2685,11 +2868,14 @@ class GraphStore:
             for start in range(0, len(keys), 450):
                 batch = keys[start:start + 450]
                 placeholders = ",".join("?" for _ in batch)
+                # ``+e.kind`` keeps the planner on idx_edges_target_kind: without
+                # ANALYZE statistics it scans every CALLS edge through the composite
+                # index instead, once per batch.
                 rows = self._conn.execute(  # nosec B608
                     "SELECT e.source_qualified, e.target_qualified, e.extra, "
                     "n.kind, n.file_path, n.is_test FROM edges e "
                     "JOIN nodes n ON n.qualified_name = e.source_qualified "
-                    f"WHERE e.kind = 'CALLS' AND e.target_qualified IN ({placeholders}) "
+                    f"WHERE +e.kind = 'CALLS' AND e.target_qualified IN ({placeholders}) "
                     "ORDER BY e.source_qualified, e.target_qualified", batch,
                 ).fetchall()
                 for row in rows:
@@ -3053,6 +3239,35 @@ class GraphStore:
         """
         receiver = edge_extra.get("receiver")
         owner: Optional[str]
+        if caller_language == "java" and receiver == "super":
+            # ``super.run()`` runs an ancestor's method, never the calling
+            # class's own, so a same-named method in this file is no answer. The
+            # nearest ancestor that declares it, or nothing: a parent outside
+            # the graph may hold it. In an anonymous class ``super`` is the
+            # anonymous class's parent, which the graph has no node for.
+            if not caller_class or edge_extra.get("super_scope") == "anonymous":
+                return [], None
+            inherited = inheritance.inherited_method(caller_class, bare_name)
+            if inherited is None:
+                return [], None
+            return [inherited], caller_class
+        if (
+            caller_language == "java"
+            and caller_class
+            and receiver is None
+            and not any(key in edge_extra for key in _RECEIVER_EVIDENCE_KEYS)
+            and bare_name[:1].islower()
+        ):
+            # A plain ``ping()``: the calling class, or a class it extends,
+            # declares it. ``this.ping()`` is read the same way.
+            scope = inheritance.scope_methods(caller_class, bare_name)
+            if not scope:
+                imported = static_import_candidates(
+                    edge_extra, bare_name, caller_class, inheritance,
+                )
+                return (imported, None) if imported else None
+            declared_in = scope[0].rpartition(".")[0]
+            return scope, (None if declared_in == caller_class else declared_in)
         if edge_extra.get("receiver_resolution") == "typed_receiver_unresolved":
             receiver_type = edge_extra.get("receiver_type")
             owner = (
@@ -3131,11 +3346,16 @@ class GraphStore:
         call itself.
         """
         receiver = edge_extra.get("receiver")
+        # ``new Gson().fromJson(...)`` has no receiver name, only the marker
+        # that the receiver is an expression (round 14).
+        other_object = (
+            isinstance(receiver, str)
+            and receiver not in _SELF_RECEIVERS
+            and receiver not in _SUPER_RECEIVERS
+        ) or (not receiver and edge_extra.get("receiver_form") == "expression")
         if (
             not caller_class
-            or not isinstance(receiver, str)
-            or receiver in _SELF_RECEIVERS
-            or receiver in _SUPER_RECEIVERS
+            or not other_object
             or caller_language not in _TYPED_RECEIVER_LANGUAGES
             or "receiver_binding" in edge_extra
             or "receiver_type" in edge_extra
@@ -3152,6 +3372,10 @@ class GraphStore:
         parent_name: str | None,
     ) -> bool:
         """Row-level form of :meth:`receiver_evidence_admits`."""
+        if edge_extra.get("super_scope"):
+            # An unresolved ``super.run()`` names no class in the graph, so the
+            # method name alone attributes it to every ``run``.
+            return False
         if "receiver_binding" not in edge_extra:
             owner = _claimed_owner(edge_extra)
             if (
@@ -3194,6 +3418,10 @@ class GraphStore:
         ``foo(...)`` call with no receiver to consult. That is the case the
         fallback exists for, and it is admitted unchanged.
         """
+        if (node.extra or {}).get(SYNTHESIZED_KEY):
+            # No bare-name guess reaches a compiler-written member (see
+            # ``_resolve_bare_endpoints``).
+            return False
         return cls._receiver_evidence_admits_candidate(
             edge_extra, node.qualified_name, node.file_path, node.parent_name,
         )
@@ -3213,7 +3441,67 @@ class GraphStore:
         # context. Fill it fresh here so a write that bypassed the store's
         # invalidation (a resolver using the raw connection) is never missed.
         self._drop_bare_endpoint_context()
-        return self._resolve_bare_endpoints("CALLS", "target_qualified")
+        resolved = self._resolve_bare_endpoints("CALLS", "target_qualified")
+        # An inherited field's call first: a chain may start on its result.
+        return (
+            resolved
+            + self._resolve_java_inherited_field_calls()
+            + self._resolve_java_call_chains()
+        )
+
+    def _resolve_java_inherited_field_calls(self) -> int:
+        """Bind Java calls on a field a superclass declares (see ``java_calls``)."""
+        conn = self._conn
+        if not conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM edges WHERE kind = 'CALLS' AND extra LIKE ?)",
+            (f'%"{UNDECLARED_RECEIVER_KEY}"%',),
+        ).fetchone()[0]:
+            return 0
+        import_targets, _, raw_imports = self._import_evidence()
+        updates = inherited_field_call_updates(
+            conn, InheritanceIndex(conn, import_targets, raw_imports),
+        )
+        if not updates:
+            return 0
+        self._begin_immediate()
+        try:
+            for start in range(0, len(updates), _UPDATE_BATCH):
+                conn.executemany(
+                    "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?",
+                    updates[start:start + _UPDATE_BATCH],
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return len(updates)
+
+    def _resolve_java_call_chains(self) -> int:
+        """Bind Java calls made on another call's result (see ``java_calls``)."""
+        conn = self._conn
+        if not conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM edges WHERE kind = 'CALLS' AND extra LIKE ?)",
+            (f'%"{CHAIN_RECEIVER_KEY}"%',),
+        ).fetchone()[0]:
+            return 0
+        import_targets, _, raw_imports = self._import_evidence()
+        updates = chain_call_updates(
+            conn, InheritanceIndex(conn, import_targets, raw_imports),
+        )
+        if not updates:
+            return 0
+        self._begin_immediate()
+        try:
+            for start in range(0, len(updates), _UPDATE_BATCH):
+                conn.executemany(
+                    "UPDATE edges SET target_qualified = ?, extra = ? WHERE id = ?",
+                    updates[start:start + _UPDATE_BATCH],
+                )
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        return len(updates)
 
     # -- Target-resolution certainty --------------------------------------
 
@@ -3309,7 +3597,13 @@ class GraphStore:
                 claimed = extra.get(CLAIMED_ENDPOINT_KEY)
                 if isinstance(managed, str):
                     written = managed
-                elif any(key in extra for key in _RESOLVER_BOUND_KEYS) or (
+                elif any(
+                    key in extra for key in _RESOLVER_BOUND_KEYS
+                    # The Spring pass names the injected type before the settle
+                    # pass finds that type lacks the method; the claim it leaves
+                    # is the class the declaration was read from.
+                    if not (key == "spring_resolved" and isinstance(claimed, str))
+                ) or (
                     "ambiguous_targets" in extra or "unresolved_targets" in extra
                 ):
                     # Another resolver owns this endpoint.
@@ -3530,6 +3824,49 @@ class GraphStore:
             ):
                 if resolution in split:
                     split[resolution] += count
+        return split
+
+    # Names Python itself provides. A bare call to one of these, with no node of
+    # the same name anywhere in the graph, cannot be a call into the repository.
+    _PYTHON_BUILTIN_NAMES = tuple(sorted(
+        name for name in dir(builtins) if not name.startswith("_")
+    ))
+
+    def count_calls_by_classification(self) -> dict[str, int]:
+        """``count_edges_by_resolution`` with the unresolved CALLS split in two.
+
+        ``external`` are Python call sites whose own extra proves the target
+        can never be a repository node: a builtin function or exception named
+        with no receiver, a method on a receiver the parser bound to a builtin
+        container, string, number or file, or a method on a receiver bound to
+        an imported name that no repository class carries. They stay stored as
+        ``unresolved``; only this read-time count separates them, so no other
+        reader of ``target_resolution`` changes. ``unresolved`` here is what
+        is left, and the three counts add up to every CALLS edge.
+        """
+        split = self.count_edges_by_resolution("CALLS")
+        marks = ",".join("?" for _ in self._PYTHON_BUILTIN_NAMES)
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM edges e "  # noqa: S608
+            f"WHERE e.kind = 'CALLS' AND COALESCE(e.target_resolution, "
+            f"{target_resolution_expr('e')}) = 'unresolved' "
+            "AND e.file_path LIKE '%.py' AND ("
+            " json_extract(e.extra, '$.receiver_binding') = 'builtin'"
+            " OR (json_extract(e.extra, '$.receiver_binding') = 'class'"
+            "  AND json_extract(e.extra, '$.receiver_class_file') IS NULL"
+            "  AND json_extract(e.extra, '$.receiver_class') IS NOT NULL"
+            "  AND NOT EXISTS (SELECT 1 FROM nodes c "
+            "   WHERE c.name = json_extract(e.extra, '$.receiver_class')))"
+            " OR (json_extract(e.extra, '$.receiver') IS NULL"
+            "  AND json_extract(e.extra, '$.receiver_form') IS NULL"
+            f"  AND e.target_qualified IN ({marks})"
+            "  AND NOT EXISTS (SELECT 1 FROM nodes b"
+            "   WHERE b.name = e.target_qualified)))",
+            self._PYTHON_BUILTIN_NAMES,
+        ).fetchone()
+        external = row[0] if row else 0
+        split["unresolved"] -= external
+        split["external"] = external
         return split
 
     def resolve_cpp_scoped_call_targets(self) -> int:
@@ -3937,9 +4274,13 @@ class GraphStore:
         ruby_nodes: set[str] = set()
         # function -> its language, to read what a receiver-less call means
         language_lookup: dict[str, str] = {}
+        # An Ember action (a member of ``actions: {…}``) is run by ``send`` or a
+        # template, never by its bare name: ``list.sort()`` is not the ``sort``
+        # action. ``ember_resolver`` binds the ``send`` sites (round 16).
         for row in conn.execute(
             "SELECT name, qualified_name, file_path, parent_name, kind, language "
-            "FROM nodes WHERE kind IN ('Function', 'Test', 'Class')"
+            "FROM nodes WHERE kind IN ('Function', 'Test', 'Class') "
+            "AND (extra IS NULL OR extra NOT LIKE '%\"ember_member\": \"action\"%')"
         ).fetchall():
             node_lookup.setdefault(row["name"], []).append(
                 (row["qualified_name"], row["file_path"]),
@@ -4022,11 +4363,35 @@ class GraphStore:
         # into memory (millions of rows on large graphs, issue #721).
         bare_edges = conn.execute(select_sql, (kind,))
         inheritance = InheritanceIndex(conn, import_targets, raw_imports)
+        overloads = OverloadChooser(conn, lambda: inheritance)
+        synthesized = {
+            row[0] for row in conn.execute(
+                "SELECT qualified_name FROM nodes WHERE extra LIKE ?",
+                (f'%"{SYNTHESIZED_KEY}"%',),
+            )
+        }
         # The function making the call: the edge's source for CALLS, and its
         # target for TESTED_BY, whose source is the callee.
         caller_column = (
             "source_qualified" if endpoint == "target_qualified" else "target_qualified"
         )
+
+        # Python member calls with no usable receiver evidence (round 16), and
+        # the TESTED_BY mirror of such a call made by a test (round 17): the
+        # same call, read from its other end, so the same rules name its callee.
+        python_scoped = (kind, endpoint) in (
+            ("CALLS", "target_qualified"), ("TESTED_BY", "source_qualified"),
+        )
+        repo_root = self.get_repo_root() if python_scoped else None
+        test_file_cache: dict[str, bool] = {}
+
+        def is_python_test(path: str) -> bool:
+            from .parser import is_test_file
+
+            known = test_file_cache.get(path)
+            if known is None:
+                known = test_file_cache[path] = is_test_file(path, repo_root)
+            return known
 
         resolved = 0
         # Collect every mutation, then apply them in one transaction at the
@@ -4043,6 +4408,7 @@ class GraphStore:
                     continue
                 edge_extra = {}
                 receiver_constant = False
+                named_candidates = []
             else:
                 try:
                     edge_extra = json.loads(raw_extra)
@@ -4072,6 +4438,7 @@ class GraphStore:
                     candidates = [
                         candidate for candidate in candidates if candidate[0] in ruby_nodes
                     ]
+                named_candidates = candidates
                 if "receiver_binding" in edge_extra:
                     candidates = self._receiver_backed_candidates(
                         candidates, edge_extra, parent_lookup,
@@ -4079,6 +4446,31 @@ class GraphStore:
 
             context_file = edge["file_path"]
             caller = edge[caller_column]
+            scoped_target: Optional[str] = None
+            scoped_rule = ""
+            if (
+                python_scoped
+                and not candidates
+                and named_candidates
+                and context_file.endswith(".py")
+            ):
+                # The file does not say what the receiver is, or says it is a
+                # symbol no class answers to (round 16).
+                scoped_target = python_module_attribute_target(
+                    bare_name, edge_extra, context_file, named_candidates,
+                    parent_lookup, language_lookup,
+                    import_targets.get(context_file, set()),
+                    raw_imports.get(context_file, {}),
+                )
+                scoped_rule = "module_attribute"
+                if scoped_target is None:
+                    scoped_target = python_related_directory_target(
+                        bare_name, edge_extra, context_file, caller,
+                        named_candidates, parent_lookup, language_lookup,
+                        import_targets.get(context_file, set()),
+                        repo_root, is_python_test,
+                    )
+                    scoped_rule = "related_directory"
             caller_language = language_lookup.get(caller, "")
             caller_class = caller.rpartition(".")[0] if parent_lookup.get(caller) else ""
             if not inheritance.is_class(caller_class):
@@ -4091,11 +4483,23 @@ class GraphStore:
                 # The receiver names a class, so only that class or the
                 # ancestor it inherits the method from can answer the call.
                 supported, inherited_through = class_backed
+                if synthesized and edge_extra.get(EXPRESSION_RECEIVER_KEY):
+                    # ``rows.get(0).name()`` inside a record with a ``name``
+                    # component is a call on another object.
+                    supported = [
+                        qualified for qualified in supported
+                        if qualified not in synthesized
+                    ]
                 candidates = [(qualified, "") for qualified in supported]
                 ambiguity_supported: list[str] = []
             else:
                 inherited_through = None
-                imported_files = import_targets.get(context_file, set())
+                # Scala imports name types, not call targets: a call is only
+                # bound by ``scala_resolver``, which reads scopes and receivers.
+                imported_files = (
+                    set() if caller_language == "scala"
+                    else import_targets.get(context_file, set())
+                )
                 # A module receiver names its file outright; when that module
                 # only re-exports the name, the parser stamps the defining
                 # file, which the call site never imports itself.
@@ -4129,6 +4533,14 @@ class GraphStore:
                     # candidate to it.
                     or receiver_constant
                 ]
+                if synthesized:
+                    # A compiler-written member (a Lombok accessor, an enum's
+                    # ``valueOf``) shares its name with library methods far too
+                    # often: only a receiver that names its class reaches it.
+                    supported = [
+                        qualified for qualified in supported
+                        if qualified not in synthesized
+                    ]
                 if self._receiver_is_untyped(edge_extra, caller_language):
                     # ``v.map(...)`` calls ``map`` on whatever ``v`` is, and
                     # nothing says what that is. Sharing a file, or an
@@ -4153,6 +4565,37 @@ class GraphStore:
                     for qualified, candidate_file in candidates
                     if candidate_file in ambiguous_files
                 ]
+                if scoped_target is not None:
+                    supported = [scoped_target]
+            if (
+                kind == "CALLS"
+                and endpoint == "target_qualified"
+                and caller_language == "java"
+                and supported == [caller]
+                and self_call_impossible(conn, caller, edge_extra)
+            ):
+                # The call passes a different number of arguments than the
+                # caller takes (an inherited overload), or is a method
+                # reference: not a recursive call (round 14).
+                supported = []
+            if (
+                supported
+                and kind == "CALLS"
+                and endpoint == "target_qualified"
+                and caller_language == "java"
+            ):
+                # Every candidate takes a different number of arguments, so none
+                # is applicable: the call reaches an overload held elsewhere
+                # (round 15). Mixed candidates are left to the overload chooser,
+                # which also checks for an inherited overload of the same arity.
+                if not drop_wrong_arity_candidates(conn, supported, edge_extra):
+                    supported = []
+            by_arity = False
+            if len(supported) > 1 and kind == "CALLS" and endpoint == "target_qualified":
+                chosen_overload = overloads.choose(edge_extra, supported)
+                if chosen_overload is not None:
+                    supported = [chosen_overload]
+                    by_arity = True
             managed = raw_key in edge_extra
             if (
                 len(supported) != 1
@@ -4163,6 +4606,14 @@ class GraphStore:
                 continue
             desired_extra = dict(edge_extra)
             desired_extra[raw_key] = bare_name
+            if by_arity:
+                desired_extra[OVERLOAD_BY_ARITY_KEY] = True
+            else:
+                desired_extra.pop(OVERLOAD_BY_ARITY_KEY, None)
+            if scoped_target is not None and supported == [scoped_target]:
+                desired_extra[PYTHON_SCOPED_BINDING_KEY] = scoped_rule
+            else:
+                desired_extra.pop(PYTHON_SCOPED_BINDING_KEY, None)
             if inherited_through and len(supported) == 1:
                 desired_extra[INHERITED_THROUGH_KEY] = inherited_through
             else:
@@ -4259,6 +4710,13 @@ class GraphStore:
                 endpoint_label,
             )
         return resolved
+
+    def code_line_total(self) -> int:
+        """Lines in every file the graph holds (the sum of the File nodes' last lines)."""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(line_end), 0) FROM nodes WHERE kind = 'File'"
+        ).fetchone()
+        return int(row[0] or 0)
 
     def get_all_files(self) -> list[str]:
         # A partially failed file update can leave Function/Class nodes or
@@ -4769,7 +5227,17 @@ class GraphStore:
             "SELECT qn, 1.0 FROM _impact_seeds"
         )
 
-        candidate_sql = _impact_candidate_sql(resolution_guard)
+        present = {
+            row[0]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND name IN (?, ?)",
+                _IMPACT_PIN_INDEXES,
+            )
+        }
+        candidate_sql = _impact_candidate_sql(
+            resolution_guard, pin_indexes=present == set(_IMPACT_PIN_INDEXES)
+        )
         candidate_params = (
             IMPACT_DEFAULT_EDGE_WEIGHT,
             IMPACT_DEPTH_DECAY,
@@ -5053,37 +5521,22 @@ class GraphStore:
             return self._get_stats_locked()
 
     def _get_stats_locked(self) -> GraphStats:
-        total_nodes = self._conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-        total_edges = self._conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0]
+        stored = self.stored_counts()
+        if stored is not None:
+            counted = stored
+        else:
+            counted = graph_totals.count_rows(self._conn)
+        total_nodes = counted["nodes"]
+        total_edges = counted["edges"]
+        nodes_by_kind = dict(counted["nodes_by_kind"])
+        edges_by_kind = dict(counted["edges_by_kind"])
+        languages = list(counted["languages"])
+        files_count = counted["files"]
 
-        nodes_by_kind: dict[str, int] = {}
-        for row in self._conn.execute(
-            "SELECT CASE WHEN extra LIKE '%\"verilog_kind\"%' THEN 'Signal' "
-            "ELSE kind END AS display_kind, COUNT(*) AS cnt FROM nodes "
-            "GROUP BY CASE WHEN extra LIKE '%\"verilog_kind\"%' "
-            "THEN 'Signal' ELSE kind END"
-        ):
-            nodes_by_kind[row["display_kind"]] = row["cnt"]
-
-        edges_by_kind: dict[str, int] = {}
-        for row in self._conn.execute("SELECT kind, COUNT(*) as cnt FROM edges GROUP BY kind"):
-            edges_by_kind[row["kind"]] = row["cnt"]
-
-        # Derive languages from the live File inventory, not from every node
-        # row: virtual or leftover rows without a backing File node (e.g. the
-        # synthetic Spring Event nodes) must not keep a language alive in
-        # `status` after its last real file left the graph (issue #474).
-        languages = [
-            r["language"] for r in self._conn.execute(
-                "SELECT DISTINCT language FROM nodes WHERE kind = 'File' "
-                "AND language IS NOT NULL AND language != '' ORDER BY language"
-            )
-        ]
-
-        files_count = self._conn.execute(
-            "SELECT COUNT(*) FROM nodes WHERE kind = 'File'"
-        ).fetchone()[0]
-
+        # Languages come from the live File inventory, not from every node row: virtual or
+        # leftover rows without a backing File node (e.g. the synthetic Spring Event nodes)
+        # must not keep a language alive in `status` after its last real file left the graph
+        # (issue #474). ``graph_totals.count_rows`` holds that query.
         last_updated = self.get_metadata("last_updated")
 
         return GraphStats(
@@ -5147,6 +5600,7 @@ class GraphStore:
         kind: str | None = None,
         file_path_pattern: str | None = None,
         limit: int = 50,
+        offset: int = 0,
     ) -> list[GraphNode]:
         """Find nodes within a line-count range, ordered largest first.
 
@@ -5156,17 +5610,19 @@ class GraphStore:
             kind: Filter by node kind (Function, Class, File, etc.).
             file_path_pattern: SQL LIKE pattern to filter by file path.
             limit: Maximum results to return.
+            offset: Rows to skip, for paging.
 
         Returns:
-            List of GraphNode objects, ordered by line count descending.
+            List of GraphNode objects, ordered by line count descending, equal
+            sizes by id, so a page boundary never splits or repeats a tie.
         """
         where, params = self._nodes_by_size_filter(
             min_lines, max_lines, kind, file_path_pattern,
         )
-        params.append(limit)
+        params.extend((limit, offset))
         rows = self._conn.execute(
             f"SELECT * FROM nodes WHERE {where} "  # nosec B608
-            "ORDER BY (line_end - line_start + 1) DESC LIMIT ?",
+            "ORDER BY (line_end - line_start + 1) DESC, id LIMIT ? OFFSET ?",
             params,
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
@@ -5295,7 +5751,7 @@ class GraphStore:
     def get_nodes_without_signature(self) -> list[sqlite3.Row]:
         """Return raw rows for nodes that have no signature yet."""
         return self._conn.execute(
-            "SELECT id, name, kind, params, return_type "
+            "SELECT id, name, kind, params, return_type, language "
             "FROM nodes WHERE signature IS NULL"
         ).fetchall()
 
@@ -5467,7 +5923,7 @@ class GraphStore:
         """Return qualified names of nodes in a community."""
         rows = self._conn.execute(
             "SELECT qualified_name FROM nodes "
-            "WHERE community_id = ?",
+            "WHERE community_id = ? ORDER BY id",
             (community_id,),
         ).fetchall()
         return [r["qualified_name"] for r in rows]
@@ -5477,7 +5933,7 @@ class GraphStore:
     ) -> list[GraphNode]:
         """Return all nodes belonging to a community."""
         rows = self._conn.execute(
-            "SELECT * FROM nodes WHERE community_id = ?",
+            "SELECT * FROM nodes WHERE community_id = ? ORDER BY id",
             (community_id,),
         ).fetchall()
         return [self._row_to_node(r) for r in rows]
@@ -5892,6 +6348,14 @@ def node_to_dict(n: GraphNode) -> dict:
         "parent_name": _sanitize_name(n.parent_name) if n.parent_name else n.parent_name,
         "is_test": n.is_test,
     }
+    if n.language == "asl" and isinstance(n.extra.get("display_name"), str):
+        # A state name repeats across machines; this names the machine it is in.
+        result["display_name"] = _sanitize_name(n.extra["display_name"])
+    hcl_type = n.extra.get("hcl_type") if n.language == "hcl" else None
+    if isinstance(hcl_type, str):
+        # Terraform block type (resource, data, module, variable, output, local, provider);
+        # the node kind stays Class or Function so the schema does not change.
+        result["hcl_type"] = _sanitize_name(hcl_type)
     if n.kind in ("YamlPath", "JsonPath"):
         yaml_metadata: dict[str, Any] = {}
         for key in (

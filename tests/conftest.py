@@ -27,6 +27,32 @@ for _info in pkgutil.iter_modules(code_review_graph.tools.__path__):
 
 
 @pytest.fixture(autouse=True)
+def fresh_repo_memo():
+    """Start and end every test with an empty cross-repo cache.
+
+    The cache keeps what the joins read about a repo while its graph file looks the same. A
+    test that rewrites a small graph quickly can leave the same timestamp and size behind, so
+    nothing carries over from one test to the next.
+    """
+    from code_review_graph.repo_cache import (
+        CONSUMER_RESULTS,
+        INFRASTRUCTURE_RESULTS,
+        MEMO,
+        SEARCH_RESULTS,
+    )
+
+    MEMO.clear()
+    INFRASTRUCTURE_RESULTS.clear()
+    CONSUMER_RESULTS.clear()
+    SEARCH_RESULTS.clear()
+    yield
+    MEMO.clear()
+    INFRASTRUCTURE_RESULTS.clear()
+    CONSUMER_RESULTS.clear()
+    SEARCH_RESULTS.clear()
+
+
+@pytest.fixture(autouse=True)
 def isolated_crg_home(tmp_path_factory, monkeypatch):
     """Redirect the per-user state directory into a temporary directory.
 

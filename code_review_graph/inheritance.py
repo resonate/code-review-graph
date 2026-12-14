@@ -92,6 +92,8 @@ class InheritanceIndex:
         self._by_name: dict[str, list[str]] = {}
         self._java_fqcn: dict[str, Optional[str]] = {}
         self._java_package: dict[str, str] = {}
+        # Java class -> {field name: declared type} of its non-private fields.
+        self._fields: dict[str, dict] = {}
         for row in conn.execute(
             "SELECT qualified_name, name, file_path, parent_name, language, extra "
             "FROM nodes WHERE kind = 'Class'"
@@ -104,6 +106,9 @@ class InheritanceIndex:
                 _is_interface(language, extra),
             )
             self._by_name.setdefault(row["name"], []).append(qualified)
+            fields = extra.get("java_fields")
+            if language == "java" and isinstance(fields, dict) and fields:
+                self._fields[qualified] = fields
             package = extra.get("java_package")
             if language == "java" and isinstance(package, str) and package:
                 self._java_package.setdefault(row["file_path"], package)
@@ -137,13 +142,20 @@ class InheritanceIndex:
         # ``<file>::<parent_name>.<name>``, so its class is everything before
         # the last dot.
         self._methods: dict[tuple[str, str], str] = {}
+        # Every declaration of a name in one class: an overloaded method has
+        # one node per signature, and a call may mean any of them.
+        self._overloads: dict[tuple[str, str], list[str]] = {}
         for row in conn.execute(
             "SELECT qualified_name, name FROM nodes "
-            "WHERE kind IN ('Function', 'Test') AND parent_name IS NOT NULL"
+            "WHERE kind IN ('Function', 'Test') AND parent_name IS NOT NULL "
+            "ORDER BY qualified_name"
         ):
             owner = row["qualified_name"].rpartition(".")[0]
             if owner in self._classes:
                 self._methods.setdefault((owner, row["name"]), row["qualified_name"])
+                self._overloads.setdefault((owner, row["name"]), []).append(
+                    row["qualified_name"],
+                )
 
         self._raw_parents: dict[str, list[tuple[str, dict]]] = {}
         for row in conn.execute(
@@ -174,6 +186,27 @@ class InheritanceIndex:
         """The method *class_name* declares itself, if any."""
         return self._methods.get((class_name, method))
 
+    def overloads_of(self, class_name: str, method: str) -> list[str]:
+        """Every method named *method* that *class_name* declares itself."""
+        return list(self._overloads.get((class_name, method), ()))
+
+    def scope_methods(self, class_name: str, method: str) -> list[str]:
+        """The methods a bare ``method()`` call inside *class_name* can mean.
+
+        Java looks a plain call up in the class that makes it and then in what
+        that class inherits. The nearest class holding the name answers, with
+        every overload it declares. Empty when no class the graph holds the name
+        in a chain it fully knows: the call may then be a static import, an
+        enclosing class's method, or inherited from outside the graph.
+        """
+        own = self.overloads_of(class_name, method)
+        if own:
+            return own
+        inherited = self.inherited_method(class_name, method)
+        if inherited is None:
+            return []
+        return self.overloads_of(inherited.rpartition(".")[0], method) or [inherited]
+
     def resolve_type(
         self, raw: str, context_file: str, language: str,
     ) -> Optional[str]:
@@ -190,6 +223,21 @@ class InheritanceIndex:
             absolute = False
             namespace, name = "", text.rpartition(".")[2]
         candidates = self._by_name.get(name, [])
+        nested_only: list[str] = []
+        if language == "java" and candidates:
+            # ``Map.Entry`` is the ``Entry`` inside ``Map``, never a top-level
+            # ``Entry``; a package prefix (lower case) says nothing here.
+            chain = ".".join(part for part in text.split(".") if part[:1].isupper())
+            if "." in chain:
+                candidates = [
+                    c for c in candidates
+                    if f".{c.rpartition('::')[2]}".endswith(f".{chain}")
+                ]
+            else:
+                # A nested class is known by its bare name inside its own file
+                # or through an import that spells it; elsewhere ``List`` is
+                # not ``Outer.List``.
+                nested_only = [c for c in candidates if "." in c.rpartition("::")[2]]
         if not candidates:
             return None
         if namespace:
@@ -219,6 +267,22 @@ class InheritanceIndex:
             return self._java_fqcn.get(full_name)
         if full_name is not None and language == "php":
             return self._php_fqn.get(full_name.strip("\\"))
+        if nested_only:
+            # A member type is inherited: ``Builder`` inside a subclass of
+            # ``Mail`` is ``Mail.Builder``.
+            # A bound INHERITS target is ``file::Outer`` (inherits_binder), a
+            # bare one is the name as written: both give the class name here.
+            inherited_outers = {
+                _strip_type(raw).rpartition("::")[2].rpartition(".")[2]
+                for qualified, entry in self._classes.items()
+                if entry[1] == context_file
+                for raw, _ in self._raw_parents.get(qualified, ())
+            }
+            dropped = {
+                c for c in nested_only
+                if c.rpartition("::")[2].rsplit(".", 2)[-2] not in inherited_outers
+            }
+            candidates = [c for c in candidates if c not in dropped]
         imported_files = self._imports.get(context_file, set())
         imported = [c for c in candidates if self._classes[c][1] in imported_files]
         if imported:
@@ -240,6 +304,16 @@ class InheritanceIndex:
                 ])
         return None
 
+    def parent_class(self, child: str, raw: str, extra: dict) -> Optional[str]:
+        """The class a supertype written *raw* on *child* means, if the file says.
+
+        *extra* is the INHERITS edge's own (a Java edge carries ``java_type``).
+        None for a child the graph does not hold as a class.
+        """
+        if child not in self._classes:
+            return None
+        return self._resolve_parent(child, raw, extra)
+
     def inherited_method(self, class_name: str, method: str) -> Optional[str]:
         """The ancestor method a call to *method* on *class_name* runs, if sure.
 
@@ -249,6 +323,98 @@ class InheritanceIndex:
         if key not in self._inherited:
             self._inherited[key] = self._walk(class_name, method)
         return self._inherited[key]
+
+    def class_file(self, qualified_name: str) -> str:
+        """The file that declares a class the index holds."""
+        return self._classes[qualified_name][1]
+
+    def inherited_field(self, class_name: str, field: str) -> Optional[tuple[str, str]]:
+        """(declaring ancestor, declared type) of a field a Java class inherits.
+
+        The nearest superclass declaring a non-private field of the name, when
+        every superclass up to it is a class the graph holds. The class itself
+        is not consulted. None when no known ancestor has it;
+        ``field_lookup_unsure`` then says whether an unknown one might.
+        """
+        return self._field_walk(class_name, field)[0]
+
+    def field_lookup_unsure(self, class_name: str, field: str) -> bool:
+        """Did the walk for *field* stop at a superclass the graph cannot name?"""
+        return self._field_walk(class_name, field)[1]
+
+    def _field_walk(
+        self, class_name: str, field: str,
+    ) -> tuple[Optional[tuple[str, str]], bool]:
+        current = class_name
+        seen = {current}
+        for _ in range(_MAX_DEPTH):
+            if self._classes[current][2] != "java":
+                return None, True
+            parents, unknown = self._parents_of(current)
+            if not parents:
+                # No class parent the graph knows: an unresolved supertype may
+                # be the superclass, and it may declare the field.
+                return None, unknown
+            if len(parents) > 1 or parents[0] in seen:
+                return None, True
+            current = parents[0]
+            seen.add(current)
+            declared = self._fields.get(current, {}).get(field)
+            if isinstance(declared, str) and declared:
+                return (current, declared), False
+        return None, True
+
+    def ancestor_declares(self, class_name: str, method: str) -> bool:
+        """Does any ancestor the graph can name declare *method* itself?
+
+        For deciding whether a call on *class_name* may mean an inherited
+        overload instead of one the class declares. Parents the graph cannot
+        name are not followed, so this is a floor, not proof of absence.
+        """
+        seen = {class_name}
+        frontier = [class_name]
+        for _ in range(_MAX_DEPTH):
+            if not frontier:
+                return False
+            next_frontier: list[str] = []
+            for current in frontier:
+                for parent in self._parents_of(current)[0]:
+                    if parent in seen:
+                        continue
+                    seen.add(parent)
+                    if (parent, method) in self._methods:
+                        return True
+                    next_frontier.append(parent)
+            frontier = next_frontier
+        return True
+
+    def may_inherit(self, class_name: str, method: str) -> bool:
+        """Could *class_name* inherit a method named *method* from anywhere?
+
+        True when an ancestor declares it, interfaces included (a default
+        method is inherited too), and when any ancestor is one the graph cannot
+        name, since that one may declare it. False only when every ancestor is
+        known and none has the name.
+        """
+        seen = {class_name}
+        frontier = [class_name]
+        for _ in range(_MAX_DEPTH):
+            if not frontier:
+                return False
+            next_frontier: list[str] = []
+            for current in frontier:
+                for raw, extra in self._raw_parents.get(current, ()):
+                    parent = self._resolve_parent(current, raw, extra)
+                    if parent is None:
+                        return True
+                    if parent in seen:
+                        continue
+                    seen.add(parent)
+                    if (parent, method) in self._methods:
+                        return True
+                    next_frontier.append(parent)
+            frontier = next_frontier
+        return True
 
     # -- Internals ------------------------------------------------------------
 
@@ -265,7 +431,21 @@ class InheritanceIndex:
             java_type = extra.get("java_type")
             if isinstance(java_type, str) and "." in _strip_type(java_type):
                 # The parser read the imports and the package for us.
-                return self._java_fqcn.get(_strip_type(java_type))
+                full_name = _strip_type(java_type)
+                found = self._java_fqcn.get(full_name)
+                if found is not None or full_name in self._java_fqcn:
+                    return found
+                # No import: the parser put the name in the file's own package.
+                # A member class of the same file is written the same way and
+                # comes first in Java's scoping (``Outer.Node`` beside
+                # ``class Leaf extends Node``).
+                package, _, name = full_name.rpartition(".")
+                if package == self._java_package.get(child_file):
+                    return self._only([
+                        c for c in self._by_name.get(name, ())
+                        if self._classes[c][1] == child_file
+                    ])
+                return None
         return self.resolve_type(raw, child_file, language)
 
     def _parents_of(self, class_name: str) -> tuple[list[str], bool]:

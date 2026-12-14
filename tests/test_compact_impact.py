@@ -263,6 +263,8 @@ def test_standard_response_is_unchanged_by_compact_file_limit(impact_repo):
     args = {"repo_root": str(impact_repo), "changed_files": ["src/core.py"]}
     original = query.get_impact_radius(**args)
     small_file_limit = query.get_impact_radius(**args, max_files=1)
+    # stage_ms is timing metadata that differs on every call (round 10).
+    original.pop("stage_ms"), small_file_limit.pop("stage_ms")
     assert original == small_file_limit
 
 

@@ -22,7 +22,11 @@ Sections:
     that cross a community or a language boundary. Test code is left out.
 ``impact``
     The impact radius of the changed files, and the direct callers of the top
-    symbols.
+    symbols. The users of a changed Terraform module folder that is linked
+    through another of its files are part of the radius (``module_units``),
+    and the users of a changed GitHub Actions workflow or action are counted
+    (``workflow_users``); ``impact_risk`` is then the band
+    ``get_impact_radius_tool`` gives the same files.
 ``gaps``
     The test gaps, ranked by how much depends on them.
 ``graph``
@@ -34,15 +38,19 @@ All of it is read from the local graph; nothing leaves the machine.
 
 from __future__ import annotations
 
+import logging
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from . import communities
 from .changes import risk_signals
 from .constants import MAX_IMPACT_DEPTH
 from .graph import GraphEdge, GraphNode, GraphStore, _sanitize_name
+
+logger = logging.getLogger(__name__)
 
 #: Section names, in the order they are built and rendered. The Action's
 #: renderer (``scripts/render_pr_comment.py``) keeps its own copy because it
@@ -101,12 +109,15 @@ def build_change_details(
     *,
     changed_files: list[str],
     churn_counts: dict[str, int] | None = None,
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build the ``details`` object for *report*, an ``analyze_changes`` result.
 
     *changed_files* are the changed paths as the graph stores them (absolute
     and normalized), for the impact radius. *churn_counts* must be what the
     report was scored with, so the ``risk`` signals add up to its scores.
+    With *repo_root* the ``impact`` section also counts the users of a changed
+    Terraform module folder and of a changed GitHub Actions workflow or action.
     """
     changed = _changed_nodes(store, report)
     by_id = {node.id: node for node in changed}
@@ -124,7 +135,7 @@ def build_change_details(
         elif name == "coupling":
             details[name] = _coupling(store, changed)
         elif name == "impact":
-            details[name] = _impact(store, report, by_id, changed_files)
+            details[name] = _impact(store, report, by_id, changed_files, repo_root)
         elif name == "gaps":
             details[name] = _gaps(store, report, changed)
         elif name == "graph":
@@ -367,13 +378,69 @@ def _callers_of(store: GraphStore, qualified_name: str) -> list[str]:
     })
 
 
+def _unit_dependents(
+    store: GraphStore, radius: dict[str, Any], changed_files: list[str], repo_root: str | Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """*radius* plus the dependents no edge leads to, and the rows that describe them.
+
+    The users of a Terraform module folder linked through another of its files join the
+    radius; the users of a changed workflow or action are counted, here and in the other
+    registered repos (see ``tools.query.extend_impact_with_units``). Nothing is traversed
+    unless a changed file is of one of those kinds. Every list is cut to
+    :data:`MAX_ROWS`, with the full count beside it.
+    """
+    # The tool layer owns the rule; imported here so this module stays importable alone.
+    from .tools.query import extend_impact_with_units
+
+    try:
+        extended, fields, _lines = extend_impact_with_units(
+            store, Path(repo_root), changed_files, radius, MAX_IMPACT_DEPTH,
+        )
+    except Exception:  # noqa: BLE001 - an extra; the section is still useful without it
+        logger.warning("Module and workflow dependents could not be read", exc_info=True)
+        return radius, {}
+    if not fields:
+        return radius, {}
+    rows: dict[str, Any] = {"impact_risk": fields["impact_risk"]}
+    units = fields.get("terraform_module_units") or []
+    if units:
+        rows["module_units"] = [
+            {
+                "module": unit["module"],
+                "linked_through": unit["linked_through"][:MAX_ROWS],
+                "dependents_added": unit["dependents_added"],
+                "files_added": unit["files_added"],
+            }
+            for unit in units[:MAX_ROWS]
+        ]
+        rows["module_units_total"] = len(units)
+    users = fields.get("workflow_users")
+    if users is not None:
+        others = users.get("other_repos")
+        references = users.get("references") or []
+        rows["workflow_users"] = {
+            "in_this_repo": users.get("in_this_repo", 0),
+            "references": references[:MAX_ROWS],
+            "other_repos_checked": others is not None,
+            "other_repo_references": (others or {}).get("total", 0),
+            "other_repo_count": (others or {}).get("repo_count", 0),
+            "other_repos_complete": bool((others or {}).get("complete", False)),
+            "repos": ((others or {}).get("repos") or [])[:MAX_ROWS],
+        }
+    return extended or radius, rows
+
+
 def _impact(
     store: GraphStore,
     report: dict[str, Any],
     by_id: dict[int, GraphNode],
     changed_files: list[str],
+    repo_root: str | Path | None = None,
 ) -> dict[str, Any]:
     radius = store.get_impact_radius(changed_files, max_depth=MAX_IMPACT_DEPTH)
+    unit_rows: dict[str, Any] = {}
+    if repo_root is not None:
+        radius, unit_rows = _unit_dependents(store, radius, changed_files, repo_root)
     impacted = radius.get("impacted_nodes") or []
     per_file = Counter(node.file_path for node in impacted)
     top_files = sorted(per_file.items(), key=lambda item: (-item[1], item[0]))[:MAX_ROWS]
@@ -397,6 +464,7 @@ def _impact(
         "truncated": bool(radius.get("truncated")),
         "top_files": [{"file_path": path, "nodes": n} for path, n in top_files],
         "callers": callers,
+        **unit_rows,
     }
 
 

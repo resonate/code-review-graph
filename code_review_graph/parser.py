@@ -32,8 +32,29 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.10
     import tomli as tomllib  # type: ignore[import-not-found,no-redef]
 
-from .config_keys import is_spring_config_path, normalize_spring_config_key
+from . import (
+    asl_parse,
+    ember_extract,
+    ember_template,
+    js_api_extract,
+    js_default_imports,
+    py_api_extract,
+    py_http_clients,
+)
+from . import dead_code_evidence as _dead_code_evidence
+from . import java_calls as _java_calls
+from . import java_synthesized as _java_synthesized
+from . import scala_parse as _scala_parse
+from . import shell_trap as _shell_trap
+from .aws_sdk_calls import aws_sdk_edges
+from .config_keys import (
+    is_spring_config_path,
+    normalize_spring_config_key,
+    storable_config_value,
+)
 from .constants import (
+    E2E_DIR_RE,
+    E2E_FILE_NAME_RES,
     IMPORT_CONTEXT_DEFERRED,
     IMPORT_CONTEXT_KEY,
     IMPORT_CONTEXT_PARENT_PACKAGE,
@@ -41,11 +62,70 @@ from .constants import (
     IMPORT_SCOPE_KEY,
     IMPORT_SCOPE_PACKAGE,
     IMPORT_SCOPE_TREE,
+    SPRING_FEIGN_EDGE_KIND,
     normalize_file_path,
     release_os_memory,
 )
 from .custom_languages import CustomLanguage, load_custom_languages
+from .infra_references import (
+    DYNAMIC_GITHUB_ACTIONS_TARGET,
+    ENV_INPUT_INNER,
+    ENV_INPUT_KEY,
+    EVENT_RULE_FIELDS,
+    EVENT_RULE_LIST_KEYS,
+    EXTERNAL_DYNAMIC_DOCKER_TARGET,
+    EXTERNAL_DYNAMIC_TERRAFORM_TARGET,
+    EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET,
+    EXTERNAL_TERRAFORM_MODULE_PREFIX,
+    MAX_DOCKERFILE_BYTES,
+    MAX_DOCKERFILE_LINES,
+    MAX_ENV_ENTRIES,
+    MAX_EVENT_RULES,
+    MAX_INFRA_REFERENCES_PER_FILE,
+    MAX_REPLACEMENT_VARS,
+    MAX_SNS_TOPICS,
+    REPLACEMENT_VAR_MAPS,
+    SNS_TOPICS_KEY,
+    TERRAGRUNT_INPUT_TRIGGER_KEYS,
+    clean_stage_alias,
+    docker_image_target,
+    format_docker_image,
+    github_actions_target,
+    is_dockerfile_name,
+    is_github_workflow_path,
+    is_plain_local_path,
+    is_reference_text,
+    parse_docker_image,
+    parse_github_uses,
+    parse_terragrunt_source,
+    reduce_env_literal,
+    reduce_event_rule,
+    reduce_lambda_handler,
+    reduce_lambda_name,
+    reduce_replacement_var,
+    reduce_trigger_name,
+)
+from .java_scheduling import schedule_timing
+from .messaging_edges import (
+    build_java_const_index,
+    emit_class_binding_edges,
+    emit_messaging_edges,
+    java_scope_facts,
+    trigger_edge,
+)
+from .method_references import (
+    EXTRA_KEY as METHOD_VALUE_KEY,
+)
+from .method_references import (
+    keep_declared_method_refs,
+    method_value_names,
+)
+from .module_constants import python_resource_constants, python_url_constants
 from .npm_alias_resolver import NpmAliasResolver
+from .object_literal_members import pair_member as literal_pair_member
+from .object_literal_members import this_method_references as literal_this_references
+from .resttemplate_calls import find_calls as _find_resttemplate_calls
+from .terragrunt_static import DYNAMIC_REASONS, TerragruntEvaluator
 
 try:
     import yaml as _yaml  # type: ignore[import-untyped]
@@ -110,6 +190,13 @@ _PYTHON_MODULE_CLASS_IDENTITY_CACHE: dict[
     tuple[str, int, int], dict[str, tuple[str, str]],
 ] = {}
 _PYTHON_MODULE_CLASS_IDENTITY_CACHE_LOCK = threading.RLock()
+# ``{module file: (class fields, module-level instances)}``, read once per
+# module version. See :meth:`CodeParser._python_module_members`.
+_PYTHON_MODULE_MEMBERS_CACHE: dict[
+    tuple[str, int, int],
+    tuple[dict[tuple[str, str], str], dict[str, str]],
+] = {}
+_PYTHON_MODULE_MEMBERS_CACHE_LOCK = threading.RLock()
 
 # Marker separating expression-receiver evidence from name-receiver evidence
 # in the receiver-evidence map. ``\x00`` cannot occur in a Python identifier,
@@ -161,6 +248,9 @@ class _PyReceiverContext(NamedTuple):
     symbol_names: dict[str, str]
     local_returns: dict[str, str]
     property_returns: dict[tuple[str, str], str]
+    # Fields of each class this file defines once, filled after the context is
+    # built because reading them needs the context.
+    file_class_fields: dict[str, dict[str, tuple[str, str]]] = {}
 
 
 class _NodeGroup(NamedTuple):
@@ -1308,9 +1398,11 @@ EXTENSION_TO_LANGUAGE: dict[str, str] = {
     ".yml": "yaml",
     ".yaml": "yaml",
     ".json": "json",
+    ".asl": "asl",
     ".robot": "robot",
     ".resource": "robot",
     ".liquid": "liquid",
+    ".hbs": "handlebars",
 }
 
 # ``.h`` is shared by C and C++. Keep C as the extension default, then promote
@@ -1467,7 +1559,10 @@ _CLASS_TYPES: dict[str, list[str]] = {
     # impl_item is a scope for methods, not a second type definition. It is
     # dispatched separately so repeated impl blocks cannot overwrite structs.
     "rust": ["struct_item", "enum_item", "trait_item"],
-    "java": ["class_declaration", "interface_declaration", "enum_declaration"],
+    "java": [
+        "class_declaration", "interface_declaration", "enum_declaration",
+        "record_declaration",
+    ],
     "c": ["struct_specifier", "type_definition"],
     "cpp": ["class_specifier", "struct_specifier"],
     "csharp": [
@@ -1570,7 +1665,9 @@ _FUNCTION_TYPES: dict[str, list[str]] = {
     ],
     "go": ["function_declaration", "method_declaration"],
     "rust": ["function_item", "function_signature_item"],
-    "java": ["method_declaration", "constructor_declaration"],
+    "java": [
+        "method_declaration", "constructor_declaration", "compact_constructor_declaration",
+    ],
     "c": ["function_definition"],
     "cpp": ["function_definition", "declaration", "field_declaration"],
     "csharp": ["method_declaration", "constructor_declaration"],
@@ -1782,12 +1879,29 @@ def _builtin_language_names() -> frozenset[str]:
     """
     return (
         frozenset(EXTENSION_TO_LANGUAGE.values())
+        | frozenset({"dockerfile"})  # detected by file name, not extension
         | frozenset(_CLASS_TYPES)
         | frozenset(_FUNCTION_TYPES)
         | frozenset(_IMPORT_TYPES)
         | frozenset(_CALL_TYPES)
     )
 
+
+# Terragrunt blocks that name another unit, and the one attribute read from each.
+_TERRAGRUNT_REFERENCE_ATTRIBUTES = {
+    "terraform": "source",
+    "include": "path",
+    "dependency": "config_path",
+    "dependencies": "paths",
+}
+
+# What a directory named by a Terragrunt reference stands for, in order. ``*.tf`` is the
+# first Terraform file by name, for a module that has no ``main.tf``.
+_TERRAGRUNT_CHILDREN = ("", "terragrunt.hcl", "main.tf")
+_TERRAFORM_CHILDREN = ("", "terragrunt.hcl", "main.tf", "*.tf")
+
+# Most ``dependencies.paths`` entries one block adds.
+_MAX_TERRAGRUNT_DEPENDENCY_PATHS = 100
 
 # Patterns that indicate a test function
 _TEST_PATTERNS = [
@@ -1820,12 +1934,18 @@ _TEST_DIR_PATTERNS = [
     # ships a ``test`` subpackage keeps its production status.
     re.compile(_SEP + r"tests[\\/]"),
     re.compile(_SEP + r"__tests__[\\/]"),
-    re.compile(_SEP + r"e2e[_-]?tests?[\\/]"),
+    # End-to-end suites: ``e2e/``, ``e2e-tests/``, ``end-to-end/`` ... (whole
+    # segments only; see constants.E2E_DIR_RE).
+    E2E_DIR_RE,
     re.compile(_SEP + r"testthat[\\/]"),
     # Ruby RSpec.  The directory name alone is not evidence: "spec/" and
     # "specs/" just as often hold design documents or generated API specs,
     # which are production artefacts.  Require a Ruby source file under it.
     re.compile(_SEP + r"specs?[\\/].*\.(?:rb|rake)$"),
+    # Gradle and Maven extra test source sets: ``src/qaTest/``, ``src/integrationTest/``.
+    # The camelCase ``...Test`` suffix on a ``src/`` child is the convention, so a
+    # directory such as ``src/contest/`` is not claimed.
+    re.compile(_SEP + r"src[\\/][a-z][a-z0-9]*Tests?[\\/]"),
 ]
 
 # The singular ``test/`` directory, kept out of the list above so the
@@ -1854,6 +1974,8 @@ _TEST_NAME_PATTERNS = [
     re.compile(r"\.(?:test|spec)\.[cm]?[jt]sx?$"),
     # Storybook CSF files demonstrate components; they are not production callers.
     _STORYBOOK_FILE_RE,
+    # End-to-end specs and page objects: ``login.e2e.ts``, ``a.e2e-spec.ts``.
+    *E2E_FILE_NAME_RES,
     # Go.
     re.compile(r"_test\.go$"),
     # Ruby.
@@ -1920,6 +2042,12 @@ _SPRING_STEREOTYPE_ANNOTATIONS = frozenset({
     "EventListener",
 })
 
+# Stereotypes whose ``value`` names the bean
+_SPRING_BEAN_NAME_ANNOTATIONS = frozenset({
+    "Component", "Service", "Repository", "Controller", "RestController",
+    "Configuration",
+})
+
 # Spring DI injection annotations (field/setter/constructor-level)
 _SPRING_INJECT_ANNOTATIONS = frozenset({
     "Autowired", "Inject", "Resource",
@@ -1959,11 +2087,55 @@ _KAFKA_PRODUCER_TYPES = frozenset({
 # is its explicit Java container form.
 _SPRING_SCHEDULED_ANNOTATIONS = frozenset({"Scheduled", "Schedules"})
 
-_SPRING_EVENT_LISTENER_ANNOTATIONS = frozenset({"EventListener"})
+# ``@TransactionalEventListener`` is an ``@EventListener`` that waits for a transaction phase;
+# Spring Modulith's ``@ApplicationModuleListener`` is the same listener, asynchronous.
+# All three name the event the same way: ``classes``/``value``, else the first parameter.
+_SPRING_EVENT_LISTENER_ANNOTATIONS = frozenset({
+    "EventListener", "TransactionalEventListener", "ApplicationModuleListener",
+})
 _SPRING_EVENT_PUBLISH_METHODS = frozenset({"publishEvent"})
 _JAVA_PACKAGE_KEY = "__crg_java_package__"
 _JAVA_WILDCARD_KEY = "__crg_java_wildcard__"
+#: Packages named by ``import pkg.*;`` (comma-joined), so a class spelled
+#: without an import can still be looked up beside the package's files.
+_JAVA_WILDCARD_PACKAGES_KEY = "__crg_java_wildcard_packages__"
+#: ``Outer.Inner`` written as a type: capitalised segments only, no package.
+_JAVA_NESTED_TYPE = re.compile(r"[A-Z][\w$]*(?:\.[A-Z][\w$]*)+")
+#: Receiver slot of the typed-call evidence for a Java call whose receiver is an
+#: expression that states its type (``new X()``, a cast), not a name.
+_JAVA_EXPRESSION_RECEIVER = "\0expression"
+#: Key prefix, in the typed bindings of a Java scope, of what a name's declared
+#: container holds (``List<Pet> pets``); no identifier can spell it.
+_JAVA_ELEMENT_PREFIX = "\0element:"
+#: ``java.util`` types whose single type argument is what ``forEach``,
+#: ``removeIf`` and ``stream()`` hand on.
+_JAVA_COLLECTION_TYPES = frozenset({
+    "Collection", "List", "Set", "ArrayList", "LinkedList", "HashSet",
+    "LinkedHashSet", "TreeSet", "SortedSet", "NavigableSet", "Queue", "Deque",
+    "ArrayDeque",
+})
+#: Calls whose one-parameter lambda receives the element itself.
+_JAVA_COLLECTION_ELEMENT_OPERATIONS = frozenset({"forEach", "removeIf"})
+_JAVA_STREAM_ELEMENT_OPERATIONS = frozenset({"forEach", "map", "filter", "anyMatch"})
+_JAVA_OPTIONAL_ELEMENT_OPERATIONS = frozenset({"map", "ifPresent", "filter"})
+#: Methods every class, enum or record has without declaring them; a bare call
+#: of one is never answered by a static import.
+_JAVA_IMPLICIT_MEMBERS = frozenset({
+    "getClass", "hashCode", "equals", "toString", "clone", "notify", "notifyAll",
+    "wait", "finalize", "values", "valueOf", "name", "ordinal", "compareTo",
+})
 _SPRING_REQUEST_PREFIX_KEY = "__crg_spring_request_prefix__:"
+# Spring Cloud OpenFeign declares an HTTP client as an annotated interface.
+# Its request mappings describe calls the service makes, not routes it serves.
+_SPRING_FEIGN_CLIENT_ANNOTATIONS = frozenset({"FeignClient"})
+_SPRING_FEIGN_CLIENT_KEY = "__crg_spring_feign_client__:"
+# Rendered in a Feign route in place of a path piece that cannot be resolved at
+# parse time (a constant, a call). Angle brackets are not valid in a URL path, so
+# it cannot collide with a real segment, and unlike ``{...}`` it is not a path
+# variable and contains no ``?`` that a query-string strip would cut at.
+_SPRING_FEIGN_UNRESOLVED = "<unresolved>"
+_SPRING_FEIGN_URI_TYPES = frozenset({"URI", "java.net.URI"})
+_SPRING_FEIGN_ABSOLUTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _JS_IMPORT_ORIGINAL_PREFIX_KEY = "__crg_js_import_original__:"
 # Marks a Python local name bound to a MODULE rather than to a symbol inside
 # one (``from . import cli``). The value is that module's file; a reference to
@@ -2812,6 +2984,54 @@ def _modifier_annotation_names(node) -> list[str]:
     return names
 
 
+def _class_type_form(node, language: str) -> Optional[str]:
+    """Which data-carrying form a type declaration takes, if it is one.
+
+    ``enum`` for the languages' enum nodes (Java, TS, C#, PHP, Rust, Scala, Kotlin
+    ``enum class``), ``record`` for a C# record and ``data_class`` for a Kotlin
+    ``data class``. Kept beside ``java_kind`` and ``typescript_kind``, which it must
+    not change: ``analysis.data_type_label`` reads it.
+    """
+    if node.type in ("enum_declaration", "enum_item", "enum_definition"):
+        return "enum"
+    if node.type == "record_declaration" and language in ("csharp", "java"):
+        return "record"
+    if language == "kotlin":
+        if any(c.type == "enum" for c in node.children):
+            return "enum"
+        for sub in node.children:
+            if sub.type == "modifiers" and any(
+                m.type == "class_modifier" and m.text == b"data" for m in sub.children
+            ):
+                return "data_class"
+    return None
+
+
+def _ts_is_data_shape(node) -> bool:
+    """Whether a TS interface or type alias declares only plain properties.
+
+    A method or call signature, or a property typed as a function, is behavior a
+    caller depends on, so the declaration is not a data shape.
+    """
+    if node.type == "interface_declaration":
+        body = next((c for c in node.children if c.type == "interface_body"), None)
+    else:
+        value = node.child_by_field_name("value")
+        if value is None:
+            return False
+        if value.type in ("union_type", "literal_type", "predefined_type"):
+            return b"=>" not in value.text
+        body = value if value.type == "object_type" else None
+    if body is None:
+        return False
+    for member in body.named_children:
+        if member.type == "comment":
+            continue
+        if member.type not in ("property_signature", "index_signature") or b"=>" in member.text:
+            return False
+    return True
+
+
 def _python_decorator_names(node) -> list[str]:
     """Return decorators wrapping a Python definition in source order."""
     parent = node.parent
@@ -3384,6 +3604,7 @@ _JSON_VALUE_TYPES = {
     "string": "string",
     "true": "boolean",
 }
+
 # Folders whose JSON is data for a test, a demo or the docs, not settings for
 # the project. On vega, ``docs/`` alone held 168 example specs and data sets
 # that would have become 12,725 paths.
@@ -3801,6 +4022,7 @@ _POWERSHELL_SCOPE_RE = re.compile(r"^(?:global|local|private|script):", re.IGNOR
 class CodeParser:
     """Parses source files using Tree-sitter and extracts structural information."""
 
+    _jsx_names_cache: Optional[tuple[tuple[Any, ...], set[str]]] = None
     _MODULE_CACHE_MAX = 15_000  # Evict cache to cap memory on huge monorepos
     _MAX_HTML_BYTES = 2_097_152
     _MAX_HTML_SECTIONS = 500
@@ -3860,7 +4082,10 @@ class CodeParser:
         self._repo_root = Path(repo_root).resolve() if repo_root is not None else None
         self._dbt_model_paths_cache: dict[Path, tuple[Path, ...]] = {}
         self._parsers: dict[str, object] = {}
+        # Repository-wide Java string constants for messaging names; built on first use.
+        self._java_const_index_cache = None
         self._module_file_cache: dict[str, Optional[str]] = {}
+        self._python_src_files_cache: Optional[list[str]] = None
         # Ignore patterns per repository boundary, so a resolver never names
         # a path the build will not index; see :meth:`_path_is_indexed`.
         self._ignore_patterns_cache: dict[str, Optional[list[str]]] = {}
@@ -3871,6 +4096,12 @@ class CodeParser:
         # Directory listings for case-exact module lookup; see
         # :meth:`_file_exists_exact`. Shared by every language resolver.
         self._dir_entries_cache: dict[str, frozenset[str]] = {}
+        # ``Path(file).resolve()`` and the VCS boundary of a file, remembered per file. Import
+        # resolution asks for both once per import in the file; each is a walk of lstat calls
+        # (and, with no repository root, ``.git``/``.svn`` probes up every parent), which on a
+        # network file system is most of a parse's wait. See :meth:`_resolved_file`.
+        self._resolved_file_cache: dict[str, Path] = {}
+        self._boundary_cache: dict[str, Path] = {}
         # go.mod discovery, keyed by directory; see :meth:`_go_module_chain`.
         self._go_module_cache: dict[str, Optional["_GoModule"]] = {}
         # Ruby load roots, keyed by repository boundary; see
@@ -3935,6 +4166,14 @@ class CodeParser:
                 self._import_types[custom.name] = list(custom.import_node_types)
                 self._call_types[custom.name] = list(custom.call_node_types)
 
+    def _java_const_index(self):
+        """``static final String`` constants of the repository, for cross-class names."""
+        if self._java_const_index_cache is None:
+            self._java_const_index_cache = build_java_const_index(
+                self._repo_root, self._get_parser,
+            )
+        return self._java_const_index_cache
+
     def _get_parser(self, language: str):  # type: ignore[arg-type]
         if language not in self._parsers:
             # Custom languages map their name onto a packaged grammar.
@@ -3951,10 +4190,14 @@ class CodeParser:
     ) -> None:
         """Clear per-instance and module-level caches and optionally release free heap pages."""
         self._dbt_model_paths_cache.clear()
+        self._java_const_index_cache = None
         self._module_file_cache.clear()
+        self._python_src_files_cache = None
         self._ignore_patterns_cache.clear()
         self._indexed_path_cache.clear()
         self._dir_entries_cache.clear()
+        self._resolved_file_cache.clear()
+        self._boundary_cache.clear()
         self._go_module_cache.clear()
         self._ruby_load_roots_cache.clear()
         self._python_reexport_cache.clear()
@@ -4000,6 +4243,11 @@ class CodeParser:
         """
         if path.name.lower().endswith(".blade.php"):
             return "blade"
+        if is_dockerfile_name(path.name):
+            return "dockerfile"
+        # A Step Functions definition is JSON, but it is a state machine, not data.
+        if path.name.lower().endswith((".asl.json", ".asl")):
+            return "asl"
         suffix = path.suffix.lower()
         lang = self._extension_map.get(suffix)
         if lang == "yaml" and _is_ansible_path(path):
@@ -4128,6 +4376,23 @@ class CodeParser:
         for node in nodes:
             if not node.is_test and self._is_test_path(node.file_path or fallback_path):
                 node.is_test = True
+        # AWS SDK calls, s3:// locations and aws s3 commands (see aws_sdk_calls.py); not in tests.
+        if not self._is_test_path(fallback_path):
+            edges.extend(aws_sdk_edges(
+                path, source, nodes, edges, self._get_parser, self._repo_root,
+            ))
+            # URL allow-lists held in Python constants (see module_constants.py).
+            constant_nodes, constant_edges = python_url_constants(
+                path, source, nodes, edges, self._get_parser,
+            )
+            nodes.extend(constant_nodes)
+            edges.extend(constant_edges)
+            # Constants that name a bucket, queue, state machine, ARN ... (value kept, masked).
+            resource_nodes, resource_edges = python_resource_constants(
+                path, source, nodes, self._get_parser,
+            )
+            nodes.extend(resource_nodes)
+            edges.extend(resource_edges)
         return nodes, edges
 
     def _extract_bytes(
@@ -4159,6 +4424,8 @@ class CodeParser:
             return self._parse_blade(path, source)
         if language == "liquid":
             return self._parse_liquid(path, source)
+        if language == "handlebars":
+            return self._parse_handlebars(path, source)
 
         # Vue SFCs: parse with vue parser, then delegate script blocks to JS/TS
         if language == "vue":
@@ -4209,6 +4476,10 @@ class CodeParser:
         if language == "robot":
             return self._parse_robot(path, source)
 
+        # Dockerfiles: stages and the images they start from or copy from.
+        if language == "dockerfile":
+            return self._parse_dockerfile(path, source)
+
         # SQL: dedicated parser — tree-sitter for tables/views/functions +
         # regex fallback for CREATE PROCEDURE (unsupported by the grammar).
         if language == "sql":
@@ -4252,6 +4523,10 @@ class CodeParser:
             if _yaml is None:
                 return [], []
             return self._parse_yaml(path, source)
+
+        # Step Functions state machines: states and transitions, never values.
+        if language == "asl":
+            return self._parse_asl(path, source)
 
         # JSON: the same value-free paths, and data files stay out.
         if language == "json":
@@ -4300,6 +4575,11 @@ class CodeParser:
             tree.root_node, language, source, file_path_str,
         )
         self._index_ambiguous_method_scopes(tree.root_node, language, import_map)
+        ember_enabled = language in ("javascript", "typescript", "tsx") and (
+            ember_extract.has_evidence(tree.root_node, source)
+        )
+        if ember_enabled:
+            import_map[ember_extract.EMBER_EVIDENCE_KEY] = "1"
         if language == "python":
             self._expand_python_star_imports(
                 tree.root_node, file_path_str, import_map,
@@ -4324,10 +4604,68 @@ class CodeParser:
             python_property_read_edges = []
 
         # Walk the tree
-        self._extract_from_tree(
-            tree.root_node, source, language, file_path_str, nodes, edges,
-            import_map=import_map, defined_names=defined_names,
-        )
+        if language == "scala":
+            _scala_parse.begin_file()
+        try:
+            self._extract_from_tree(
+                tree.root_node, source, language, file_path_str, nodes, edges,
+                import_map=import_map, defined_names=defined_names,
+            )
+        finally:
+            if language == "scala":
+                _scala_parse.end_file()
+
+        if ember_enabled:
+            ember_facts = ember_extract.extract(
+                tree.root_node, source, file_path_str, nodes, edges,
+                NodeInfo, EdgeInfo, language,
+            )
+            self._stamp_ember_roles(nodes, file_path_str, ember_facts)
+        elif (
+            language in ("javascript", "typescript", "tsx")
+            and ember_extract.role_from_path(file_path_str)
+            and ember_extract.extends_default_import(tree.root_node)
+        ):
+            # ``export default Base.extend({…})`` in ``app/routes/x.js`` with no
+            # import from Ember itself: a subclass of one of the app's own
+            # classes. Its members and its parent are read the same way.
+            ember_extract.stamp_call_evidence(tree.root_node, file_path_str, nodes, edges)
+
+        if (
+            language in ("javascript", "typescript", "tsx")
+            and ember_extract.role_from_path(file_path_str)
+        ):
+            self._emit_ember_reexports(tree.root_node, file_path_str, language, edges)
+
+        if language in ("javascript", "typescript", "tsx"):
+            # The function a module exports by default, so a default import under
+            # another local name can be bound to it (round 16, ``ember_resolver``).
+            default_name = js_api_extract._default_export_name(tree.root_node)
+            if default_name is None:
+                default_name = next((
+                    n.name for n in nodes
+                    if n.extra.get(js_default_imports.ANONYMOUS_DEFAULT_KEY)
+                ), None)
+            if default_name and any(
+                n.name == default_name and n.kind == "Function" and not n.parent_name
+                for n in nodes
+            ):
+                nodes[0].extra["js_default_export"] = default_name
+
+        if language in ("javascript", "typescript", "tsx"):
+            self._emit_js_api_endpoints(
+                tree.root_node, source, path, file_path_str, language, test_file,
+                nodes, edges,
+            )
+
+        if language == "python":
+            self._emit_py_api_endpoints(
+                tree.root_node, source, path, file_path_str, language, test_file,
+                nodes, edges,
+            )
+
+        if language == "hcl" and path.name == "terragrunt.hcl":
+            self._emit_terragrunt_inputs(tree.root_node, file_path_str, file_extra)
 
         if language == "elixir":
             nodes, edges = self._merge_elixir_clauses(nodes, edges)
@@ -4367,10 +4705,34 @@ class CodeParser:
             )
             edges.extend(python_property_read_edges)
 
+        edges = keep_declared_method_refs(
+            nodes, edges, self._node_qualified, tree.root_node, language,
+        )
+        if ember_enabled:
+            edges.extend(literal_this_references(
+                tree.root_node, file_path_str, nodes,
+                lambda source_q, target_q, line: EdgeInfo(
+                    kind="REFERENCES", source=source_q, target=target_q,
+                    file_path=file_path_str, line=line,
+                    extra={METHOD_VALUE_KEY: True},
+                ),
+                lambda name: self._qualify(name, file_path_str, None),
+            ))
+
         # Resolve bare call targets to qualified names using same-file definitions
         edges = self._resolve_call_targets(nodes, edges, file_path_str)
+        if language in ("javascript", "typescript", "tsx"):
+            # After the targets are settled and before TESTED_BY copies them.
+            js_default_imports.stamp(tree.root_node, file_path_str, nodes, edges)
+        self._emit_dead_code_evidence(
+            tree.root_node, source, language, file_path_str, nodes, edges,
+            import_map, defined_names,
+        )
 
         if language == "java":
+            self._apply_java_static_imports(
+                tree.root_node, file_path_str, nodes, edges,
+            )
             edges = self._qualify_java_same_package_constructors(
                 edges, file_path_str, import_map,
             )
@@ -4737,6 +5099,343 @@ class CodeParser:
 
         return nodes, edges
 
+    def _emit_dead_code_evidence(
+        self,
+        root,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> None:
+        """Record uses that no call names, for the dead-code detector.
+
+        Bare names passed as values, types in type positions and ``Name.member``
+        reads resolve to a definition in the same file (or to a known import);
+        re-exports carry the names they re-export; handler strings name the
+        function a browser runs. See :mod:`code_review_graph.dead_code_evidence`.
+        """
+        try:
+            self._emit_value_reference_edges(
+                root, language, file_path, nodes, edges, import_map, defined_names,
+            )
+            self._emit_reexport_names(root, language, file_path, edges)
+            if language != "html":
+                self._emit_inline_handler_edges(source, file_path, edges)
+        except RecursionError:  # pragma: no cover - defensive
+            logger.warning("dead-code evidence skipped for %s", file_path)
+
+    def _emit_value_reference_edges(
+        self,
+        root,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> None:
+        candidates = _dead_code_evidence.value_candidates(root, language)
+        if not candidates:
+            return
+        by_name: dict[str, list[NodeInfo]] = {}
+        for node in nodes:
+            if node.kind in ("Function", "Class", "Test"):
+                by_name.setdefault(node.name, []).append(node)
+        seen = {
+            (e.target, e.line) for e in edges
+            if e.kind in ("REFERENCES", "CALLS")
+            # A Scala method value is read again, and bound, after the build;
+            # it must not hide the name-based edges written here.
+            and not e.extra.get("scala_value_reference")
+        }
+        bare_type_names: set[str] = set()
+        scala_local_names: Optional[frozenset[str]] = None
+        for name, line, form in candidates:
+            if name in self._VALUE_REF_SKIP_NAMES or len(name) <= 1 or name.isupper():
+                continue
+            if name in _dead_code_evidence.TYPE_USE_STOPLIST and form != "arg":
+                continue
+            targets: list[str] = []
+            for node in by_name.get(name, ()):
+                if form == "arg":
+                    # A bare name reads a variable or function in scope, so a
+                    # method only counts where the language writes it bare.
+                    if node.parent_name and language not in ("java", "scala"):
+                        continue
+                elif node.kind != "Class":
+                    continue
+                targets.append(self._node_qualified(node))
+            if not targets and (name in import_map or name in defined_names):
+                if name.isupper():
+                    continue
+                targets.append(self._resolve_call_target(
+                    name, file_path, language, import_map, defined_names,
+                ))
+            if (
+                not targets
+                and form in ("type", "member")
+                and language in ("java", "scala")
+                and name[:1].isupper()
+                and name not in bare_type_names
+            ):
+                # Same package, no import to follow: the name is all the file
+                # says. The dead-code check accepts it for a class that is
+                # unique, or whose file this one imports.
+                bare_type_names.add(name)
+                bare_extra: dict = {"use_form": form}
+                if language == "scala":
+                    if scala_local_names is None:
+                        scala_local_names = _scala_parse.local_capitalised_names(root)
+                    if name in scala_local_names:
+                        # A type parameter, alias or value of this file: the
+                        # Scala resolver must not read it as a class elsewhere.
+                        bare_extra["scala_local_name"] = True
+                edges.append(EdgeInfo(
+                    kind="REFERENCES",
+                    source=file_path,
+                    target=name,
+                    file_path=file_path,
+                    line=line,
+                    extra=bare_extra,
+                ))
+            for target in targets:
+                if (target, line) in seen:
+                    continue
+                seen.add((target, line))
+                edges.append(EdgeInfo(
+                    kind="REFERENCES",
+                    source=file_path,
+                    target=target,
+                    file_path=file_path,
+                    line=line,
+                    extra={"use_form": form},
+                ))
+
+    def _emit_reexport_names(
+        self, root, language: str, file_path: str, edges: list[EdgeInfo],
+    ) -> None:
+        """Mark the import edges of a re-exporting module with the names."""
+        if language == "python" and Path(file_path).name == "__init__.py":
+            for child in root.children:
+                if child.type != "import_from_statement":
+                    continue
+                names = _dead_code_evidence.python_reexport_names(child)
+                line = child.start_point[0] + 1
+                for edge in edges:
+                    if edge.kind == "IMPORTS_FROM" and edge.line == line:
+                        edge.extra = {**edge.extra, "reexport_names": names}
+        elif language in ("javascript", "typescript", "tsx"):
+            for child in root.children:
+                if child.type != "export_statement":
+                    continue
+                parsed = _dead_code_evidence.js_reexport(child)
+                if parsed is None:
+                    continue
+                spec, names = parsed
+                line = child.start_point[0] + 1
+                existing = [
+                    e for e in edges if e.kind == "IMPORTS_FROM" and e.line == line
+                ]
+                if existing:
+                    for edge in existing:
+                        edge.extra = {**edge.extra, "reexport_names": names}
+                    continue
+                target = self._resolve_module_to_file(spec, file_path, language) or spec
+                edges.append(EdgeInfo(
+                    kind="IMPORTS_FROM",
+                    source=file_path,
+                    target=target,
+                    file_path=file_path,
+                    line=line,
+                    extra={"reexport_names": names},
+                ))
+
+    def _emit_inline_handler_edges(
+        self, source: bytes, file_path: str, edges: list[EdgeInfo],
+    ) -> None:
+        """``onclick="fn(...)"`` written inside a source file names ``fn``."""
+        if b"=" not in source or not _dead_code_evidence.INLINE_HANDLER_HINT.search(source):
+            return
+        text = source.decode("utf-8", errors="replace")
+        for name in _dead_code_evidence.inline_handler_names(text):
+            edges.append(EdgeInfo(
+                kind="REFERENCES",
+                source=file_path,
+                target=name,
+                file_path=file_path,
+                line=1,
+                extra={"inline_handler": True},
+            ))
+
+    def _emit_ember_reexports(
+        self, root, file_path: str, language: str, edges: list[EdgeInfo],
+    ) -> None:
+        """``export { default } from '<addon>/services/x'`` is an import edge.
+
+        An addon puts a one-line re-export under ``app/`` so its module joins
+        the host application's namespace. Nothing else in the graph records
+        that line, and the Ember resolver follows it to the real module. Only
+        modules at an Ember path are read this way.
+        """
+        for node in root.children:
+            if node.type != "export_statement":
+                continue
+            spec = ember_extract.string_value(node.child_by_field_name("source"))
+            if not spec:
+                continue
+            target = self._resolve_module_to_file(spec, file_path, language) or spec
+            edges.append(EdgeInfo(
+                kind="IMPORTS_FROM",
+                source=file_path,
+                target=target,
+                file_path=file_path,
+                line=node.start_point[0] + 1,
+                extra={"ember_reexport": True},
+            ))
+
+    def _emit_js_api_endpoints(
+        self,
+        root,
+        source: bytes,
+        path: Path,
+        file_path: str,
+        language: str,
+        is_test: bool,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Emit HTTP client and server ``Endpoint`` nodes for a JS/TS file."""
+        rel_path = file_path
+        if self._repo_root is not None:
+            try:
+                rel_path = normalize_file_path(path.resolve().relative_to(self._repo_root))
+            except (ValueError, OSError):
+                rel_path = file_path
+        try:
+            js_api_extract.extract(
+                root, source, file_path, rel_path, path, nodes, edges,
+                NodeInfo, EdgeInfo, language, is_test,
+            )
+        except (RecursionError, ValueError) as exc:  # pragma: no cover - defensive
+            logger.warning("JS API extraction skipped for %s: %s", file_path, exc)
+
+    def _emit_py_api_endpoints(
+        self,
+        root,
+        source: bytes,
+        path: Path,
+        file_path: str,
+        language: str,
+        is_test: bool,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Emit FastAPI/Flask route ``Endpoint`` nodes for a Python file."""
+        rel_path = file_path
+        if self._repo_root is not None:
+            try:
+                rel_path = normalize_file_path(path.resolve().relative_to(self._repo_root))
+            except (ValueError, OSError):
+                rel_path = file_path
+        try:
+            py_api_extract.extract(
+                root, source, file_path, rel_path, nodes, edges,
+                NodeInfo, EdgeInfo, language, is_test,
+            )
+        except (RecursionError, ValueError) as exc:  # pragma: no cover - defensive
+            logger.warning("Python route extraction skipped for %s: %s", file_path, exc)
+        try:
+            py_http_clients.extract(
+                root, source, file_path, rel_path, nodes, edges,
+                NodeInfo, EdgeInfo, language, is_test,
+            )
+        except (RecursionError, ValueError) as exc:  # pragma: no cover - defensive
+            logger.warning("Python HTTP client extraction skipped for %s: %s", file_path, exc)
+
+    def _stamp_ember_roles(
+        self,
+        nodes: list[NodeInfo],
+        file_path: str,
+        facts: "ember_extract.ModuleFacts",
+    ) -> None:
+        """Record ``extra["ember_kind"]`` on an Ember module and its classes.
+
+        The module path decides first (``app/services/x.js`` is a service); the
+        base class (``Service.extend``, ``extends Component``) decides only
+        where the path says nothing, so a path never loses to a base class.
+        """
+        path_role = ember_extract.role_from_path(file_path)
+        for node in nodes:
+            if node.kind == "File":
+                role = path_role or facts.base_role
+                if role:
+                    node.extra["ember_kind"] = role
+            elif node.kind == "Class":
+                role = facts.class_roles.get(node.name) or path_role
+                if role:
+                    node.extra["ember_kind"] = role
+
+    def _parse_handlebars(
+        self,
+        path: Path,
+        source: bytes,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Index an Ember template: a File node and what it invokes by name.
+
+        Each distinct component, helper or modifier name becomes one
+        ``IMPORTS_FROM`` edge with an ``ember:<ref>:<name>`` placeholder target
+        that ``ember_resolver`` binds to a file after the build. Template text
+        is never stored; of the argument values only an identifier-shaped
+        action or property name is (``ember_calls`` on the File node).
+        """
+        file_path = normalize_file_path(path)
+        extra: dict = {}
+        role = ember_extract.role_from_path(file_path)
+        if role is not None or "/templates/" in file_path or file_path.endswith("/template.hbs"):
+            extra["ember_kind"] = "template"
+        nodes = [
+            NodeInfo(
+                kind="File",
+                name=file_path,
+                file_path=file_path,
+                line_start=1,
+                line_end=source.count(b"\n") + 1,
+                language="handlebars",
+                is_test=self._is_test_path(file_path),
+                extra=extra,
+            ),
+        ]
+        edges: list[EdgeInfo] = []
+        text = source.decode("utf-8", errors="replace")
+        invocations, calls = ember_template.scan_calls(text)
+        if calls:
+            # Which arguments each component invocation passes, and the action a
+            # ``save="name"`` / ``(action "name")`` argument hands over: what
+            # ``ember_actions`` needs to follow ``sendAction`` to its handler.
+            # Identifier-shaped names only.
+            extra["ember_calls"] = [[c.ref, c.name, c.line, c.args] for c in calls]
+        for inv in invocations:
+            edge_extra: dict = {
+                "framework": "ember",
+                "ember_ref": inv.ref,
+                "ember_name": inv.name,
+                "ember_syntax": inv.syntax,
+            }
+            if inv.count > 1:
+                edge_extra["occurrences"] = inv.count
+            edges.append(EdgeInfo(
+                kind="IMPORTS_FROM",
+                source=file_path,
+                target=f"ember:{inv.ref}:{inv.name}",
+                file_path=file_path,
+                line=inv.line,
+                extra=edge_extra,
+            ))
+        return nodes, edges
+
     def _parse_vue(
         self, path: Path, source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
@@ -5039,8 +5738,10 @@ class CodeParser:
                     attributes = _html_attributes(start_tag)
                     line = start_tag.start_point[0] + 1
                     for name, value in attributes.items():
-                        if name.startswith("on") and value:
+                        if value and name.startswith(("on", "hx-on", "x-on:", "@")):
                             handlers.append((name, value, line))
+                        elif value and name.startswith("hx-") and value.lstrip().startswith("js:"):
+                            handlers.append((name, value.lstrip()[3:], line))
                     self._add_html_section(
                         node, _html_tag_name(start_tag), attributes, file_path_str,
                         test_file, sections, file_node,
@@ -5069,7 +5770,8 @@ class CodeParser:
             for node in classic_nodes
             if node.kind in ("Function", "Test") and not node.parent_name
         }
-        for event, value, line in handlers if page_functions else []:
+        bare_handlers: set[str] = set()
+        for event, value, line in handlers:
             seen: set[str] = set()
             for called in self._html_handler_calls(value):
                 if called in page_functions and called not in seen:
@@ -5082,6 +5784,19 @@ class CodeParser:
                         line=line,
                         extra={"html_event": event},
                     ))
+                elif called not in page_functions:
+                    bare_handlers.add(called)
+        # A function the page does not define may live in a script or partial
+        # the page loads: the dead-code check matches these by name.
+        for called in sorted(bare_handlers)[:_dead_code_evidence.MAX_INLINE_HANDLER_NAMES]:
+            all_edges.append(EdgeInfo(
+                kind="REFERENCES",
+                source=file_path_str,
+                target=called,
+                file_path=file_path_str,
+                line=1,
+                extra={"inline_handler": True},
+            ))
 
         # Not only on test pages: a ``test_`` function is a test anywhere, as in
         # a ``.js`` file.
@@ -5185,6 +5900,9 @@ class CodeParser:
             import_map, defined_names = self._collect_file_scope(
                 script_tree.root_node, script_lang, raw_text.text, file_path,
             )
+            defined_names |= _dead_code_evidence.nested_function_names(
+                script_tree.root_node,
+            ) - import_map.keys()
             is_module = attributes.get("type", "").strip().lower() == "module"
             blocks.append((
                 script_tree.root_node, raw_text.text, script_lang,
@@ -8069,6 +8787,15 @@ class CodeParser:
         callable_symbols: dict[str, list[tuple[str, Optional[str]]]] = {}
         source_scopes: dict[str, Optional[str]] = {}
         for node in nodes:
+            if node.extra.get(_java_synthesized.SYNTHESIZED_KEY):
+                # A compiler-written member is reached through its class alone
+                # (a typed receiver, or the graph-wide own-class rule), never
+                # because a call in this file happens to share its name.
+                continue
+            if node.extra.get(js_default_imports.ANONYMOUS_DEFAULT_KEY):
+                # Named after its file, not by the source: no call in this file
+                # can mean it by that name.
+                continue
             if node.kind in ("Function", "Class", "Type", "Test"):
                 bare = node.name
                 qualified = self._node_qualified(node)
@@ -8201,6 +8928,21 @@ class CodeParser:
                         extra=edge.extra,
                     )
                     resolved.append(edge)
+                    continue
+            if (
+                edge.kind in ("CALLS", "REFERENCES")
+                and "::" not in edge.target
+                and edge.extra.get("ember_this") == "own"
+            ):
+                # ``this.load()`` inside a member of an Ember ``extend`` literal
+                # that itself declares ``load`` (round 16): the same-file member,
+                # whatever an imported mixin also calls ``load``.
+                own = [q for q, parent in symbols.get(edge.target, []) if parent is None]
+                if len(own) == 1:
+                    resolved.append(EdgeInfo(
+                        kind=edge.kind, source=edge.source, target=own[0],
+                        file_path=edge.file_path, line=edge.line, extra=edge.extra,
+                    ))
                     continue
             if edge.kind in ("CALLS", "REFERENCES") and "::" not in edge.target:
                 # JS/TS calls retain their full member expression as evidence
@@ -8382,7 +9124,7 @@ class CodeParser:
                         extra=edge.extra,
                     )
             resolved.append(edge)
-        return resolved
+        return _java_calls.unbind_impossible_self_calls(nodes, resolved, self._node_qualified)
 
     def _resolve_julia_call_targets(
         self,
@@ -8531,6 +9273,8 @@ class CodeParser:
         """
         if language not in self._TYPED_CALL_LANGUAGES:
             return {}
+        if language == "java":
+            _java_calls.reset_scope_cache()
 
         class_types = set(self._class_types.get(language, []))
         function_types = set(self._function_types.get(language, []))
@@ -8548,6 +9292,9 @@ class CodeParser:
         }.get(language, set())
         targets: dict[tuple[int, str, str], tuple[Optional[str], str, str]] = {}
         declared_type_parameters: list[set[str]] = []
+        # Java calls with no named receiver, per (line, method): evidence for
+        # ``new X().m()`` is kept only where it can mean one call (round 16).
+        unnamed_calls: dict[tuple[int, str], int] = {}
 
         def type_parameters() -> set[str]:
             """Every generic parameter name declared in the file, read once."""
@@ -8579,6 +9326,8 @@ class CodeParser:
         ) -> None:
             if depth > self._MAX_AST_DEPTH:
                 return
+            if language == "java" and node.type in _java_calls.NAME_DECLARING_TYPES:
+                java_declared_names.update(_java_calls.declared_names(node))
             if node.type in class_types:
                 fields = self._collect_class_typed_fields(
                     node, language, function_types, class_types,
@@ -8612,6 +9361,50 @@ class CodeParser:
                     walk(child, scoped, class_fields, depth + 1)
                 return
 
+            if language == "java" and node.type == "enhanced_for_statement":
+                # ``for (Pet pet : pets)``: the variable is typed in the body
+                # only, and hides an outer name there whatever its type.
+                loop_name = node.child_by_field_name("name")
+                body = node.child_by_field_name("body")
+                in_body = dict(bindings)
+                if loop_name is not None:
+                    loop_text = loop_name.text.decode("utf-8", errors="replace")
+                    in_body.pop(loop_text, None)
+                    in_body[_JAVA_ELEMENT_PREFIX + loop_text] = ""
+                    if node.child_by_field_name("dimensions") is None:
+                        self._store_java_typed_binding(
+                            in_body, loop_name, node.child_by_field_name("type"),
+                        )
+                for child in node.children:
+                    walk(
+                        child, in_body if child == body else bindings,
+                        class_fields, depth + 1,
+                    )
+                return
+
+            if language == "java" and node.type == "lambda_expression":
+                inferred = self._java_inferred_lambda_parameters(node)
+                if inferred is not None:
+                    # ``pet -> pet.name()``: in the body the parameter is not
+                    # the collection an outer ``pet`` may be. A type the name
+                    # already has is kept unless the container proves another.
+                    in_lambda = dict(bindings)
+                    for parameter in inferred:
+                        in_lambda[_JAVA_ELEMENT_PREFIX + parameter] = ""
+                    if len(inferred) == 1:
+                        held = self._java_lambda_element_type(
+                            node, bindings, file_path, import_map, defined_names,
+                        )
+                        if held:
+                            in_lambda[inferred[0]] = held
+                    lambda_body = node.child_by_field_name("body")
+                    for child in node.children:
+                        walk(
+                            child, in_lambda if child == lambda_body else bindings,
+                            class_fields, depth + 1,
+                        )
+                    return
+
             new_bindings = self._typed_bindings_from_node(node, language)
             assigned_names = (
                 self._php_assigned_variables(node)
@@ -8639,6 +9432,31 @@ class CodeParser:
                 receiver, method = self._get_member_call_receiver_method(
                     node, language,
                 )
+                if language == "java" and method and not receiver:
+                    line_key = (node.start_point[0] + 1, method)
+                    # A call another call is made on carries where its name
+                    # starts, which tells it from its neighbours on the line.
+                    link = _java_calls.chain_extra(node).get(_java_calls.CHAIN_LINK_KEY)
+                    if link is None:
+                        unnamed_calls[line_key] = unnamed_calls.get(line_key, 0) + 1
+                    stated = self._java_stated_receiver_type(node)
+                    if stated:
+                        target = self._resolve_typed_method_target(
+                            stated, method, file_path, language, import_map,
+                            defined_names,
+                        )
+                        slot = _JAVA_EXPRESSION_RECEIVER + (
+                            "" if link is None else f"@{link}"
+                        )
+                        key = (line_key[0], slot, method)
+                        if target:
+                            targets[key] = (target, stated, "typed_receiver")
+                        else:
+                            base_type = self._base_type_name(stated)
+                            if base_type and base_type not in type_parameters():
+                                targets[key] = (
+                                    None, base_type, "typed_receiver_unresolved",
+                                )
                 if receiver and method:
                     # ``this.field`` is the field even where a parameter or a
                     # local of that name hides it.
@@ -8670,11 +9488,23 @@ class CodeParser:
                             or language == "csharp"
                             or (
                                 language == "java"
-                                and self._java_same_package_file(receiver, file_path)
+                                and (
+                                    self._java_same_package_file(receiver, file_path)
+                                    or self._java_wildcard_class_file(
+                                        receiver, file_path, import_map,
+                                    )
+                                )
                             )
                         ):
                             type_name = receiver
                             evidence = "class_receiver"
+                            if language == "python" and self._python_is_module_instance(
+                                import_map.get(receiver), receiver,
+                            ):
+                                # ``SPEC = BotSpec(...)`` imported by name is an
+                                # instance, not a class spelled in capitals;
+                                # the receiver-evidence reader types it.
+                                type_name = None
                     if type_name:
                         target = self._resolve_typed_method_target(
                             type_name,
@@ -8702,18 +9532,83 @@ class CodeParser:
                             base_type = self._base_type_name(type_name)
                             if (
                                 base_type
+                                and language == "java"
+                                and _JAVA_NESTED_TYPE.fullmatch(type_name)
+                                and type_name.rsplit(".", 1)[-1] == base_type
+                            ):
+                                # ``Map.Entry`` stays whole: a class named
+                                # ``Entry`` in this repository is not it.
+                                base_type = type_name
+                            if (
+                                base_type
                                 and base_type != "var"
                                 and base_type not in type_parameters()
                             ):
+                                # A container name the file cannot place
+                                # (``java.util.List``) fails ``_base_type_name``
+                                # here, as it did before Java kept such names.
                                 targets[key] = (
                                     None, base_type, "typed_receiver_unresolved",
                                 )
+                    elif (
+                        language == "java"
+                        and receiver.isidentifier()
+                        and not receiver[:1].isupper()
+                        and _java_calls.may_use_inherited_field(node)
+                    ):
+                        java_undeclared_candidates.append(
+                            ((node.start_point[0] + 1, receiver, method), receiver),
+                        )
 
             for child in node.children:
                 walk(child, bindings, class_fields, depth + 1)
 
+        java_declared_names: set[str] = set()
+        java_undeclared_candidates: list[tuple[tuple[int, str, str], str]] = []
         walk(root, {}, {})
+        for key, receiver in java_undeclared_candidates:
+            # No declaration anywhere in the file: the name can only be a field
+            # the class inherits (or one of a class around it does).
+            if receiver not in java_declared_names:
+                targets.setdefault(key, (None, "", _java_calls.UNDECLARED_RECEIVER))
+        for (line, method), count in unnamed_calls.items():
+            if count > 1:
+                targets.pop((line, _JAVA_EXPRESSION_RECEIVER, method), None)
         return targets
+
+    def _java_stated_receiver_type(self, call_node) -> Optional[str]:
+        """The type a Java call's receiver expression states outright, if any.
+
+        ``new Cart().total()`` is called on a ``Cart`` and ``((Cart) x).total()``
+        on what the cast names. An anonymous class body may declare the method
+        itself, and an inner-class creation (``outer.new Inner()``) names a type
+        this file cannot place, so both give None.
+        """
+        if call_node.type != "method_invocation":
+            return None
+        receiver = call_node.child_by_field_name("object")
+        while (
+            receiver is not None
+            and receiver.type == "parenthesized_expression"
+            and len(receiver.named_children) == 1
+        ):
+            receiver = receiver.named_children[0]
+        if receiver is None:
+            return None
+        if receiver.type == "object_creation_expression":
+            if receiver.child_by_field_name("object") is not None or any(
+                child.type == "class_body" for child in receiver.children
+            ):
+                return None
+        elif receiver.type != "cast_expression":
+            return None
+        type_node = receiver.child_by_field_name("type")
+        if type_node is None:
+            return None
+        stated: dict[str, str] = {}
+        # The type node stands in for the name: only its text is the key.
+        self._store_java_typed_binding(stated, type_node, type_node)
+        return next(iter(stated.values()), None)
 
     def _collect_class_typed_fields(
         self,
@@ -8855,6 +9750,11 @@ class CodeParser:
                 node.child_by_field_name("name"),
                 node.child_by_field_name("type"),
             )
+            self._store_java_element_binding(
+                result,
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            )
 
         elif language == "java" and node.type in (
             "field_declaration", "local_variable_declaration",
@@ -8876,6 +9776,9 @@ class CodeParser:
                         result,
                         child.child_by_field_name("name"),
                         declared,
+                    )
+                    self._store_java_element_binding(
+                        result, child.child_by_field_name("name"), type_node,
                     )
 
         elif language in ("javascript", "typescript", "tsx") and node.type in (
@@ -8974,6 +9877,7 @@ class CodeParser:
     @classmethod
     def _store_typed_binding(
         cls, result: dict[str, str], name_node, type_node, *, csharp: bool = False,
+        java: bool = False,
     ) -> None:
         if name_node is None:
             return
@@ -8986,7 +9890,7 @@ class CodeParser:
             return
         name = name_node.text.decode("utf-8", errors="replace")
         type_name = cls._base_type_name(
-            type_node.text.decode("utf-8", errors="replace"),
+            type_node.text.decode("utf-8", errors="replace"), keep_containers=java,
         )
         if name and type_name:
             result[name] = type_name
@@ -8997,8 +9901,11 @@ class CodeParser:
 
         ``com.acme.other.Cart`` is not the ``Cart`` in this file's package, so
         cutting it to ``Cart`` would let the package fallback pick the wrong one.
+        A repository may declare its own ``Tuple``, ``Union`` or ``Collection``,
+        so the names Python's typing module gives containers are kept here; the
+        call site drops one the file cannot place (round 16).
         """
-        cls._store_typed_binding(result, name_node, type_node)
+        cls._store_typed_binding(result, name_node, type_node, java=True)
         if name_node is None or type_node is None:
             return
         name = name_node.text.decode("utf-8", errors="replace")
@@ -9011,10 +9918,162 @@ class CodeParser:
             and qualified.group(0).rsplit(".", 1)[-1] == result[name]
         ):
             result[name] = qualified.group(0)
+            return
+        nested = _JAVA_NESTED_TYPE.match(
+            type_node.text.decode("utf-8", errors="replace").strip(),
+        )
+        if (
+            name in result
+            and nested is not None
+            and nested.group(0).rsplit(".", 1)[-1] == result[name]
+        ):
+            # ``Outer.Inner`` keeps its chain: the members live under it.
+            result[name] = nested.group(0)
 
     @classmethod
-    def _base_type_name(cls, annotation: str) -> Optional[str]:
-        """Return the receiver class from a generic/nullable annotation."""
+    def _store_java_element_binding(cls, result: dict[str, str], name_node, type_node) -> None:
+        """Record what a declared ``java.util`` collection or ``Optional`` holds.
+
+        ``List<Pet> pets`` holds ``Pet``, which is what a lambda handed to
+        ``pets.forEach`` or ``pets.stream().map`` receives. The entry sits
+        beside the name's own binding under a key no identifier can spell, as
+        ``<kind>:<container>:<held type>``; a declaration that states no single
+        held class stores an empty entry, so the name forgets an outer one.
+        """
+        if name_node is None:
+            return
+        name = name_node.text.decode("utf-8", errors="replace")
+        key = _JAVA_ELEMENT_PREFIX + name
+        result[key] = ""
+        if type_node is None or type_node.type != "generic_type":
+            return
+        container = type_node.named_children[0] if type_node.named_children else None
+        arguments = next(
+            (child for child in type_node.named_children if child.type == "type_arguments"),
+            None,
+        )
+        if container is None or arguments is None or len(arguments.named_children) != 1:
+            return
+        container_name = container.text.decode("utf-8", errors="replace")
+        if container_name.startswith("java.util."):
+            container_name = container_name[len("java.util."):]
+        kind = (
+            "O" if container_name == "Optional"
+            else "C" if container_name in _JAVA_COLLECTION_TYPES
+            else None
+        )
+        held_node = arguments.named_children[0]
+        if kind is None or held_node.type not in (
+            "type_identifier", "scoped_type_identifier", "generic_type",
+        ):
+            # A wildcard, an array or an annotated type names no one class.
+            return
+        held: dict[str, str] = {}
+        cls._store_java_typed_binding(held, name_node, held_node)
+        if held.get(name):
+            result[key] = f"{kind}:{container_name}:{held[name]}"
+
+    @staticmethod
+    def _java_inferred_lambda_parameters(lambda_node) -> Optional[list[str]]:
+        """Names of a lambda's parameters when it states no types, else None."""
+        parameters = lambda_node.child_by_field_name("parameters")
+        if parameters is None:
+            return None
+        if parameters.type == "identifier":
+            return [parameters.text.decode("utf-8", errors="replace")]
+        if parameters.type == "inferred_parameters":
+            return [
+                child.text.decode("utf-8", errors="replace")
+                for child in parameters.named_children
+                if child.type == "identifier"
+            ]
+        return None
+
+    def _java_lambda_element_type(
+        self,
+        lambda_node,
+        bindings: dict[str, str],
+        file_path: str,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> Optional[str]:
+        """The type of a one-parameter lambda's argument, when a container proves it.
+
+        The lambda must be the first argument of a call whose functional
+        interface takes the container's element: ``pets.forEach`` and
+        ``pets.removeIf`` on a collection; ``map``, ``filter``, ``anyMatch`` and
+        ``forEach`` after ``pets.stream()``, with ``filter`` steps between,
+        which keep the element; ``map``, ``ifPresent`` and ``filter`` on an
+        ``Optional``. ``pets`` must be a plain name declared with one held
+        class. Anything else (a ``map`` step before, a call result, a ``Map``)
+        proves nothing and gives None.
+        """
+        arguments = lambda_node.parent
+        if (
+            arguments is None
+            or arguments.type != "argument_list"
+            or not arguments.named_children
+            or arguments.named_children[0] != lambda_node
+        ):
+            return None
+        call = arguments.parent
+        if call is None or call.type != "method_invocation":
+            return None
+        name_node = call.child_by_field_name("name")
+        operation = name_node.text.decode("utf-8", errors="replace") if name_node else ""
+        receiver = call.child_by_field_name("object")
+        filtered = False
+        streamed = False
+        for _ in range(16):
+            if receiver is None or receiver.type != "method_invocation":
+                break
+            step_name = receiver.child_by_field_name("name")
+            step = step_name.text.decode("utf-8", errors="replace") if step_name else ""
+            step_arguments = receiver.child_by_field_name("arguments")
+            argument_count = len(step_arguments.named_children) if step_arguments else 0
+            if step == "filter" and argument_count == 1:
+                filtered = True
+            elif step == "stream" and argument_count == 0:
+                streamed = True
+            else:
+                return None
+            receiver = receiver.child_by_field_name("object")
+            if streamed:
+                break
+        if receiver is None or receiver.type != "identifier":
+            return None
+        entry = bindings.get(
+            _JAVA_ELEMENT_PREFIX + receiver.text.decode("utf-8", errors="replace"),
+        )
+        if not entry:
+            return None
+        kind, container_name, held = entry.split(":", 2)
+        if streamed:
+            allowed = _JAVA_STREAM_ELEMENT_OPERATIONS
+        elif kind == "O":
+            allowed = _JAVA_OPTIONAL_ELEMENT_OPERATIONS
+        elif not filtered:
+            allowed = _JAVA_COLLECTION_ELEMENT_OPERATIONS
+        else:
+            return None
+        if operation not in allowed:
+            return None
+        if self._resolve_typed_method_target(
+            container_name, operation, file_path, "java", import_map, defined_names,
+        ):
+            # The repository declares a class of this name: not ``java.util``'s.
+            return None
+        return held
+
+    @classmethod
+    def _base_type_name(
+        cls, annotation: str, *, keep_containers: bool = False,
+    ) -> Optional[str]:
+        """Return the receiver class from a generic/nullable annotation.
+
+        ``keep_containers`` keeps ``List``, ``Tuple`` and the other container
+        names, for a language where a repository class may carry one.
+        """
         current = annotation.strip()
         for _ in range(4):
             match = re.search(r"[\"']?([A-Za-z_][A-Za-z0-9_.]*)", current)
@@ -9033,7 +10092,7 @@ class CodeParser:
                     return None
                 current = current[min(openings) + 1:].lstrip()
                 continue
-            if outer in cls._NON_RECEIVER_TYPE_NAMES:
+            if outer in cls._NON_RECEIVER_TYPE_NAMES and not keep_containers:
                 return None
             if outer in (
                 "None", "bool", "boolean", "float", "int", "number", "str",
@@ -9076,15 +10135,22 @@ class CodeParser:
             class_name = type_name.rsplit(".", 1)[-1]
             return f"{self._qualify(class_name, package_file, None)}.{method}"
 
-        base_type = self._base_type_name(type_name)
+        if language == "java" and _JAVA_NESTED_TYPE.fullmatch(type_name):
+            head, _, chain = type_name.partition(".")
+            outer = self._java_class_symbol(head, file_path, import_map, defined_names)
+            return f"{outer}.{chain}.{method}" if outer else None
+
+        base_type = self._base_type_name(type_name, keep_containers=language == "java")
         if not base_type:
             return None
         if base_type in import_map:
+            imported_symbol = self._js_imported_symbol_name(base_type, import_map)
             resolved = self._resolve_imported_symbol(
-                self._js_imported_symbol_name(base_type, import_map),
+                imported_symbol,
                 import_map[base_type],
                 file_path,
                 language,
+                src_layout=imported_symbol != base_type,
             )
             if resolved:
                 return f"{resolved}.{method}"
@@ -9094,7 +10160,167 @@ class CodeParser:
             same_package = self._java_same_package_file(base_type, file_path)
             if same_package:
                 return f"{same_package}::{base_type}.{method}"
+            wildcard = self._java_wildcard_class_file(base_type, file_path, import_map)
+            if wildcard:
+                return f"{wildcard}::{base_type}.{method}"
         return None
+
+    def _apply_java_static_imports(
+        self,
+        root,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Link ``import static pkg.Cls.NAME;`` / ``pkg.Cls.*`` to the class it names.
+
+        The file uses the class even though it never spells ``Cls``: a REFERENCES
+        edge goes to the class, and a bare call ``NAME(...)`` that no method of
+        this file declares goes to ``Cls.NAME`` (a Java method declared in the
+        class hides a static import of the same name). A constant needs no edge
+        of its own. Imports that resolve to no file in the repository (JDK,
+        libraries) are left as they are.
+
+        ``import static pkg.Cls.*;`` names no member, so one file cannot know
+        whether ``Cls`` declares ``NAME``. A bare call that no method of this
+        file answers records the repository classes imported that way under
+        ``static_import_scope``; the graph binds it when exactly one of them
+        has the method and nothing the calling class inherits hides it
+        (round 16). A call inside an anonymous class body, whose parent the
+        graph has no node for, records nothing.
+        """
+        members: dict[str, str] = {}
+        wildcard_classes: list[str] = []
+        seen_classes: set[str] = set()
+        for child in root.children:
+            if child.type != "import_declaration":
+                continue
+            text = child.text.decode("utf-8", errors="replace").strip()
+            if not text.startswith("import static "):
+                continue
+            imported = text[len("import static "):].rstrip(";").strip()
+            class_module, _, member = imported.rpartition(".")
+            if not class_module or not member:
+                continue
+            class_name = class_module.rsplit(".", 1)[-1]
+            if not self._resolve_module_to_file(class_module, file_path, "java"):
+                continue
+            symbol = self._resolve_imported_symbol(
+                class_name, class_module, file_path, "java",
+            )
+            if not symbol:
+                continue
+            if symbol not in seen_classes:
+                seen_classes.add(symbol)
+                edges.append(EdgeInfo(
+                    kind="REFERENCES",
+                    source=file_path,
+                    target=symbol,
+                    file_path=file_path,
+                    line=child.start_point[0] + 1,
+                    extra={"use_form": "static_import"},
+                ))
+            if member != "*":
+                members.setdefault(member, symbol)
+            elif symbol not in wildcard_classes:
+                wildcard_classes.append(symbol)
+        if not members and not wildcard_classes:
+            return
+        declared = {n.name for n in nodes if n.kind in ("Function", "Test")}
+        if wildcard_classes:
+            anonymous, plain_calls = self._java_static_import_scan(root)
+        for edge in edges:
+            if (
+                edge.kind == "CALLS"
+                and edge.target in members
+                and edge.target not in declared
+                and "receiver" not in edge.extra
+            ):
+                edge.extra = {**edge.extra, "static_import": True}
+                edge.target = f"{members[edge.target]}.{edge.target}"
+            elif (
+                wildcard_classes
+                and edge.kind == "CALLS"
+                and edge.target.isidentifier()
+                and edge.target[:1].islower()
+                and edge.target not in declared
+                and edge.target not in _JAVA_IMPLICIT_MEMBERS
+                and "argc" in edge.extra
+                and not any(key in edge.extra for key in (
+                    "receiver", "receiver_form", "receiver_type", "call_syntax",
+                    _java_calls.CHAIN_RECEIVER_KEY,
+                ))
+                and (edge.line, edge.target) in plain_calls
+                and not any(first <= edge.line <= last for first, last in anonymous)
+            ):
+                edge.extra = {
+                    **edge.extra, _java_calls.STATIC_SCOPE_KEY: list(wildcard_classes),
+                }
+
+    @staticmethod
+    def _java_static_import_scan(root) -> tuple[list[tuple[int, int]], set[tuple[int, str]]]:
+        """What a wildcard static import needs to know about a file's calls.
+
+        The line spans of anonymous class and enum-constant bodies, and the
+        ``(line, name)`` of every call written with no receiver at all, less
+        those a call with a receiver shares: an edge keeps only its line and
+        name, so ``new X().run()`` beside ``run()`` leaves both unclaimed.
+        """
+        spans: list[tuple[int, int]] = []
+        plain: set[tuple[int, str]] = set()
+        received: set[tuple[int, str]] = set()
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "class_body" and node.parent is not None and node.parent.type in (
+                "object_creation_expression", "enum_constant",
+            ):
+                spans.append((node.start_point[0] + 1, node.end_point[0] + 1))
+            elif node.type == "method_invocation":
+                name = node.child_by_field_name("name")
+                if name is not None:
+                    key = (node.start_point[0] + 1, name.text.decode("utf-8", "replace"))
+                    if node.child_by_field_name("object") is None:
+                        plain.add(key)
+                    else:
+                        received.add(key)
+            stack.extend(node.children)
+        return spans, plain - received
+
+    def _java_class_symbol(
+        self,
+        name: str,
+        file_path: str,
+        import_map: dict[str, str],
+        defined_names: set[str],
+    ) -> Optional[str]:
+        """Qualified name (``file::Class``) of a Java class written by *name*, or None."""
+        if name in import_map:
+            return self._resolve_imported_symbol(name, import_map[name], file_path, "java")
+        if name in defined_names:
+            return f"{file_path}::{name}"
+        located = (
+            self._java_same_package_file(name, file_path)
+            or self._java_wildcard_class_file(name, file_path, import_map)
+        )
+        return f"{located}::{name}" if located else None
+
+    def _java_wildcard_class_file(
+        self, class_name: str, file_path: str, import_map: dict[str, str],
+    ) -> Optional[str]:
+        """File of *class_name* when exactly one ``import pkg.*`` package holds it."""
+        packages = import_map.get(_JAVA_WILDCARD_PACKAGES_KEY)
+        if not packages or not class_name.isidentifier():
+            return None
+        found = {
+            located
+            for package in packages.split(",")
+            for located in [self._resolve_module_to_file(
+                f"{package}.{class_name}", file_path, "java",
+            )]
+            if located
+        }
+        return next(iter(found)) if len(found) == 1 else None
 
     @staticmethod
     def _apply_typed_call_targets(
@@ -9113,13 +10339,24 @@ class CodeParser:
                 targets.get((position, receiver or "", method))
                 if receiver or language == "csharp" else None
             )
+            if (
+                language == "java" and not receiver and edge.kind == "CALLS"
+                and "argc" in edge.extra
+            ):
+                # ``new Cart().total()``: the receiver expression states its type.
+                link = edge.extra.get(_java_calls.CHAIN_LINK_KEY)
+                slot = _JAVA_EXPRESSION_RECEIVER + ("" if link is None else f"@{link}")
+                evidence = targets.get((position, slot, method))
             if edge.kind == "CALLS" and evidence:
                 target, type_name, evidence_kind = evidence
                 extra = dict(edge.extra)
-                extra.update({
-                    "receiver_type": type_name,
-                    "receiver_resolution": evidence_kind,
-                })
+                if evidence_kind == _java_calls.UNDECLARED_RECEIVER:
+                    extra[_java_calls.UNDECLARED_RECEIVER_KEY] = True
+                else:
+                    extra.update({
+                        "receiver_type": type_name,
+                        "receiver_resolution": evidence_kind,
+                    })
                 resolved_target = target
                 if target is None:
                     # Only the type is known; the target stays as written.
@@ -9311,7 +10548,25 @@ class CodeParser:
             symbol_names=symbol_names,
             local_returns=local_returns,
             property_returns=property_returns,
+            file_class_fields={},
         )
+        # Fields of every class this file defines exactly once, so
+        # ``clients.jira.get_issue()`` can read ``Clients`` wherever it sits.
+        def collect_file_class_fields(node, depth: int = 0) -> None:
+            if depth > self._MAX_AST_DEPTH:
+                return
+            if node.type == "class_definition":
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    class_name = name_node.text.decode("utf-8", errors="replace")
+                    if class_name not in ambiguous_property_classes:
+                        context.file_class_fields[class_name] = (
+                            self._collect_python_class_fields(node, context)
+                        )
+            for child in node.children:
+                collect_file_class_fields(child, depth + 1)
+
+        collect_file_class_fields(root)
 
         module_env: dict[str, tuple[str, str]] = {}
         # A name imported as a symbol is most often a class used as
@@ -9325,6 +10580,16 @@ class CodeParser:
                 ("module", next(iter(files))) if len(files) == 1
                 else ("unknown", "")
             )
+        # ``from specs import SPEC`` where ``specs`` binds ``SPEC = BotSpec(...)``
+        # once at top level: the name is an instance of that class.
+        for name, origin in symbol_origins.items():
+            if name in class_names:
+                continue
+            instance = self._python_module_members(origin)[1].get(
+                symbol_names.get(name, name),
+            )
+            if instance is not None:
+                module_env[name] = ("class", instance)
 
         evidence: dict[tuple[int, str], tuple[str, str]] = {}
         expression_evidence: dict[tuple[int, str], list[tuple[str, str]]] = {}
@@ -9851,6 +11116,193 @@ class CodeParser:
             _PYTHON_MODULE_CLASS_IDENTITY_CACHE[cache_key] = identities
         return identities
 
+    def _python_module_members(
+        self, module_file: str,
+    ) -> tuple[dict[tuple[str, str], str], dict[str, str]]:
+        """What one module declares about its classes' fields and its instances.
+
+        Returns ``(fields, instances)``. ``fields`` maps ``(class, field)`` to
+        the class identity the module itself writes for that field: a
+        class-body annotation (``jira: JiraClient``), ``self.x: T = ...`` or
+        ``self.x = T(...)`` inside a method. ``instances`` maps a module-level
+        name bound once to ``T(...)`` or annotated ``NAME: T`` to ``T``'s
+        identity. A name the module binds two ways, or a type it does not
+        define or import by name, is left out: no guess is recorded.
+        """
+        empty: tuple[dict[tuple[str, str], str], dict[str, str]] = ({}, {})
+        if not module_file.endswith(".py"):
+            return empty
+        try:
+            module_path = Path(module_file).resolve()
+            file_stat = module_path.stat()
+            source = module_path.read_bytes()
+        except (OSError, RuntimeError, ValueError):
+            return empty
+        resolved = normalize_file_path(module_path)
+        if self._excluded_files and resolved in self._excluded_files:
+            return empty
+        cache_key = (resolved, file_stat.st_mtime_ns, file_stat.st_size)
+        with _PYTHON_MODULE_MEMBERS_CACHE_LOCK:
+            cached = _PYTHON_MODULE_MEMBERS_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        parser = self._get_parser("python")
+        if not parser:
+            return empty
+        try:
+            tree = parser.parse(source)  # type: ignore[union-attr]
+        except (RecursionError, ValueError):  # pragma: no cover
+            return empty
+        identities = self._python_module_class_identities(resolved)
+
+        def identity_of(type_name: Optional[str]) -> Optional[str]:
+            found = identities.get(type_name) if type_name else None
+            return _python_qualified_class_identity(*found) if found else None
+
+        def constructed(value) -> Optional[str]:
+            if value is None or value.type != "call":
+                return None
+            callee = self._python_unwrap_callee(value.child_by_field_name("function"))
+            if callee is None or callee.type != "identifier":
+                return None
+            return identity_of(callee.text.decode("utf-8", errors="replace"))
+
+        def annotated(type_node) -> Optional[str]:
+            if type_node is None:
+                return None
+            return identity_of(self._base_type_name(
+                type_node.text.decode("utf-8", errors="replace"),
+            ))
+
+        field_bindings: dict[tuple[str, str], list[Optional[str]]] = {}
+        instance_bindings: dict[str, list[Optional[str]]] = {}
+        class_counts: dict[str, int] = {}
+
+        def record_field(owner: str, left, value, type_node, in_method: bool) -> None:
+            if left is None:
+                return
+            if left.type == "identifier" and not in_method:
+                field = left.text.decode("utf-8", errors="replace")
+            elif left.type == "attribute" and in_method:
+                target_object = left.child_by_field_name("object")
+                target_name = left.child_by_field_name("attribute")
+                if (
+                    target_object is None
+                    or target_name is None
+                    or target_object.text not in (b"self", b"cls")
+                ):
+                    return
+                field = target_name.text.decode("utf-8", errors="replace")
+            else:
+                return
+            bound = annotated(type_node) if type_node is not None else constructed(value)
+            field_bindings.setdefault((owner, field), []).append(bound)
+
+        def visit_class(node, owner: str, in_method: bool, depth: int) -> None:
+            if depth > self._MAX_AST_DEPTH:
+                return
+            if node.type == "class_definition" and depth > 0:
+                return
+            if node.type == "function_definition":
+                in_method = True
+            if node.type == "assignment":
+                record_field(
+                    owner, node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                    node.child_by_field_name("type"), in_method,
+                )
+            for child in node.children:
+                visit_class(child, owner, in_method, depth + 1)
+
+        for top in tree.root_node.children:
+            node = top
+            if node.type == "decorated_definition":
+                node = node.child_by_field_name("definition") or node
+            if node.type == "class_definition":
+                name_node = node.child_by_field_name("name")
+                if name_node is None:
+                    continue
+                name = name_node.text.decode("utf-8", errors="replace")
+                class_counts[name] = class_counts.get(name, 0) + 1
+                visit_class(node, name, False, 0)
+            elif node.type in ("expression_statement", "assignment"):
+                for child in (node.children if node.type != "assignment" else [node]):
+                    if child.type != "assignment":
+                        continue
+                    left = child.child_by_field_name("left")
+                    if left is None or left.type != "identifier":
+                        continue
+                    type_node = child.child_by_field_name("type")
+                    bound = (
+                        annotated(type_node) if type_node is not None
+                        else constructed(child.child_by_field_name("right"))
+                    )
+                    instance_bindings.setdefault(
+                        left.text.decode("utf-8", errors="replace"), [],
+                    ).append(bound)
+
+        fields: dict[tuple[str, str], str] = {}
+        for (owner, field_name), bound_to in field_bindings.items():
+            # A class defined twice, or a field bound to two different things
+            # (or to something unreadable), says nothing reliable.
+            distinct = set(bound_to)
+            if class_counts.get(owner) == 1 and len(distinct) == 1:
+                only = next(iter(distinct))
+                if only is not None:
+                    fields[(owner, field_name)] = only
+        instances: dict[str, str] = {}
+        for name, bound_to in instance_bindings.items():
+            distinct = set(bound_to)
+            if len(distinct) == 1 and name not in class_counts:
+                only = next(iter(distinct))
+                if only is not None:
+                    instances[name] = only
+
+        members = (fields, instances)
+        with _PYTHON_MODULE_MEMBERS_CACHE_LOCK:
+            for stale in [
+                key for key in _PYTHON_MODULE_MEMBERS_CACHE
+                if key[0] == resolved and key != cache_key
+            ]:
+                _PYTHON_MODULE_MEMBERS_CACHE.pop(stale, None)
+            if len(_PYTHON_MODULE_MEMBERS_CACHE) >= _PYTHON_STAR_CACHE_MAX:
+                for oldest in list(_PYTHON_MODULE_MEMBERS_CACHE)[
+                    : _PYTHON_STAR_CACHE_MAX // 2
+                ]:
+                    _PYTHON_MODULE_MEMBERS_CACHE.pop(oldest, None)
+            _PYTHON_MODULE_MEMBERS_CACHE[cache_key] = members
+        return members
+
+    def _python_is_module_instance(self, module_file: Optional[str], name: str) -> bool:
+        """Whether *module_file* binds *name* once, to an instance of a known class."""
+        return bool(module_file) and name in self._python_module_members(module_file)[1]
+
+    def _python_class_field_evidence(
+        self,
+        owner_type: str,
+        member: str,
+        context: _PyReceiverContext,
+    ) -> Optional[tuple[str, str]]:
+        """Class a field of *owner_type* holds, as its declaring module writes it.
+
+        *owner_type* is a bare class name (a class this file defines, or one
+        it imported by name) or a full class identity. Anything else, an
+        ambiguous class name included, returns None.
+        """
+        identity = _python_split_class_identity(owner_type)
+        if identity is not None:
+            origin, actual = identity
+        elif owner_type in context.class_names and owner_type not in context.symbol_origins:
+            local = context.file_class_fields.get(owner_type, {}).get(member)
+            return local if local is not None and local[0] == "class" else None
+        else:
+            origin = context.symbol_origins.get(owner_type, "")
+            actual = context.symbol_names.get(owner_type, owner_type)
+        if not origin:
+            return None
+        bound = self._python_module_members(origin)[0].get((actual, member))
+        return ("class", bound) if bound else None
+
     def _read_python_property_return_annotations(
         self, module_path: Path,
     ) -> dict[tuple[str, str], str]:
@@ -9944,7 +11396,16 @@ class CodeParser:
                 return ("class", current_class) if current_class else None
             if name in context.class_names or name in context.imported_names:
                 # A bare class symbol is a class receiver, not an instance on
-                # which Python invokes @property getters.
+                # which Python invokes @property getters. An imported
+                # module-level instance (``SPEC = BotSpec(...)`` elsewhere)
+                # is the exception: its binding carries the class identity.
+                bound = env.get(name)
+                if (
+                    bound is not None
+                    and bound[0] == "class"
+                    and _python_split_class_identity(bound[1]) is not None
+                ):
+                    return bound
                 return None
             return env.get(name)
         if expression.type != "attribute":
@@ -9978,6 +11439,14 @@ class CodeParser:
             field_evidence = class_fields.get(member)
             if field_evidence is not None and field_evidence[0] == "class":
                 return field_evidence
+        else:
+            # ``clients.jira``: a field of some other class, typed by the
+            # module that declares that class.
+            declared = self._python_class_field_evidence(
+                owner_evidence[1], member, context,
+            )
+            if declared is not None:
+                return declared
         definition = self._python_property_definition(
             owner_evidence[1], member, context,
         )
@@ -10301,8 +11770,10 @@ class CodeParser:
             inner = obj.child_by_field_name("function")
             if inner is None:
                 return None
-            constructed = self._python_constructor_class(inner, context)
-            return ("class", constructed) if constructed else None
+            # A constructor names its class outright; a call to a function
+            # with a written return annotation names what that says.
+            returned = self._python_call_evidence(obj, (), context)
+            return returned if returned[0] in ("class", "builtin") else None
         module_file = self._python_dotted_module_file(obj, context)
         return ("module", module_file) if module_file else None
 
@@ -10483,6 +11954,11 @@ class CodeParser:
             if not local or not module:
                 continue
             resolved = self._resolve_module_to_file(module, file_path, "python")
+            if not resolved:
+                # Calls only; the IMPORTS_FROM edge keeps the bare module.
+                resolved = self._resolve_module_to_file(
+                    module, file_path, "python", form="src_layout",
+                )
             if resolved:
                 module_bindings.setdefault(local, set()).add(resolved)
             else:
@@ -10518,21 +11994,43 @@ class CodeParser:
             if symbol_origins is not None
             else None
         )
+        # ``as`` names only: when the module is not found by the normal walk,
+        # the one ``src/`` copy of it (round 14; calls only).
+        src_package_dir = package_dir
+        src_submodules = submodules
+        src_module_file = module_file
+        if any(child.type == "aliased_import" for child in node.children):
+            if package_dir is None:
+                src_package_dir = self._python_package_dir(
+                    module, file_path, src_layout=True,
+                )
+                if src_package_dir is not None:
+                    src_submodules = set(
+                        self._python_submodule_names(node, src_package_dir),
+                    )
+            if symbol_origins is not None and not module_file:
+                src_module_file = self._resolve_module_to_file(
+                    module, file_path, "python", form="src_layout",
+                )
 
-        def bind(local: str, imported: str) -> None:
-            if package_dir is not None and imported in submodules:
-                target = self._python_submodule_file(package_dir, imported)
+        def bind(local: str, imported: str, aliased: bool = False) -> None:
+            pdir, subs, mfile = (
+                (src_package_dir, src_submodules, src_module_file)
+                if aliased else (package_dir, submodules, module_file)
+            )
+            if pdir is not None and imported in subs:
+                target = self._python_submodule_file(pdir, imported)
                 if target is not None:
                     module_bindings.setdefault(local, set()).add(target)
                     return
             imported_names.add(local)
             if symbol_names is not None:
                 symbol_names[local] = imported
-            if symbol_origins is not None and module_file:
+            if symbol_origins is not None and mfile:
                 # A package re-export names the file that really defines the
                 # symbol; a plain module names itself.
                 symbol_origins[local] = self._python_reexport_origin(
-                    module_file, imported,
+                    mfile, imported,
                 )
 
         seen_import_keyword = False
@@ -10550,7 +12048,7 @@ class CodeParser:
                         if sub.type in ("identifier", "dotted_name")
                     ]
                     if names:
-                        bind(names[-1], names[0])
+                        bind(names[-1], names[0], aliased=True)
 
     @staticmethod
     def _python_binding_target_name(left) -> Optional[str]:
@@ -11488,7 +12986,254 @@ class CodeParser:
         file_extra["yaml_duplicate_keys"] = duplicate_summaries
         file_extra["yaml_unsupported_key_count"] = unsupported_key_count
         file_extra["yaml_truncated"] = truncated
+        self._emit_github_actions_references(path, documents, file_path, file_extra, edges)
         return nodes, edges
+
+    def _emit_github_actions_references(
+        self,
+        path: Path,
+        documents: list,
+        file_path: str,
+        file_extra: dict[str, Any],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Record the ``uses:`` references of a workflow or composite action file.
+
+        Only ``jobs.<id>.uses`` (a reusable workflow) and ``steps[].uses`` (an action) are
+        read, and only that one string per entry: ``with``, ``env`` and ``secrets`` are never
+        visited. Each reference is an ``IMPORTS_FROM`` edge from the file to
+        ``external:github-actions:<owner/repo[/path]>`` (the ref stays in ``extra``); a
+        ``./`` reference that names an existing file or action directory points at that file.
+        Capped at ``MAX_INFRA_REFERENCES_PER_FILE``; a malformed entry is skipped.
+        """
+        original = normalize_file_path(path).split("/")
+        github_index = is_github_workflow_path(tuple(part.lower() for part in original))
+        if github_index is None:
+            return
+        repo_dir = "/".join(original[:github_index])
+
+        found: list[tuple[str, str, str, Any]] = []  # (scope, job, uses text, node)
+
+        def add_uses(scope: str, job: str, mapping: object) -> None:
+            if not isinstance(mapping, _YamlMapping):
+                return
+            node = _yaml_get_key(mapping, "uses")
+            text = _yaml_scalar(node) if node is not None else None
+            if text is not None:
+                found.append((scope, job, text, node))
+
+        def add_steps(job: str, mapping: object) -> None:
+            if not isinstance(mapping, _YamlMapping):
+                return
+            steps = _yaml_get_key(mapping, "steps")
+            if isinstance(steps, _YamlSequence):
+                for step in steps.value:
+                    add_uses("step", job, step)
+
+        for document in documents:
+            if not isinstance(document, _YamlMapping):
+                continue
+            jobs = _yaml_get_key(document, "jobs")
+            if isinstance(jobs, _YamlMapping):
+                for job_key, job in jobs.value:
+                    job_id = _yaml_scalar(job_key) or ""
+                    add_uses("job", job_id, job)
+                    add_steps(job_id, job)
+            add_steps("", _yaml_get_key(document, "runs"))
+
+        references: list[dict[str, Any]] = []
+        for scope, job, text, node in found:
+            if len(references) >= MAX_INFRA_REFERENCES_PER_FILE:
+                file_extra["infra_references_truncated"] = True
+                break
+            parts = parse_github_uses(text, scope)
+            if parts is None:
+                continue
+            parts["scope"] = scope
+            if job:
+                parts["job"] = job
+            line = _yaml_line(node)
+            parts["line"] = line
+            target = self._github_actions_target(parts, repo_dir)
+            references.append(parts)
+            edges.append(EdgeInfo(
+                kind="IMPORTS_FROM", source=file_path, target=target,
+                file_path=file_path, line=line,
+                extra={"resolution": "github_actions_uses", **parts},
+            ))
+        if references:
+            file_extra["github_actions_uses"] = references
+
+    def _github_actions_target(self, parts: dict[str, Any], repo_dir: str) -> str:
+        """Edge target for one parsed ``uses`` value (see ``parse_github_uses``)."""
+        kind = parts["kind"]
+        if kind == "docker":
+            image = parts.get("image")
+            return docker_image_target(image) if image else DYNAMIC_GITHUB_ACTIONS_TARGET
+        if kind == "local":
+            local = parts.get("local_path")
+            if not local:
+                return DYNAMIC_GITHUB_ACTIONS_TARGET
+            base = Path(repo_dir) if repo_dir else Path(".")
+            return self._confined_local_file(
+                base, local, ("", "action.yml", "action.yaml"),
+            ) or local
+        if not parts.get("owner_repo"):
+            return DYNAMIC_GITHUB_ACTIONS_TARGET
+        return github_actions_target(parts["owner_repo"], parts.get("path", ""))
+
+    def _parse_dockerfile(
+        self,
+        path: Path,
+        source: bytes,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Index the build stages of a Dockerfile and the images they reference.
+
+        Only ``FROM`` and ``COPY --from`` are read. A stage is a ``Class`` node named
+        ``stage:<alias>`` (``stage:<index>`` without an alias). ``FROM <image>`` and
+        ``COPY --from=<image>`` give an ``IMPORTS_FROM`` edge from the file to
+        ``external:docker-image:<name>`` with ``tag``, ``digest`` and ``stage`` in ``extra``;
+        ``FROM <stage>`` and ``COPY --from=<stage or index>`` give a ``DEPENDS_ON`` edge from
+        stage to stage. An image that uses a build argument (``FROM ${BASE}``) is recorded
+        as dynamic with no name and is not resolved. The image text itself is never stored:
+        only its name, tag and digest, without credentials or query. ``ARG``, ``ENV``, ``LABEL`` and
+        every other instruction are never read.
+        """
+        file_path = normalize_file_path(path)
+        file_extra: dict[str, Any] = {"values_indexed": False}
+        line_count = source.count(b"\n") + 1
+        nodes = [NodeInfo(
+            kind="File", name=file_path, file_path=file_path, line_start=1,
+            line_end=line_count, language="dockerfile", extra=file_extra,
+        )]
+        edges: list[EdgeInfo] = []
+        if len(source) > MAX_DOCKERFILE_BYTES:
+            file_extra["infra_references_truncated"] = True
+            return nodes, edges
+        parser = self._get_parser("dockerfile")
+        if parser is None:
+            return nodes, edges
+        try:
+            root = parser.parse(source).root_node
+        except (ValueError, RuntimeError) as exc:  # pragma: no cover - defensive
+            logger.debug("Dockerfile parse error in %s: %s", path, exc)
+            return nodes, edges
+
+        def text(node: Any) -> str:
+            return source[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+        stages: list[NodeInfo] = []
+        stage_by_alias: dict[str, int] = {}
+        references = 0
+
+        def stage_qualified(index: int) -> str:
+            return self._qualify(stages[index].name, file_path, None)
+
+        def add_image(
+            raw: str, line: int, resolution: str, current: Optional[int], via: str,
+        ) -> None:
+            image = parse_docker_image(raw)
+            extra: dict[str, Any] = {"resolution": resolution, "via": via, **image}
+            if current is not None:
+                extra["stage"] = stages[current].extra.get("stage_name") or None
+                extra["stage_index"] = current
+            target = (
+                docker_image_target(image["name"]) if image["name"]
+                else EXTERNAL_DYNAMIC_DOCKER_TARGET
+            )
+            edges.append(EdgeInfo(
+                kind="IMPORTS_FROM", source=file_path, target=target,
+                file_path=file_path, line=line, extra=extra,
+            ))
+
+        def add_stage_edge(source_index: int, target_index: int, line: int, via: str) -> None:
+            edges.append(EdgeInfo(
+                kind="DEPENDS_ON", source=stage_qualified(source_index),
+                target=stage_qualified(target_index), file_path=file_path, line=line,
+                extra={
+                    "resolution": "dockerfile_stage", "via": via,
+                    "stage": stages[target_index].extra.get("stage_name") or None,
+                    "stage_index": target_index,
+                },
+            ))
+
+        instructions = [
+            c for c in root.children if c.type in ("from_instruction", "copy_instruction")
+        ]
+        truncated = False
+        for node in instructions:
+            line = node.start_point[0] + 1
+            if line > MAX_DOCKERFILE_LINES or references >= MAX_INFRA_REFERENCES_PER_FILE:
+                truncated = True
+                break
+            if node.type == "from_instruction":
+                spec = next((c for c in node.children if c.type == "image_spec"), None)
+                alias_node = next((c for c in node.children if c.type == "image_alias"), None)
+                if spec is None:
+                    continue
+                raw = text(spec).strip()
+                alias = clean_stage_alias(
+                    text(alias_node).strip() if alias_node is not None else ""
+                )
+                index = len(stages)
+                key = alias.lower()
+                name = f"stage:{alias}" if alias and key not in stage_by_alias else f"stage:{index}"
+                stage = NodeInfo(
+                    kind="Class", name=name, file_path=file_path, line_start=line,
+                    line_end=node.end_point[0] + 1, language="dockerfile",
+                    extra={
+                        "dockerfile_type": "stage", "stage_index": index,
+                        "stage_name": alias,
+                        "base_image": format_docker_image(parse_docker_image(raw)),
+                    },
+                )
+                stages.append(stage)
+                if alias and key not in stage_by_alias:
+                    stage_by_alias[key] = index
+                edges.append(EdgeInfo(
+                    kind="CONTAINS", source=file_path,
+                    target=stage_qualified(index), file_path=file_path, line=line,
+                ))
+                references += 1
+                earlier = stage_by_alias.get(raw.lower())
+                if earlier is not None and earlier < index:
+                    add_stage_edge(index, earlier, line, "from")
+                elif raw.lower() != "scratch":
+                    add_image(raw, line, "dockerfile_from", index, "from")
+            else:
+                param = next(
+                    (c for c in node.children
+                     if c.type == "param" and text(c).startswith("--from=")),
+                    None,
+                )
+                if param is None:
+                    continue
+                raw = text(param)[len("--from="):].strip()
+                current = len(stages) - 1 if stages else None
+                references += 1
+                earlier = stage_by_alias.get(raw.lower())
+                if earlier is None and raw.isdigit() and int(raw) < len(stages):
+                    earlier = int(raw)
+                if current is not None and earlier is not None and earlier < current:
+                    add_stage_edge(current, earlier, line, "copy_from")
+                elif raw:
+                    add_image(raw, line, "dockerfile_copy_from", current, "copy_from")
+        for stage in stages:
+            if stage.line_end > line_count:  # pragma: no cover - defensive
+                stage.line_end = line_count
+        nodes.extend(stages)
+        if truncated:
+            file_extra["infra_references_truncated"] = True
+        return nodes, edges
+
+    def _parse_asl(
+        self, path: Path, source: bytes,
+    ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
+        """Index a Step Functions state machine (see :mod:`code_review_graph.asl_parse`)."""
+        return asl_parse.parse_asl(
+            path, source, self._get_parser("json"), NodeInfo, EdgeInfo,
+            _is_test_file(normalize_file_path(path)),
+        )
 
     def _parse_json(
         self,
@@ -11666,7 +13411,7 @@ class CodeParser:
         path: Path,
         source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
-        """Index Spring property names while deliberately discarding values."""
+        """Index Spring property names; keep a value only when it is safe to (see config_keys)."""
         if path.suffix.lower() == ".properties":
             return self._parse_spring_properties(path, source)
         return self._parse_spring_yaml(path, source)
@@ -11676,7 +13421,7 @@ class CodeParser:
         path: Path,
         source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
-        """Flatten Spring YAML keys using PyYAML's syntax tree, never values."""
+        """Flatten Spring YAML keys via PyYAML's syntax tree; secret-looking values are dropped."""
         try:
             documents = list(_yaml.compose_all(source.decode("utf-8", errors="replace")))
         except (_yaml.YAMLError, RecursionError) as exc:
@@ -11689,6 +13434,10 @@ class CodeParser:
         file_path = normalize_file_path(path)
         nodes = [self._spring_config_file_node(path, source, "yaml")]
         emitted: set[str] = set()
+        doc_profiles = {
+            i: profiles for i, doc in enumerate(documents)
+            if (profiles := self._yaml_document_profiles(doc))
+        }
 
         def emit(raw_key: str, value_node: object, document_index: int) -> None:
             key = normalize_spring_config_key(raw_key)
@@ -11699,6 +13448,16 @@ class CodeParser:
             value_type = tag.rsplit(":", 1)[-1]
             if value_type not in {"bool", "float", "int", "null", "str", "timestamp"}:
                 value_type = "scalar"
+            extra: dict[str, Any] = {
+                "document_index": document_index,
+                "raw_key": raw_key,
+                "source_file": path.name,
+                "value_type": value_type,
+            }
+            if value_type != "null":
+                self._add_config_value(extra, key, getattr(value_node, "value", None))
+            if doc_profiles.get(document_index):
+                extra["doc_profiles"] = doc_profiles[document_index]
             nodes.append(NodeInfo(
                 kind="ConfigProperty",
                 name=key,
@@ -11706,12 +13465,7 @@ class CodeParser:
                 line_start=_yaml_line(value_node),
                 line_end=_yaml_end_line(value_node),
                 language="yaml",
-                extra={
-                    "document_index": document_index,
-                    "raw_key": raw_key,
-                    "source_file": path.name,
-                    "value_type": value_type,
-                },
+                extra=extra,
             ))
 
         def visit(
@@ -11746,6 +13500,67 @@ class CodeParser:
             if document is not None:
                 visit(document, "", document_index, frozenset())
         return nodes, []
+
+    @staticmethod
+    def _add_config_value(extra: dict[str, Any], key: str, raw: object) -> None:
+        """Put ``value`` (and ``value_truncated``) on *extra* when the value is safe to keep."""
+        stored = storable_config_value(key, raw)
+        if stored is not None:
+            extra["value"] = stored[0]
+            if stored[1]:
+                extra["value_truncated"] = True
+
+    @staticmethod
+    def _yaml_document_profiles(document: object) -> list[str]:
+        """Plain profile names a multi-document YAML document is bound to, else ``[]``.
+
+        Reads ``spring.config.activate.on-profile`` (nested or dotted) and the legacy
+        ``spring.profiles``; a negated or compound expression binds nothing here.
+        """
+        if not isinstance(document, _YamlMapping):
+            return []
+        found: list[str] = []
+
+        def walk(node: object, prefix: str, depth: int) -> None:
+            if depth > 6:
+                return
+            if isinstance(node, _YamlMapping):
+                for key_node, value_node in node.value:
+                    segment = _yaml_scalar(key_node)
+                    if segment:
+                        walk(value_node, f"{prefix}.{segment}" if prefix else segment, depth + 1)
+            elif normalize_spring_config_key(prefix) in (
+                "spring.config.activate.onProfile", "spring.profiles",
+            ):
+                items = node.value if isinstance(node, _YamlSequence) else [node]
+                for item in items:
+                    text = _yaml_scalar(item) if isinstance(item, _YamlScalar) else None
+                    if text:
+                        found.extend(p.strip() for p in text.split(","))
+
+        walk(document, "", 0)
+        if not found or any(not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", p) for p in found):
+            return []
+        return found
+
+    @staticmethod
+    def _spring_property_value(line: str) -> Optional[str]:
+        """The raw value part of one Java-properties entry (after the key and its separator)."""
+        stripped = line.lstrip()
+        escaped = False
+        boundary = len(stripped)
+        for index, char in enumerate(stripped):
+            if char == "\\":
+                escaped = not escaped
+                continue
+            if not escaped and (char in "=:" or char.isspace()):
+                boundary = index
+                break
+            escaped = False
+        rest = stripped[boundary:].lstrip()
+        if rest[:1] in ("=", ":"):
+            rest = rest[1:]
+        return rest.strip() or None
 
     @staticmethod
     def _is_non_spring_yaml(documents: list[object]) -> bool:
@@ -11818,7 +13633,7 @@ class CodeParser:
         path: Path,
         source: bytes,
     ) -> tuple[list[NodeInfo], list[EdgeInfo]]:
-        """Index Spring .properties keys without retaining their values."""
+        """Index Spring .properties keys; secret-looking values are not retained."""
         text = source.decode("utf-8", errors="replace")
         file_path = normalize_file_path(path)
         nodes = [self._spring_config_file_node(path, source, "properties")]
@@ -11831,6 +13646,12 @@ class CodeParser:
             if not key or key in emitted:
                 continue
             emitted.add(key)
+            extra: dict[str, Any] = {
+                "raw_key": raw_key,
+                "source_file": path.name,
+                "value_type": "scalar",
+            }
+            self._add_config_value(extra, key, self._spring_property_value(line))
             nodes.append(NodeInfo(
                 kind="ConfigProperty",
                 name=key,
@@ -11838,11 +13659,7 @@ class CodeParser:
                 line_start=line_number,
                 line_end=line_number,
                 language="properties",
-                extra={
-                    "raw_key": raw_key,
-                    "source_file": path.name,
-                    "value_type": "scalar",
-                },
+                extra=extra,
             ))
         return nodes, []
 
@@ -12387,6 +14204,10 @@ class CodeParser:
                     child, file_path, edges,
                 ):
                     continue
+                self._extract_bash_trap_command(
+                    child, file_path, edges, enclosing_class, enclosing_func,
+                    defined_names,
+                )
 
             # --- Elixir-specific constructs ---
             # Every top-level construct in Elixir is a ``call`` node:
@@ -12514,6 +14335,32 @@ class CodeParser:
                 language in ("javascript", "typescript", "tsx")
                 and node_type == "public_field_definition"
                 and self._extract_js_field_function(
+                    child, source, language, file_path, nodes, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names, _depth,
+                )
+            ):
+                continue
+
+            # --- JS/TS ``export default function () {}`` with no name ---
+            if (
+                node_type == "export_statement"
+                and language in ("javascript", "typescript", "tsx")
+                and self._extract_js_anonymous_default(
+                    child, source, language, file_path, nodes, edges,
+                    enclosing_class, enclosing_func,
+                    import_map, defined_names, _depth,
+                )
+            ):
+                continue
+
+            # --- Ember ``Foo.extend({ key: function () {} })`` members ---
+            if (
+                node_type == "pair"
+                and language in ("javascript", "typescript", "tsx")
+                and import_map is not None
+                and import_map.get(ember_extract.EMBER_EVIDENCE_KEY)
+                and self._extract_js_literal_member(
                     child, source, language, file_path, nodes, edges,
                     enclosing_class, enclosing_func,
                     import_map, defined_names, _depth,
@@ -13224,6 +15071,13 @@ class CodeParser:
         if block_type == "locals":
             return self._emit_hcl_locals(body_node, file_path, nodes, edges)
 
+        if block_type in _TERRAGRUNT_REFERENCE_ATTRIBUTES and file_path.lower().endswith(".hcl"):
+            if body_node is not None:
+                self._emit_terragrunt_reference(
+                    block_type, labels, body_node, file_path, edges, line_start,
+                )
+            return True
+
         cfg = _HCL_BLOCK_CFG.get(block_type)
         if cfg is None:  # "terraform" and unknown blocks silently skipped
             return True
@@ -13255,11 +15109,29 @@ class CodeParser:
         if block_type == "module":
             src = self._hcl_get_attribute_string(body_node, "source")
             if src:
-                resolved = self._resolve_module_to_file(src, file_path, "hcl")
-                edges.append(EdgeInfo(
-                    kind="IMPORTS_FROM", source=file_path, target=resolved or src,
-                    file_path=file_path, line=line_start,
-                ))
+                parts = parse_terragrunt_source(src)
+                if parts["kind"] == "local":
+                    resolved = self._resolve_module_to_file(src, file_path, "hcl")
+                    edges.append(EdgeInfo(
+                        kind="IMPORTS_FROM", source=file_path, target=resolved or src,
+                        file_path=file_path, line=line_start,
+                    ))
+                else:
+                    # A registry, git or archive source: only its address and ref are kept,
+                    # never a credential or query value that the raw string may carry.
+                    target = EXTERNAL_DYNAMIC_TERRAFORM_TARGET
+                    extra: dict[str, Any] = {
+                        "resolution": "terraform_module", "dynamic": not parts["base"],
+                    }
+                    if parts["base"]:
+                        target = EXTERNAL_TERRAFORM_MODULE_PREFIX + parts["base"]
+                        extra.update(
+                            source_kind=parts["kind"], ref=parts["ref"], subdir=parts["subdir"],
+                        )
+                    edges.append(EdgeInfo(
+                        kind="IMPORTS_FROM", source=file_path, target=target,
+                        file_path=file_path, line=line_start, extra=extra,
+                    ))
 
         if emit_refs:
             provider_attributes = (
@@ -13273,6 +15145,517 @@ class CodeParser:
             )
 
         return True
+
+    def _emit_terragrunt_reference(
+        self,
+        block_type: str,
+        labels: list[str],
+        body_node,
+        file_path: str,
+        edges: list[EdgeInfo],
+        line: int,
+    ) -> None:
+        """Emit the references a Terragrunt ``terraform``, ``include``, ``dependency`` or
+        ``dependencies`` block names.
+
+        Only ``terraform.source``, ``include.path``, ``dependency.config_path`` and
+        ``dependencies.paths`` are read. ``mock_outputs`` and every other attribute of these
+        blocks are not visited (``inputs`` is read separately, for an allowlist of keys: see
+        :meth:`_emit_terragrunt_inputs`). A local path resolves to the file or module it
+        names, as a ``.tf`` module ``source`` does; a remote source points at
+        ``external:terraform-module:<address>`` with the ``ref`` in ``extra``. Credentials and
+        query parameters other than ``ref`` and ``version`` are dropped, and the raw source is
+        never stored.
+
+        An expression (``find_in_parent_folders()``, ``"${get_repo_root()}/m"``, a ``local``) is
+        reduced by :class:`TerragruntEvaluator` from the files alone: nothing is run, no
+        environment variable is read and no file outside the repository is opened. What it
+        reduces to is used once, to find the target, and is never stored. When it cannot be
+        reduced, or names a file that is not in the repository, the edge is ``dynamic`` with a
+        coarse ``dynamic_reason`` and no text.
+        """
+        attribute = _TERRAGRUNT_REFERENCE_ATTRIBUTES[block_type]
+        expr, attr_line = self._terragrunt_attribute(body_node, attribute)
+        if expr is None:
+            return
+        entries: Optional[list[tuple[Any, int]]]
+        if block_type == "dependencies":
+            entries = self._terragrunt_path_list(expr)
+            if entries is None:  # not a list written out: one reference that stays dynamic
+                self._append_terragrunt_edge(
+                    block_type, labels, None, False, file_path, edges, attr_line or line,
+                    reason="unsupported_function",
+                )
+                return
+        else:
+            entries = [(expr, attr_line or line)]
+        evaluator: Optional[TerragruntEvaluator] = None
+        for entry, entry_line in entries:
+            if evaluator is None and not self._hcl_is_literal_string(entry):
+                evaluator = self._terragrunt_evaluator(body_node, file_path)
+            self._append_terragrunt_edge(
+                block_type, labels, entry, True, file_path, edges, entry_line,
+                evaluator=evaluator,
+            )
+
+    def _emit_terragrunt_inputs(
+        self, root_node, file_path: str, file_extra: dict[str, Any],
+    ) -> None:
+        """Record, on the file node of a Terragrunt unit, the naming data of its ``inputs``.
+
+        Only the keys in ``TERRAGRUNT_INPUT_KEYS`` are visited, in the unit and in the files
+        it includes; a unit that defines none of ``TERRAGRUNT_INPUT_TRIGGER_KEYS`` there is
+        left alone. Nothing is stored as written. ``file_extra["terragrunt_inputs"]`` gets:
+
+        * ``state_machine_file``: the in-repository Step Functions definition that
+          ``step_function_file_path`` names (relative to the repository root, else to the
+          unit), and ``state_machine_name``: the deployed name its ``name`` input
+          evaluates to (read only for such a unit).
+        * ``replacement_vars``: ``{key, service, kind, name}`` per replacement-map entry
+          that names an AWS resource (``reduce_replacement_var``).
+        * ``handler``, ``function_name`` and ``source_dir`` of a Lambda unit: the handler
+          string, the deployed name, and the in-repository directory ``git_repo_sub_dir``
+          evaluates to. They are recorded for a unit that can be deployed (it includes a
+          file or has a ``terraform`` block), not for a base file other units include.
+        * ``env``: the entries of ``env_variables.Variables`` that are plain resource names
+          (``literal`` and ``derived``), the names of the others (``other``) and
+          ``defined: true`` (see :meth:`_terragrunt_env`).
+        * ``skip``: ``True`` when the unit file sets ``skip = true`` (Terragrunt then deploys
+          nothing). Written only when true; a missing key means not skipped.
+        * ``dynamic_reason``: ``depth_limit`` when the unit includes more files than may be
+          read, so nothing was taken from them.
+
+        An expression is reduced by :class:`TerragruntEvaluator` (nothing is run, no
+        environment variable is read, no file outside the repository is opened); one that
+        cannot be reduced leaves no entry and no text.
+        """
+        body = _hcl_child(root_node, "body")
+        if body is None or self._repo_root is None:
+            return
+        evaluator = self._terragrunt_evaluator(body, file_path)
+        if evaluator is None or not evaluator.input_keys() & TERRAGRUNT_INPUT_TRIGGER_KEYS:
+            return
+        info: dict[str, Any] = {}
+        reasons: set[str] = set()
+
+        value, reason, found = evaluator.input_value("step_function_file_path")
+        reasons.add(reason or "")
+        if found and value is not None:
+            machine = self._terragrunt_repo_path(value, file_path, want_dir=False)
+            if machine:
+                info["state_machine_file"] = machine
+                value, reason, found = evaluator.input_value("name")
+                reasons.add(reason or "")
+                deployed = reduce_lambda_name(value) if found else None
+                if deployed is not None:
+                    info["state_machine_name"] = deployed
+
+        reduced: dict[tuple[str, str, str], dict[str, str]] = {}
+        for map_name in REPLACEMENT_VAR_MAPS:
+            entries, reason = evaluator.input_entries(map_name)
+            reasons.add(reason or "")
+            for key, entry_value, _entry_line in entries:
+                item = reduce_replacement_var(map_name, key, entry_value)
+                if item is not None:
+                    reduced.setdefault((item["key"], item["service"], item["name"]), item)
+        if reduced:
+            info["replacement_vars"] = [
+                reduced[k] for k in sorted(reduced)
+            ][:MAX_REPLACEMENT_VARS]
+
+        value, reason, found = evaluator.input_value("handler")
+        handler = reduce_lambda_handler(value) if found else None
+        if handler is not None and evaluator.is_deployable():
+            info["handler"] = handler
+            value, _reason, found = evaluator.input_value("function_name")
+            name = reduce_lambda_name(value) if found else None
+            if name is not None:
+                info["function_name"] = name
+            value, _reason, found = evaluator.input_value("git_repo_sub_dir")
+            source_dir = (
+                self._terragrunt_repo_path(value, file_path, want_dir=True)
+                if found and value is not None else None
+            )
+            if source_dir:
+                info["source_dir"] = source_dir
+            env = self._terragrunt_env(evaluator, reasons)
+            if env:
+                info["env"] = env
+        self._terragrunt_triggers(evaluator, info, reasons)
+        if evaluator.unit_flag("skip") == "true":
+            info["skip"] = True
+        if "depth_limit" in reasons:
+            info["dynamic_reason"] = "depth_limit"
+        if info:
+            file_extra["terragrunt_inputs"] = info
+
+    @staticmethod
+    def _terragrunt_env(
+        evaluator: TerragruntEvaluator, reasons: set[str],
+    ) -> dict[str, Any]:
+        """The Lambda environment of a unit, reduced to what can name a resource.
+
+        ``env_variables = { Variables = { NAME = "value" } }`` gives ``{"literal": {NAME:
+        value}, "derived": {NAME: value}, "other": [NAME]}``: ``literal`` holds the entries
+        written as one quoted string, ``derived`` those whose string came from an interpolation
+        the evaluator could reduce (``"x-${local.environment}"``), and ``other`` only the
+        names of the variables that were set but not kept (a value that is not a plain
+        resource name, a secret-looking key, an expression that cannot be reduced). Values are
+        reduced by :func:`reduce_env_literal`; nothing else of the object is stored.
+        """
+        entries, found, reason = evaluator.input_nested_entries(ENV_INPUT_KEY, ENV_INPUT_INNER)
+        reasons.add(reason or "")
+        if not found:
+            return {}
+        literal: dict[str, str] = {}
+        derived: dict[str, str] = {}
+        other: list[str] = []
+        for name, value, plain in entries:
+            kept = reduce_env_literal(name, value)
+            if kept is None:
+                if len(other) < MAX_ENV_ENTRIES * 4:
+                    other.append(name[:64])
+            elif len(literal) + len(derived) < MAX_ENV_ENTRIES:
+                (literal if plain else derived)[name] = kept
+        env: dict[str, Any] = {"defined": True}
+        if literal:
+            env["literal"] = literal
+        if derived:
+            env["derived"] = derived
+        if other:
+            env["other"] = sorted(set(other))
+        return env
+
+    @staticmethod
+    def _terragrunt_triggers(
+        evaluator: TerragruntEvaluator, info: dict[str, Any], reasons: set[str],
+    ) -> None:
+        """What a Lambda unit says fires it: event rules, schedules, SNS topics, an SQS queue.
+
+        Only names, schedule expressions and event-pattern ``source`` strings are kept. The
+        ``input`` document, the description and every other entry of a rule are never read,
+        and a name that looks like a secret is dropped (see ``reduce_event_rule``).
+        """
+        if not evaluator.is_deployable():
+            return
+        rules: list[dict[str, Any]] = []
+        for key in EVENT_RULE_LIST_KEYS:
+            items, reason = evaluator.input_objects(key, EVENT_RULE_FIELDS)
+            reasons.add(reason or "")
+            for item in items:
+                rule = reduce_event_rule(item)
+                if rule is not None and len(rules) < MAX_EVENT_RULES:
+                    rules.append(
+                        {**rule, "list": key} if key != "aws_cloudwatch_event_rules" else rule,
+                    )
+        topics, reason = evaluator.input_strings(SNS_TOPICS_KEY)
+        reasons.add(reason or "")
+        names = [n for n in (reduce_trigger_name(t) for t in topics) if n][:MAX_SNS_TOPICS]
+        queue: Optional[str] = None
+        if evaluator.input_flag("include_sqs") == "true":
+            raw, _reason, found = evaluator.input_value("sqs_name")
+            queue = reduce_trigger_name(raw) if found else None
+            info["include_sqs"] = True
+        if not (rules or names or queue or info.get("include_sqs")):
+            return
+        if rules:
+            info["event_rules"] = rules
+        if names:
+            info["sns_topics"] = names
+        if queue:
+            info["sqs_name"] = queue
+        if "function_name" not in info:
+            value, _reason, found = evaluator.input_value("function_name")
+            name = reduce_lambda_name(value) if found else None
+            if name is not None:
+                info["function_name"] = name
+
+    def _terragrunt_repo_path(self, value: str, file_path: str, want_dir: bool) -> Optional[str]:
+        """The existing in-repository file or directory *value* names, else ``None``.
+
+        *value* is an evaluated path: absolute (``get_repo_root()``-based), or relative to the
+        repository root or to the unit. It must resolve, symbolic links included, inside the
+        repository; a file must not be an excluded one. *value* itself is not kept.
+        """
+        root = self._repo_root
+        if root is None or not is_reference_text(value) or any(ch in value for ch in "?#@$"):
+            return None
+        unit_dir = Path(file_path).parent
+        if not unit_dir.is_absolute():
+            unit_dir = root / unit_dir
+        candidates = (
+            [Path(value)] if os.path.isabs(value) else [root / value, unit_dir / value]
+        )
+        for candidate in candidates:
+            try:
+                resolved = Path(os.path.realpath(candidate))
+                if not _path_is_within(resolved, Path(os.path.realpath(root))):
+                    continue
+                if want_dir:
+                    if resolved.is_dir():
+                        return normalize_file_path(Path(os.path.normpath(candidate)))
+                    continue
+                if not resolved.is_file():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            target = normalize_file_path(Path(os.path.normpath(candidate)))
+            if (
+                normalize_file_path(resolved) in self._excluded_files
+                or target in self._excluded_files
+            ):
+                continue
+            return target
+        return None
+
+    def _append_terragrunt_edge(
+        self,
+        block_type: str,
+        labels: list[str],
+        expr,
+        has_expr: bool,
+        file_path: str,
+        edges: list[EdgeInfo],
+        line: int,
+        *,
+        evaluator: Optional[TerragruntEvaluator] = None,
+        reason: Optional[str] = None,
+    ) -> None:
+        raw = ""
+        is_literal = False
+        if has_expr:
+            found = self._terragrunt_expression_text(expr)
+            if found is None:
+                return
+            raw, is_literal = found
+        extra: dict[str, Any] = {
+            "resolution": "terragrunt_reference", "block": block_type,
+            "dynamic": not is_literal,
+        }
+        if labels:
+            extra["name"] = labels[0]
+        target = EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET
+        value: Optional[str] = None
+        if has_expr and not is_literal:
+            if evaluator is None:
+                reason = "not_found"
+            else:
+                value, reason = evaluator.evaluate(expr)
+        if value is not None:
+            target = self._terragrunt_static_target(block_type, value, file_path, extra)
+            if target == EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET:
+                reason = reason or "not_found"
+            else:
+                extra["resolved_statically"] = True
+                extra["dynamic"] = False
+        elif is_literal and block_type == "terraform":
+            parts = parse_terragrunt_source(raw)
+            extra.update(
+                source_kind=parts["kind"], ref=parts["ref"], subdir=parts["subdir"],
+            )
+            if parts["kind"] == "local":
+                if is_plain_local_path(raw):
+                    target = self._terragrunt_local_target(raw, file_path, _TERRAFORM_CHILDREN)
+            elif parts["base"]:
+                target = EXTERNAL_TERRAFORM_MODULE_PREFIX + parts["base"]
+        elif is_literal and is_plain_local_path(raw):
+            target = self._terragrunt_local_target(raw, file_path, _TERRAGRUNT_CHILDREN)
+        if target == EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET:
+            extra["dynamic"] = True
+            if reason in DYNAMIC_REASONS:
+                extra["dynamic_reason"] = reason
+        edges.append(EdgeInfo(
+            kind="IMPORTS_FROM", source=file_path, target=target,
+            file_path=file_path, line=line, extra=extra,
+        ))
+
+    def _terragrunt_static_target(
+        self, block_type: str, value: str, file_path: str, extra: dict[str, Any],
+    ) -> str:
+        """The target of a statically evaluated reference, or the dynamic target.
+
+        *value* is used here and not kept. A remote ``terraform.source`` is reduced exactly
+        like a written-out one (no credentials, only ``ref`` and ``version``). A local path
+        must name an existing file inside the repository.
+        """
+        children: tuple[str, ...]
+        if block_type == "terraform":
+            parts = parse_terragrunt_source(value)
+            extra.update(
+                source_kind=parts["kind"], ref=parts["ref"], subdir=parts["subdir"],
+            )
+            if parts["kind"] != "local" and not os.path.isabs(value):
+                if parts["base"]:
+                    return EXTERNAL_TERRAFORM_MODULE_PREFIX + parts["base"]
+                return EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET
+            extra["source_kind"] = "local"
+            children = _TERRAFORM_CHILDREN
+        else:
+            children = _TERRAGRUNT_CHILDREN
+        if not is_plain_local_path(value):
+            return EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET
+        base = Path(file_path).parent
+        raw = value
+        if os.path.isabs(value):
+            anchor = base if base.is_absolute() else (self._repo_root or Path.cwd()) / base
+            try:
+                raw = os.path.relpath(value, os.path.realpath(anchor))
+            except ValueError:
+                return EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET
+        found = self._confined_local_file(base, raw, children)
+        return found if found else EXTERNAL_DYNAMIC_TERRAGRUNT_TARGET
+
+    def _terragrunt_evaluator(self, body_node, file_path: str) -> Optional[TerragruntEvaluator]:
+        """An evaluator for the file *body_node* is in, or ``None`` without a repository root."""
+        if self._repo_root is None:
+            return None
+        root = body_node
+        while root.parent is not None:
+            root = root.parent
+        parser = self._get_parser("hcl")
+        if parser is None:
+            return None
+
+        def parse(data: bytes):
+            return parser.parse(data).root_node
+
+        def excluded(resolved: Path) -> bool:
+            return normalize_file_path(resolved) in self._excluded_files
+
+        return TerragruntEvaluator(self._repo_root, Path(file_path), root, parse, excluded)
+
+    @staticmethod
+    def _hcl_is_literal_string(expr) -> bool:
+        literal = _hcl_child(expr, "literal_value")
+        string_lit = _hcl_child(literal, "string_lit") if literal is not None else None
+        return string_lit is not None and _hcl_child(string_lit, "template_literal") is not None
+
+    @staticmethod
+    def _terragrunt_path_list(expr) -> Optional[list[tuple[Any, int]]]:
+        """The ``(expression, line)`` of each entry of a written-out list, else ``None``."""
+        collection = _hcl_child(expr, "collection_value")
+        tup = _hcl_child(collection, "tuple") if collection is not None else None
+        if tup is None:
+            return None
+        return [
+            (child, child.start_point[0] + 1)
+            for child in tup.children
+            if child.type == "expression"
+        ][:_MAX_TERRAGRUNT_DEPENDENCY_PATHS]
+
+    @staticmethod
+    def _terragrunt_attribute(body_node, attr_name: str) -> tuple[Optional[Any], int]:
+        """``(expression node, line)`` of attribute *attr_name*, or ``(None, 0)`` if absent."""
+        for attr in body_node.children:
+            if attr.type != "attribute":
+                continue
+            key = _hcl_child(attr, "identifier")
+            expr = _hcl_child(attr, "expression")
+            if key is None or expr is None or _hcl_text(key) != attr_name:
+                continue
+            return expr, attr.start_point[0] + 1
+        return None, 0
+
+    @staticmethod
+    def _terragrunt_expression_text(expr) -> Optional[tuple[str, bool]]:
+        """``(text, is_literal)`` of an expression, or ``None`` if it is not reference-shaped.
+
+        A plain quoted string is literal. Any other expression is returned as its source text
+        with ``is_literal`` false, only so that the caller can tell it apart; the text is
+        never stored. One that is not a reference-shaped string is dropped.
+        """
+        literal = _hcl_child(expr, "literal_value")
+        string_lit = _hcl_child(literal, "string_lit") if literal is not None else None
+        template = (
+            _hcl_child(string_lit, "template_literal") if string_lit is not None else None
+        )
+        if template is not None:
+            text, is_literal = _hcl_text(template).strip(), True
+        else:
+            text, is_literal = _hcl_text(expr).strip(), False
+        if not is_reference_text(text):
+            return None
+        return text, is_literal
+
+    def _terragrunt_local_target(
+        self, raw: str, file_path: str, children: tuple[str, ...],
+    ) -> str:
+        """The in-repo file a relative Terragrunt path names, else the raw text.
+
+        A path to a directory (a module, or a dependency's config) names the first of
+        *children* inside it that exists.
+        """
+        resolved = self._resolve_module_to_file(raw, file_path, "hcl")
+        if resolved:
+            return resolved
+        return self._confined_local_file(Path(file_path).parent, raw, children) or raw
+
+    def _confined_local_file(
+        self, base: Path, raw: str, children: tuple[str, ...],
+    ) -> Optional[str]:
+        """The existing file *raw* names below *base*, or ``None`` when it is not allowed.
+
+        Used for the local references of infrastructure files. An absolute *raw* is never
+        probed. Each probed path (*raw* itself, then each of *children* inside it) must
+        resolve, symbolic links included, to a file inside the repository root and must not
+        be an excluded file. Without a repository root only a relative path that stays
+        below the working directory is accepted.
+        """
+        if (
+            not raw
+            or Path(raw).is_absolute()
+            or raw.startswith(("/", "\\"))
+            or re.match(r"[A-Za-z]:", raw)
+        ):
+            return None
+        candidate = Path(os.path.normpath(base / raw))
+        root = self._repo_root
+        if root is None:
+            if candidate.is_absolute() or candidate.parts[:1] == (os.pardir,):
+                return None
+            anchor = Path.cwd().resolve()
+        else:
+            anchor = root
+        for name in children:
+            if name == "*.tf":
+                name = self._first_terraform_file(candidate, anchor)
+                if not name:
+                    continue
+            target = candidate / name if name else candidate
+            probe = target if target.is_absolute() else anchor / target
+            try:
+                resolved = probe.resolve()
+                if not _path_is_within(resolved, anchor) or not resolved.is_file():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if (
+                normalize_file_path(resolved) in self._excluded_files
+                or normalize_file_path(target) in self._excluded_files
+            ):
+                continue
+            return normalize_file_path(target)
+        return None
+
+    @staticmethod
+    def _first_terraform_file(directory: Path, anchor: Path) -> str:
+        """The name of the first ``*.tf`` file (by name) in *directory*, or ``""``.
+
+        Sorted, so the answer does not depend on the order the file system lists entries.
+        At most 5,000 entries are looked at.
+        """
+        probe = directory if directory.is_absolute() else anchor / directory
+        names: list[str] = []
+        try:
+            with os.scandir(probe) as entries:
+                for count, entry in enumerate(entries):
+                    if count >= 5_000:
+                        return ""
+                    if entry.name.endswith(".tf") and entry.is_file():
+                        names.append(entry.name)
+        except OSError:
+            return ""
+        return min(names) if names else ""
 
     def _emit_hcl_locals(
         self,
@@ -13426,6 +15809,36 @@ class CodeParser:
             ))
             return True
         return False
+
+    def _extract_bash_trap_command(
+        self,
+        node,
+        file_path: str,
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        defined_names: Optional[set[str]],
+    ) -> None:
+        """``trap cleanup EXIT``: the handler function the file defines is called."""
+        if not defined_names:
+            return
+        parsed = _shell_trap.trap_action_and_signals(node)
+        if parsed is None:
+            return
+        action, signals = parsed
+        caller = (
+            self._qualify(enclosing_func, file_path, enclosing_class)
+            if enclosing_func else file_path
+        )
+        for name in _shell_trap.handler_names(action, defined_names):
+            edges.append(EdgeInfo(
+                kind="CALLS",
+                source=caller,
+                target=self._qualify(name, file_path, None),
+                file_path=file_path,
+                line=node.start_point[0] + 1,
+                extra={"bash_trap": ",".join(signals)},
+            ))
 
     def _extract_dart_calls_from_children(
         self,
@@ -15044,9 +17457,9 @@ class CodeParser:
             # definition, and what it evaluates besides the component still belongs
             # to the enclosing scope. That starts with its type annotation:
             # `const Card: FC<Props> = memo(...)` references Props from here.
-            rest: list = []
-            if wrapper_calls:
-                rest = [sub for sub in declarator.children if sub.type == "type_annotation"]
+            rest: list = [
+                sub for sub in declarator.children if sub.type == "type_annotation"
+            ]
             for wrapper_call in wrapper_calls:
                 # `memo(...)` and any wrapper it nests are called where the
                 # declaration is, so the edges belong to the enclosing function.
@@ -15152,6 +17565,133 @@ class CodeParser:
             func_node, source, language, file_path, nodes, edges,
             enclosing_class=enclosing_class,
             enclosing_func=prop_name,
+            import_map=import_map,
+            defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
+
+    def _extract_js_anonymous_default(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """``export default function () {}`` / ``export default () => {}`` (round 17).
+
+        The function has no name, so it had no node: nothing it calls had a
+        caller, and a default import of the module had nothing to bind to. The
+        node is named after the file (``escape-for-regex.js`` gives
+        ``escape-for-regex``; ``index.js`` takes its directory's name). That
+        name is not one the source can call: the node is reached through a
+        default import of the file only (see :mod:`js_default_imports`).
+        Not when the file already defines something of that name.
+        """
+        if enclosing_class or enclosing_func:
+            return False
+        if child.parent is None or child.parent.type != "program":
+            return False
+        if not any(c.type == "default" for c in child.children):
+            return False
+        func_node = child.child_by_field_name("value")
+        if func_node is None or func_node.type not in self._JS_FUNC_VALUE_TYPES:
+            return False
+        if func_node.child_by_field_name("name") is not None:
+            return False
+        path = Path(file_path)
+        name = path.name.split(".", 1)[0]
+        if name == "index":
+            name = path.parent.name
+        if not name or (defined_names is not None and name in defined_names) or any(
+            n.name == name and n.kind != "File" for n in nodes
+        ):
+            return False
+        is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
+        nodes.append(NodeInfo(
+            kind="Test" if is_test else "Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=None,
+            params=self._get_params(func_node, language, source),
+            is_test=is_test,
+            extra={js_default_imports.ANONYMOUS_DEFAULT_KEY: True},
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=file_path,
+            target=self._qualify(name, file_path, None),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        self._extract_from_tree(
+            func_node, source, language, file_path, nodes, edges,
+            enclosing_class=None,
+            enclosing_func=name,
+            import_map=import_map,
+            defined_names=defined_names,
+            _depth=_depth + 1,
+        )
+        return True
+
+    def _extract_js_literal_member(
+        self,
+        child,
+        source: bytes,
+        language: str,
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+        enclosing_class: Optional[str],
+        enclosing_func: Optional[str],
+        import_map: Optional[dict[str, str]],
+        defined_names: Optional[set[str]],
+        _depth: int,
+    ) -> bool:
+        """``key: function () {}`` in an Ember ``extend`` / ``create`` / ``reopen`` literal.
+
+        Same node shape as a shorthand method of that literal (no parent, CONTAINS
+        from the file). Rules: :mod:`object_literal_members` (round 14).
+        """
+        if enclosing_class or enclosing_func:
+            return False
+        member = literal_pair_member(child)
+        if member is None:
+            return False
+        name, func_node = member
+        is_test = _is_test_function(name, file_path, repo_root=self._repo_root)
+        nodes.append(NodeInfo(
+            kind="Test" if is_test else "Function",
+            name=name,
+            file_path=file_path,
+            line_start=child.start_point[0] + 1,
+            line_end=child.end_point[0] + 1,
+            language=language,
+            parent_name=None,
+            params=self._get_params(func_node, language, source),
+            is_test=is_test,
+        ))
+        edges.append(EdgeInfo(
+            kind="CONTAINS",
+            source=file_path,
+            target=self._qualify(name, file_path, None),
+            file_path=file_path,
+            line=child.start_point[0] + 1,
+        ))
+        self._extract_from_tree(
+            func_node, source, language, file_path, nodes, edges,
+            enclosing_class=None,
+            enclosing_func=name,
             import_map=import_map,
             defined_names=defined_names,
             _depth=_depth + 1,
@@ -15359,6 +17899,59 @@ class CodeParser:
                     values.extend(self._spring_config_string_literals(argument))
         return values
 
+    def _spring_annotation_literal(self, annotation_node) -> tuple[Optional[str], bool]:
+        """Read the ``value`` argument of a Java annotation as one string literal.
+
+        Returns ``(value, dynamic)``.  ``dynamic`` is true when the annotation
+        names a value that is not a plain string literal (a constant or an
+        expression), so a caller must not guess what it stands for.
+        """
+        for child in annotation_node.children:
+            if child.type != "annotation_argument_list":
+                continue
+            for argument in child.children:
+                if argument.type == "element_value_pair":
+                    named = [part for part in argument.children if part.is_named]
+                    if len(named) < 2 or named[0].text.decode("utf-8", "replace") != "value":
+                        continue
+                    argument = named[-1]
+                elif not argument.is_named:
+                    continue
+                if argument.type == "string_literal":
+                    text = argument.text.decode("utf-8", errors="replace")
+                    if len(text) >= 2 and "\\" not in text:
+                        return text[1:-1], False
+                return None, True
+        return None, False
+
+    def _spring_qualifier_extra(self, owner_node) -> dict:
+        """``qualifier`` extra for a field or parameter carrying ``@Qualifier``."""
+        for annotation in self._java_annotations_named(owner_node, frozenset({"Qualifier"})):
+            value, _ = self._spring_annotation_literal(annotation)
+            return {"qualifier": value} if value else {"qualifier_dynamic": True}
+        return {}
+
+    def _spring_bean_identity_extra(self, class_node) -> dict:
+        """Bean name and qualifier values declared on a Spring component class."""
+        extra: dict = {}
+        qualifiers: list[str] = []
+        for annotation in self._java_annotations_named(
+            class_node,
+            _SPRING_BEAN_NAME_ANNOTATIONS | frozenset({"Qualifier"}),
+        ):
+            name = self._java_annotation_name(annotation)
+            value, dynamic = self._spring_annotation_literal(annotation)
+            if name == "Qualifier":
+                if value:
+                    qualifiers.append(value)
+            elif value:
+                extra.setdefault("spring_bean_name", value)
+            elif dynamic:
+                extra["spring_bean_name_dynamic"] = True
+        if qualifiers:
+            extra["spring_qualifiers"] = sorted(set(qualifiers))
+        return extra
+
     def _emit_spring_config_edges(
         self,
         class_node,
@@ -15546,6 +18139,7 @@ class CodeParser:
                 "injection_type": injection_type,
                 "field_name": field_name,
             }
+            extra.update(self._spring_qualifier_extra(field_node))
             if import_map is not None:
                 extra["java_type"] = self._spring_java_type(field_type, import_map)
             edges.append(EdgeInfo(
@@ -15587,6 +18181,7 @@ class CodeParser:
                     extra: dict = {"injection_type": "constructor"}
                     if param_name:
                         extra["field_name"] = param_name
+                    extra.update(self._spring_qualifier_extra(param))
                     if import_map is not None:
                         extra["java_type"] = self._spring_java_type(param_type, import_map)
                     edges.append(EdgeInfo(
@@ -15681,6 +18276,20 @@ class CodeParser:
                     paths.extend(self._java_string_literal_values(argument))
         return paths or [""]
 
+    def _spring_mapping_conditions(self, annotation_node, key: str) -> list[str]:
+        """The ``params`` or ``headers`` conditions of a mapping, as written."""
+        values: list[str] = []
+        for child in annotation_node.children:
+            if child.type != "annotation_argument_list":
+                continue
+            for argument in child.children:
+                if argument.type != "element_value_pair":
+                    continue
+                named = [part for part in argument.children if part.is_named]
+                if len(named) >= 2 and named[0].text.decode("utf-8", errors="replace") == key:
+                    values.extend(self._java_string_literal_values(named[-1]))
+        return values
+
     def _spring_mapping_methods(self, annotation_node, name: str) -> list[str]:
         """Extract HTTP verbs from composed mappings or RequestMethod values."""
         composed = _SPRING_REQUEST_MAPPINGS[name]
@@ -15753,20 +18362,34 @@ class CodeParser:
                 continue
             paths = self._spring_mapping_paths(annotation)
             methods = self._spring_mapping_methods(annotation, annotation_name)
+            # ``path = {"", "/"}`` joins to one route twice. One endpoint carries it, and
+            # the spellings it was written with are kept in ``path_variants``.
+            seen: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}
             for prefix in prefixes:
                 for path in paths:
                     route = self._join_spring_route(prefix, path)
                     for method in methods:
+                        earlier = seen.get((method, route))
+                        if earlier is not None:
+                            variants = earlier[0].setdefault("path_variants", [earlier[1]])
+                            if path not in variants:
+                                variants.append(path)
+                            continue
                         endpoint_name = (
                             f"{method_name}@{annotation_name}"
                             f"[{annotation_index}:{emitted}] {method} {route}"
                         )
-                        metadata = {
+                        metadata: dict[str, Any] = {
                             "annotation": annotation_name,
                             "handler": method_name,
                             "http_method": method,
                             "route": route,
                         }
+                        for key in ("params", "headers"):
+                            found_conditions = self._spring_mapping_conditions(annotation, key)
+                            if found_conditions:
+                                metadata[key] = found_conditions
+                        seen[(method, route)] = (metadata, path)
                         nodes.append(NodeInfo(
                             kind="Endpoint",
                             name=endpoint_name,
@@ -15787,6 +18410,318 @@ class CodeParser:
                         ))
                         emitted += 1
         return emitted
+
+    @staticmethod
+    def _spring_feign_literal(node) -> tuple[str, bool]:
+        """Fold a Java annotation value into ``(text, dynamic)`` without evaluating it.
+
+        String literals and ``+`` chains of them fold into one value. Anything
+        else (a constant, a call) contributes ``_SPRING_FEIGN_UNRESOLVED`` as its
+        text and marks the value dynamic, so a dropped piece stays visible.
+        """
+        if node.type == "string_literal":
+            text = node.text.decode("utf-8", errors="replace")
+            return (text[1:-1] if len(text) >= 2 else "", False)
+        if node.type == "parenthesized_expression":
+            inner = [part for part in node.children if part.is_named]
+            if len(inner) == 1:
+                return CodeParser._spring_feign_literal(inner[0])
+        if node.type == "binary_expression":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            operator = node.child_by_field_name("operator")
+            if (
+                left is not None
+                and right is not None
+                and operator is not None
+                and operator.text == b"+"
+            ):
+                left_text, left_dynamic = CodeParser._spring_feign_literal(left)
+                right_text, right_dynamic = CodeParser._spring_feign_literal(right)
+                return (left_text + right_text, left_dynamic or right_dynamic)
+        return (_SPRING_FEIGN_UNRESOLVED, True)
+
+    @staticmethod
+    def _spring_feign_literal_parts(*texts: str) -> list[str]:
+        """Return the known literal fragments of route texts, in order."""
+        parts: list[str] = []
+        for text in texts:
+            parts.extend(
+                piece for piece in text.split(_SPRING_FEIGN_UNRESOLVED) if piece
+            )
+        return parts
+
+    def _spring_feign_has_uri_parameter(self, method_node) -> bool:
+        """Return whether a Feign method takes a ``java.net.URI`` argument."""
+        parameters = method_node.child_by_field_name("parameters")
+        if parameters is None:
+            return False
+        for parameter in parameters.children:
+            if parameter.type != "formal_parameter":
+                continue
+            type_node = parameter.child_by_field_name("type")
+            if type_node is None:
+                continue
+            text = type_node.text.decode("utf-8", errors="replace")
+            if "".join(text.split()) in _SPRING_FEIGN_URI_TYPES:
+                return True
+        return False
+
+    @staticmethod
+    def _spring_feign_values(value_node) -> list[tuple[str, bool]]:
+        """Return the folded values of one annotation argument (array or scalar)."""
+        if value_node.type == "element_value_array_initializer":
+            return [
+                CodeParser._spring_feign_literal(part)
+                for part in value_node.children
+                if part.is_named and not part.type.endswith("comment")
+            ]
+        return [CodeParser._spring_feign_literal(value_node)]
+
+    @staticmethod
+    def _spring_feign_arguments(annotation_node) -> list[tuple[str, object]]:
+        """Return ``(key, value_node)`` pairs; a lone unnamed argument is ``value``."""
+        arguments: list[tuple[str, object]] = []
+        for child in annotation_node.children:
+            if child.type != "annotation_argument_list":
+                continue
+            for argument in child.children:
+                if argument.type == "element_value_pair":
+                    named = [part for part in argument.children if part.is_named]
+                    if len(named) >= 2 and named[0].type == "identifier":
+                        key = named[0].text.decode("utf-8", errors="replace")
+                        arguments.append((key, named[-1]))
+                elif argument.is_named and not argument.type.endswith("comment"):
+                    arguments.append(("value", argument))
+        return arguments
+
+    @staticmethod
+    def _spring_feign_placeholder_keys(text: str) -> list[str]:
+        """Return the normalized ``${key}`` names in a string, in order, without defaults."""
+        keys: list[str] = []
+        for match in _SPRING_PLACEHOLDER_RE.finditer(text):
+            key = normalize_spring_config_key(match.group(1).split(":", 1)[0].strip())
+            if key and key not in keys:
+                keys.append(key)
+        return keys
+
+    def _spring_feign_client_attributes(self, annotation_node) -> dict:
+        """Read ``@FeignClient`` attributes; the ``url`` is reduced to placeholder keys."""
+        name: Optional[str] = None
+        context_id: Optional[str] = None
+        path = ""
+        path_dynamic = False
+        url_text = ""
+        for key, value_node in self._spring_feign_arguments(annotation_node):
+            values = self._spring_feign_values(value_node)
+            text, dynamic = values[0] if values else ("", False)
+            if key in ("name", "value", "serviceId"):
+                # ``name`` wins over ``value``; neither is meaningful when dynamic.
+                if not dynamic and (name is None or key == "name"):
+                    name = text
+            elif key == "contextId":
+                if not dynamic:
+                    context_id = text
+            elif key == "path":
+                path, path_dynamic = text, dynamic
+            elif key == "url":
+                url_text = "" if dynamic else text
+        config_keys: list[str] = []
+        for text in (name or "", url_text, path):
+            for key in self._spring_feign_placeholder_keys(text):
+                if key not in config_keys:
+                    config_keys.append(key)
+        return {
+            "name": name or None,
+            "context_id": context_id or None,
+            "path": path,
+            "path_dynamic": path_dynamic,
+            "url_literal": bool(_SPRING_PLACEHOLDER_RE.sub("", url_text).strip()),
+            "config_keys": config_keys,
+        }
+
+    def _emit_spring_feign_config_edges(
+        self,
+        class_node,
+        class_name: str,
+        enclosing_class: Optional[str],
+        file_path: str,
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Emit DEPENDS_ON_CONFIG edges for ``${key}`` placeholders in ``@FeignClient``."""
+        source = self._qualify(class_name, file_path, enclosing_class)
+        for annotation in self._java_annotations_named(
+            class_node, _SPRING_FEIGN_CLIENT_ANNOTATIONS,
+        ):
+            for key in self._spring_feign_client_attributes(annotation)["config_keys"]:
+                edges.append(EdgeInfo(
+                    kind="DEPENDS_ON_CONFIG",
+                    source=source,
+                    target=f"config:{key}",
+                    file_path=file_path,
+                    line=annotation.start_point[0] + 1,
+                    extra={"config_key": key, "resolution": "feign_client"},
+                ))
+
+    def _emit_spring_feign_client_nodes(
+        self,
+        method_node,
+        method_name: str,
+        class_name: Optional[str],
+        file_path: str,
+        import_map: dict[str, str],
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> int:
+        """Emit outbound endpoints and REQUESTS edges for a Feign client method."""
+        encoded = import_map.get(f"{_SPRING_FEIGN_CLIENT_KEY}{class_name or ''}")
+        if not encoded:
+            return 0
+        try:
+            client = json.loads(encoded)
+        except (TypeError, ValueError):
+            return 0
+        if not isinstance(client, dict):
+            return 0
+        annotations = self._java_annotations_named(
+            method_node,
+            frozenset(_SPRING_REQUEST_MAPPINGS),
+        )
+        if not annotations:
+            return 0
+
+        prefixes = client.get("prefixes")
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
+            prefixes = []
+        prefixes = prefixes or [""]
+        interface_keys = [k for k in client.get("config_keys", []) if isinstance(k, str)]
+
+        source = self._qualify(method_name, file_path, class_name)
+        # Feign sends the request to the URI argument instead of the mapped path.
+        url_from_argument = self._spring_feign_has_uri_parameter(method_node)
+        emitted = 0
+        for annotation_index, annotation in enumerate(annotations):
+            annotation_name = self._java_annotation_name(annotation)
+            if annotation_name is None:
+                continue
+            mapped: list[tuple[str, bool]] = []
+            for key, value_node in self._spring_feign_arguments(annotation):
+                if key in ("path", "value"):
+                    mapped.extend(self._spring_feign_values(value_node))
+            mapped = mapped or [("", False)]
+            # OpenFeign's SpringMvcContract treats a @RequestMapping without
+            # ``method`` as GET, unlike a controller where it matches any verb.
+            verbs = self._spring_mapping_methods(annotation, annotation_name)
+            if verbs == ["ANY"]:
+                verbs = ["GET"]
+            for prefix in prefixes:
+                for path, path_dynamic in mapped:
+                    client_path = client.get("path", "")
+                    route = self._join_spring_route(
+                        self._join_spring_route(client_path, prefix),
+                        path,
+                    )
+                    unresolved = _SPRING_FEIGN_UNRESOLVED in route
+                    config_keys = list(interface_keys)
+                    for key in self._spring_feign_placeholder_keys(path):
+                        if key not in config_keys:
+                            config_keys.append(key)
+                    route_dynamic = bool(
+                        client.get("path_dynamic")
+                        or unresolved
+                        or path_dynamic
+                        or _SPRING_FEIGN_ABSOLUTE_URL_RE.match(path)
+                    )
+                    for verb in verbs:
+                        endpoint_name = (
+                            f"{method_name}@{annotation_name}"
+                            f"[{annotation_index}:{emitted}] {verb} {route}"
+                        )
+                        metadata: dict[str, Any] = {
+                            "annotation": annotation_name,
+                            "client_method": method_name,
+                            "http_method": verb,
+                            "route": route,
+                            "role": "client",
+                            "client": "feign",
+                            "config_keys": config_keys,
+                            "route_dynamic": route_dynamic,
+                            "url_literal": bool(client.get("url_literal")),
+                        }
+                        if unresolved:
+                            metadata["route_literal_parts"] = (
+                                self._spring_feign_literal_parts(client_path, prefix, path)
+                            )
+                        if url_from_argument:
+                            metadata["url_from_argument"] = True
+                        service = client.get("name")
+                        if service and "${" not in service:
+                            metadata["service"] = service
+                        else:
+                            metadata["service_unresolved"] = True
+                        if client.get("context_id"):
+                            metadata["context_id"] = client["context_id"]
+                        nodes.append(NodeInfo(
+                            kind="Endpoint",
+                            name=endpoint_name,
+                            file_path=file_path,
+                            line_start=annotation.start_point[0] + 1,
+                            line_end=annotation.end_point[0] + 1,
+                            language="java",
+                            parent_name=class_name,
+                            extra=metadata,
+                        ))
+                        edges.append(EdgeInfo(
+                            kind=SPRING_FEIGN_EDGE_KIND,
+                            source=source,
+                            target=self._qualify(endpoint_name, file_path, class_name),
+                            file_path=file_path,
+                            line=annotation.start_point[0] + 1,
+                            extra={**metadata, "resolution": "spring_feign_client"},
+                        ))
+                        emitted += 1
+        return emitted
+
+    def _emit_resttemplate_nodes(
+        self,
+        method_node,
+        method_name: str,
+        class_name: Optional[str],
+        file_path: str,
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> int:
+        """Emit outbound endpoints and REQUESTS edges for ``RestTemplate`` calls in a method.
+
+        The nodes carry the fields a Feign client method's do (``service``, ``http_method``,
+        ``route``), so ``cross_repo_requests_tool`` joins them the same way. See
+        :mod:`code_review_graph.resttemplate_calls`.
+        """
+        consts, types = java_scope_facts(method_node, self._java_const_index())
+        calls = _find_resttemplate_calls(method_node, consts, types)
+        source = self._qualify(method_name, file_path, class_name)
+        for index, call in enumerate(calls):
+            endpoint_name = f"{method_name}@RestTemplate[{index}] {call['verb']} {call['route']}"
+            extra = call["extra"]
+            nodes.append(NodeInfo(
+                kind="Endpoint",
+                name=endpoint_name,
+                file_path=file_path,
+                line_start=call["line"],
+                line_end=call["line_end"],
+                language="java",
+                parent_name=class_name,
+                extra=extra,
+            ))
+            edges.append(EdgeInfo(
+                kind=SPRING_FEIGN_EDGE_KIND,
+                source=source,
+                target=self._qualify(endpoint_name, file_path, class_name),
+                file_path=file_path,
+                line=call["line"],
+                extra={**extra, "resolution": "spring_resttemplate"},
+            ))
+        return len(calls)
 
     def _java_invocation_chain_has_route(self, invocation) -> bool:
         """Return whether a fluent Java invocation is rooted at ``route()``."""
@@ -16005,6 +18940,7 @@ class CodeParser:
                 "annotation": "Scheduled",
                 "schedule_kind": schedule_kind,
                 **attributes,
+                "timing": schedule_timing(attributes),
             }
             nodes.append(NodeInfo(
                 kind="Scheduler",
@@ -16139,7 +19075,8 @@ class CodeParser:
                     "event_type": identity,
                     "resolution": "spring_event_listener",
                 }
-                for key in ("condition", "id", "defaultExecution"):
+                extra["listener_annotation"] = self._java_annotation_name(annotation)
+                for key in ("condition", "id", "defaultExecution", "phase", "fallbackExecution"):
                     if key in attributes:
                         extra[key] = attributes[key]
                 edges.append(EdgeInfo(
@@ -16413,24 +19350,30 @@ class CodeParser:
                 topics = self._get_kafka_annotation_topics(mod)
                 if topics:
                     for topic in topics:
-                        edges.append(EdgeInfo(
+                        consumer = EdgeInfo(
                             kind="CONSUMES",
                             source=qualified_source,
                             target=f"kafka:{topic}",
                             file_path=file_path,
                             line=method_node.start_point[0] + 1,
-                            extra={"topic": topic, "kafka_type": "KafkaListener"},
-                        ))
+                            extra={
+                                "topic": topic,
+                                "kafka_type": "KafkaListener",
+                                "resolution": "kafka_listener",
+                            },
+                        )
+                        edges.extend((consumer, trigger_edge(consumer)))
                 else:
                     # @KafkaListener without resolvable topic (config placeholder)
-                    edges.append(EdgeInfo(
+                    consumer = EdgeInfo(
                         kind="CONSUMES",
                         source=qualified_source,
                         target="kafka:config",
                         file_path=file_path,
                         line=method_node.start_point[0] + 1,
-                        extra={"kafka_type": ann_name},
-                    ))
+                        extra={"kafka_type": ann_name, "resolution": "kafka_listener"},
+                    )
+                    edges.extend((consumer, trigger_edge(consumer)))
 
     def _get_docstring_summary(self, node, language: str) -> Optional[str]:
         """Extract a bounded documentation summary for a definition node."""
@@ -16637,12 +19580,19 @@ class CodeParser:
                 )
             if any(c.type == "modifier" and c.text == b"partial" for c in child.children):
                 extra["csharp_partial"] = True
+        if language == "scala":
+            extra.update(_scala_parse.class_extra(child))
         # TypeScript interfaces and type aliases share kind Class but have no
         # runtime body, so changes.py must not report them as test gaps (#1109).
         if language in ("typescript", "tsx") and child.type in (
             "interface_declaration", "type_alias_declaration",
         ):
             extra["typescript_kind"] = child.type
+            if _ts_is_data_shape(child):
+                extra["ts_data_shape"] = True
+        type_form = _class_type_form(child, language)
+        if type_form:
+            extra["type_form"] = type_form
         # A PHP interface or trait is not a superclass: a method it declares is
         # not what ``$this->m()`` runs through ``extends``.
         if language == "php" and child.type in (
@@ -16674,6 +19624,22 @@ class CodeParser:
                     for modifier in child.children if modifier.type == "modifiers"
                     for grandchild in modifier.children
                 ) else "concrete"
+            if child.type == "record_declaration":
+                # The component names are the implicit accessor methods.
+                header = child.child_by_field_name("parameters")
+                components = [
+                    name_node.text.decode("utf-8", errors="replace")
+                    for param in (header.named_children if header is not None else ())
+                    if param.type in ("formal_parameter", "spread_parameter")
+                    for name_node in [param.child_by_field_name("name")]
+                    if name_node is not None
+                ]
+                if components:
+                    extra["record_components"] = components
+            if child.type == "class_declaration":
+                inheritable = _java_calls.inheritable_fields(child)
+                if inheritable:
+                    extra[_java_calls.FIELDS_KEY] = inheritable
             class_annotations = self._get_java_annotations(child)
             spring_stereotypes = [
                 a for a in class_annotations if a in _SPRING_STEREOTYPE_ANNOTATIONS
@@ -16682,6 +19648,7 @@ class CodeParser:
                 extra["spring_stereotype"] = spring_stereotypes[0]
             if class_annotations:
                 extra["spring_annotations"] = class_annotations
+            extra.update(self._spring_bean_identity_extra(child))
             temporal_roles = [
                 a for a in class_annotations if a in _TEMPORAL_INTERFACE_ANNOTATIONS
             ]
@@ -16703,6 +19670,35 @@ class CodeParser:
                     import_map[f"{_SPRING_REQUEST_PREFIX_KEY}{name}"] = json.dumps(
                         request_prefixes,
                     )
+                feign_annotations = self._java_annotations_named(
+                    child, _SPRING_FEIGN_CLIENT_ANNOTATIONS,
+                )
+                if feign_annotations:
+                    feign = self._spring_feign_client_attributes(feign_annotations[0])
+                    # Legacy: current OpenFeign rejects @RequestMapping on a client
+                    # interface, older releases applied it as a route prefix.
+                    # Folded with the Feign helpers so an unresolved constant stays
+                    # visible instead of being dropped as it is for a server prefix.
+                    feign_prefixes: list[str] = []
+                    for mapping in self._java_annotations_named(
+                        child, frozenset({"RequestMapping"}),
+                    ):
+                        for key, value_node in self._spring_feign_arguments(mapping):
+                            if key in ("path", "value"):
+                                feign_prefixes.extend(
+                                    text for text, _ in self._spring_feign_values(value_node)
+                                )
+                    feign["prefixes"] = feign_prefixes
+                    # Keyed by the full scope chain so a nested interface resolves.
+                    feign_scope = f"{class_parent}.{name}" if class_parent else name
+                    import_map[f"{_SPRING_FEIGN_CLIENT_KEY}{feign_scope}"] = json.dumps(
+                        feign,
+                    )
+                    extra["spring_feign_client"] = True
+                    if feign["name"] and "${" not in feign["name"]:
+                        extra["feign_name"] = feign["name"]
+                    if feign["context_id"] and "${" not in feign["context_id"]:
+                        extra["feign_context_id"] = feign["context_id"]
 
         # Class-level annotation persistence for all annotation-bearing
         # languages.  Kotlin (@HiltViewModel, @AndroidEntryPoint) and C#
@@ -16762,7 +19758,12 @@ class CodeParser:
         for base in bases:
             inheritance_extra = {}
             if language == "java" and import_map is not None:
-                inheritance_extra["java_type"] = self._spring_java_type(base, import_map)
+                # ``Base<Long>``: the import names ``Base``, so the type
+                # arguments are cut before the lookup. With them the name
+                # matched no import and was put in the file's own package.
+                inheritance_extra["java_type"] = self._spring_java_type(
+                    base.split("<", 1)[0].strip(), import_map,
+                )
             edges.append(EdgeInfo(
                 kind="INHERITS",
                 source=self._qualify(
@@ -16783,10 +19784,24 @@ class CodeParser:
             self._emit_spring_config_edges(
                 child, name, enclosing_class, file_path, edges,
             )
+            self._emit_spring_feign_config_edges(
+                child, name, enclosing_class, file_path, edges,
+            )
             # Temporal: emit TEMPORAL_STUB edges for activity/workflow stub fields
             self._emit_temporal_stub_fields(child, name, file_path, edges)
             # Kafka: emit CONSUMES/PRODUCES edges for Kafka field declarations
             self._emit_kafka_edges_from_class(child, name, file_path, edges)
+            # RabbitMQ: queue-to-exchange bindings kept in static field initializers
+            emit_class_binding_edges(
+                child, self._qualify(name, file_path, enclosing_class), file_path, edges,
+                self._java_const_index(),
+            )
+
+        if language == "java":
+            self._emit_java_synthesized_members(
+                child, name, class_parent, file_path, extra.get("java_package"),
+                import_map, nodes, edges,
+            )
 
         # Recurse into class body. Descend with the full accumulated scope
         # chain (``Parent.Name``), not the bare leaf name: the class node is
@@ -16817,6 +19832,63 @@ class CodeParser:
             _depth=_depth + 1,
         )
         return True
+
+    def _emit_java_synthesized_members(
+        self,
+        class_node,
+        name: str,
+        class_parent: Optional[str],
+        file_path: str,
+        package: Optional[str],
+        import_map: Optional[dict[str, str]],
+        nodes: list[NodeInfo],
+        edges: list[EdgeInfo],
+    ) -> None:
+        """Nodes for the members the compiler writes (see ``java_synthesized``)."""
+        found = _java_synthesized.synthesized_members(
+            class_node, name, import_map, _JAVA_WILDCARD_PACKAGES_KEY,
+        )
+        if not found.members and found.builder_class is None:
+            return
+        scope = f"{class_parent}.{name}" if class_parent else name
+        class_qualified = self._qualify(scope, file_path, None)
+        if found.builder_class is not None:
+            builder_name, line = found.builder_class
+            builder_extra: dict = {
+                _java_synthesized.SYNTHESIZED_KEY: "lombok", "java_kind": "concrete",
+            }
+            if package:
+                builder_extra["java_package"] = package
+            nodes.append(NodeInfo(
+                kind="Class", name=builder_name, file_path=file_path,
+                line_start=line, line_end=line, language="java",
+                parent_name=scope, extra=builder_extra,
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS", source=class_qualified,
+                target=self._qualify(builder_name, file_path, scope),
+                file_path=file_path, line=line,
+            ))
+        for member in found.members:
+            owner = f"{scope}.{member.owner}" if member.owner else scope
+            member_extra: dict = {_java_synthesized.SYNTHESIZED_KEY: member.origin}
+            if member.static:
+                member_extra["java_static"] = True
+            if member.returns is not None:
+                member_extra[_java_synthesized.RETURNS_KEY] = (
+                    f"{scope}.{member.returns}" if member.returns else scope
+                )
+            nodes.append(NodeInfo(
+                kind="Function", name=member.name, file_path=file_path,
+                line_start=member.line, line_end=member.line, language="java",
+                parent_name=owner, params=member.params,
+                return_type=member.return_type, extra=member_extra,
+            ))
+            edges.append(EdgeInfo(
+                kind="CONTAINS", source=self._qualify(owner, file_path, None),
+                target=self._qualify(member.name, file_path, owner),
+                file_path=file_path, line=member.line,
+            ))
 
     def _index_ambiguous_method_scopes(self, root, language: str, import_map: dict) -> None:
         """Carry full method scopes only where legacy leaf scopes would collide.
@@ -17009,18 +20081,33 @@ class CodeParser:
         if child.type == "abstract_method_signature":
             method_extra["abstract"] = True
         if language == "java" and deco_list:
-            endpoint_count = self._emit_spring_endpoint_nodes(
-                child,
-                name,
-                enclosing_class,
-                file_path,
-                import_map or {},
-                nodes,
-                edges,
-            )
-            if endpoint_count:
-                method_extra["spring_endpoint"] = True
-                method_extra["spring_endpoint_count"] = endpoint_count
+            if f"{_SPRING_FEIGN_CLIENT_KEY}{enclosing_class or ''}" in (import_map or {}):
+                # A Feign client method is an outbound call, never a served route.
+                feign_count = self._emit_spring_feign_client_nodes(
+                    child,
+                    name,
+                    enclosing_class,
+                    file_path,
+                    import_map or {},
+                    nodes,
+                    edges,
+                )
+                if feign_count:
+                    method_extra["spring_feign_client"] = True
+                    method_extra["spring_feign_request_count"] = feign_count
+            else:
+                endpoint_count = self._emit_spring_endpoint_nodes(
+                    child,
+                    name,
+                    enclosing_class,
+                    file_path,
+                    import_map or {},
+                    nodes,
+                    edges,
+                )
+                if endpoint_count:
+                    method_extra["spring_endpoint"] = True
+                    method_extra["spring_endpoint_count"] = endpoint_count
             temporal_method_annots = [
                 a for a in deco_list if a in _TEMPORAL_METHOD_ANNOTATIONS
             ]
@@ -17046,6 +20133,10 @@ class CodeParser:
                 if schedule_count:
                     method_extra["scheduled"] = True
                     method_extra["schedule_count"] = schedule_count
+                    method_extra["schedules"] = [
+                        {"kind": node.extra["schedule_kind"], **node.extra["timing"]}
+                        for node in nodes[-schedule_count:]
+                    ]
             listener_count = self._emit_spring_event_listener_edges(
                 child,
                 name,
@@ -17082,6 +20173,24 @@ class CodeParser:
                 method_extra["spring_event_publisher"] = True
                 method_extra["spring_event_publish_count"] = publish_count
 
+        if language in ("java", "python"):
+            # SQS/SNS/RabbitMQ/JMS publish and listen edges (messaging_edges.py).
+            emit_messaging_edges(
+                child,
+                self._qualify(name, file_path, enclosing_class),
+                file_path,
+                language,
+                edges,
+                method_extra,
+                self._java_const_index() if language == "java" else None,
+            )
+        if language == "java" and child.type in ("method_declaration", "constructor_declaration"):
+            rest_count = self._emit_resttemplate_nodes(
+                child, name, enclosing_class, file_path, nodes, edges,
+            )
+            if rest_count:
+                method_extra["resttemplate_request_count"] = rest_count
+
         # Persist annotations/decorators so consumers can filter on them
         # (e.g. "show me all @Composable functions").  Stored in BOTH
         # ``modifiers`` (comma-joined string) and ``extra["decorators"]``
@@ -17090,10 +20199,15 @@ class CodeParser:
         modifiers_str: Optional[str] = ",".join(deco_list) if deco_list else None
         if deco_list:
             method_extra["decorators"] = list(deco_list)
-        if language == "java" and child.type == "constructor_declaration":
+        if language == "java" and child.type in (
+            "constructor_declaration", "compact_constructor_declaration",
+        ):
             # Lets consumers tell a constructor from a method; Spring AOP,
             # for one, cannot intercept constructors.
             method_extra["java_constructor"] = True
+
+        if language == "scala":
+            method_extra.update(_scala_parse.function_extra(child))
 
         docstring = self._get_docstring_summary(child, language)
         if docstring:
@@ -17188,6 +20302,8 @@ class CodeParser:
         invocation). Returning False lets the dispatcher fall through to call
         extraction instead of silently dropping the call. See: Ruby call graph.
         """
+        if language == "scala":
+            return self._extract_scala_imports(child, file_path, edges)
         specs = self._extract_import_specs(child, language, source, file_path)
         csharp_extra = {}
         if language == "csharp":
@@ -17229,6 +20345,35 @@ class CodeParser:
                 file_path=file_path,
                 line=spec.line,
                 extra={**csharp_extra, **extra},
+            ))
+        return bool(specs)
+
+    def _extract_scala_imports(
+        self, child, file_path: str, edges: list[EdgeInfo],
+    ) -> bool:
+        """IMPORTS_FROM edges for one Scala import, one per name it brings in.
+
+        The target stays the dotted name; ``scala_resolver`` binds it to a file
+        once every file's declarations are known. The extra says what the
+        import brought in (a name, a rename or a wildcard).
+        """
+        specs = _scala_parse.import_specs(child)
+        line = child.start_point[0] + 1
+        for spec in specs:
+            module = _scala_parse.import_edge_target(spec)
+            target, scope = self._resolve_import_target(module, file_path, "scala")
+            extra: dict = _scala_parse.import_edge_extra(spec)
+            if target is None:
+                target = module
+            elif scope:
+                extra[IMPORT_SCOPE_KEY] = scope
+            edges.append(EdgeInfo(
+                kind="IMPORTS_FROM",
+                source=file_path,
+                target=target,
+                file_path=file_path,
+                line=line,
+                extra=extra,
             ))
         return bool(specs)
 
@@ -17421,6 +20566,11 @@ class CodeParser:
                 member_call = self._get_js_member_call_name(child)
                 if member_call:
                     call_extra["member_call"] = member_call
+                if import_map is not None and import_map.get(ember_extract.EMBER_EVIDENCE_KEY):
+                    chained = ember_extract.chained_receiver(child)
+                    if chained:
+                        # ``this.get('svc').run()``: the property the call goes through.
+                        call_extra["ember_receiver"], call_extra["ember_method"] = chained
             if (
                 language in self._TYPED_CALL_LANGUAGES
                 or language in ("cpp", "go", "rust")
@@ -17458,8 +20608,24 @@ class CodeParser:
                     # The same, for a Java test, where a wrong match is a false
                     # claim of coverage. Production calls keep their old path.
                     call_extra["receiver_form"] = "expression"
+                elif (
+                    method_name
+                    and language == "java"
+                    and _java_calls.foreign_receiver_same_name(child, enclosing_func)
+                ):
+                    # ``new Gson().fromJson(...)`` inside ``fromJson``: another
+                    # object's method, never the enclosing method (round 14).
+                    call_extra["receiver_form"] = "expression"
                 if language == "java" and child.type == "method_reference":
                     call_extra["call_syntax"] = "method_reference"
+                if language == "java" and child.type == "method_invocation":
+                    call_extra.update(_java_calls.call_extra(child, receiver))
+                    call_extra.update(_java_synthesized.chain_extra(child))
+                    if self._java_expression_receiver(child):
+                        call_extra[_java_synthesized.EXPRESSION_RECEIVER_KEY] = True
+
+            if language == "scala":
+                call_extra.update(_scala_parse.call_extra(child, call_name))
 
             if language == "java" and child.type == "method_invocation":
                 self._emit_spring_webflux_endpoint(
@@ -17559,6 +20725,16 @@ class CodeParser:
                 line=child.start_point[0] + 1,
                 extra=call_extra,
             ))
+            if language == "scala" and child.type == "call_expression":
+                for ref_name, ref_extra, ref_line in _scala_parse.value_references(child):
+                    edges.append(EdgeInfo(
+                        kind="REFERENCES",
+                        source=caller,
+                        target=ref_name,
+                        file_path=file_path,
+                        line=ref_line,
+                        extra=ref_extra,
+                    ))
 
         return False
 
@@ -18886,7 +22062,8 @@ class CodeParser:
         # Receiver is the first child if it's a plain identifier
         if method_name and children[0].type == "identifier":
             first_text = children[0].text.decode("utf-8", errors="replace")
-            if first_text != method_name:
+            # ``prompt.prompt()``: the receiver may share the method's name.
+            if first_text != method_name or children[0] == node.child_by_field_name("object"):
                 receiver_name = first_text
         elif method_name and children[0].type == "field_access":
             # ``this.field.save()``: the field's declared type answers the call.
@@ -18898,6 +22075,10 @@ class CodeParser:
             # ``this.ping()``: the object's own class, or the ancestor that
             # declares ``ping``.
             receiver_name = "this"
+        elif method_name and children[0].type == "super" and children[1].type == ".":
+            # ``super.ping()``: the nearest ancestor that declares ``ping``,
+            # never the calling class itself.
+            receiver_name = "super"
 
         return method_name, receiver_name
 
@@ -19121,6 +22302,19 @@ class CodeParser:
         else:
             caller = file_path
 
+        # --- ``self.run`` / ``this.onClick`` / ``this::process`` passed as a value ---
+        for method_name, method_line in method_value_names(
+            child, node_type, language, enclosing_class,
+        ):
+            edges.append(EdgeInfo(
+                kind="REFERENCES",
+                source=caller,
+                target=self._qualify(method_name, file_path, enclosing_class),
+                file_path=file_path,
+                line=method_line,
+                extra={METHOD_VALUE_KEY: True},
+            ))
+
         # --- JS/TS/Python: object literal pair values  { key: fnRef } ---
         if node_type in self._PAIR_TYPES:
             self._ref_from_pair(child, source, language, file_path, caller, edges, imap, dnames)
@@ -19150,11 +22344,70 @@ class CodeParser:
             self._ref_from_array(child, source, language, file_path, caller, edges, imap, dnames)
             return
 
+        # --- JSX: ``onClick={handler}`` / ``{renderRow}`` children ---
+        if node_type == "jsx_expression" and language in ("javascript", "typescript", "tsx"):
+            named = [c for c in child.children if c.is_named and c.type != "comment"]
+            if len(named) == 1 and named[0].type == "identifier":
+                self._emit_reference_if_known(
+                    named[0].text.decode("utf-8", errors="replace"),
+                    language, file_path, caller, edges, imap,
+                    self._jsx_known_names(child, file_path, dnames),
+                    line=named[0].start_point[0] + 1,
+                )
+            return
+
         # --- Callback arguments (identifier args inside call_expression) ---
         if node_type in self._ARGUMENTS_TYPES:
             self._ref_from_arguments(
                 child, source, language, file_path, caller, edges, imap, dnames,
             )
+
+    _JS_FUNCTION_VALUE_TYPES = frozenset({
+        "arrow_function", "function_expression", "function", "generator_function",
+    })
+
+    def _jsx_known_names(self, node, file_path: str, defined_names: set[str]) -> set[str]:
+        """File-scope defined names plus every function-valued name in the file.
+
+        React handlers are usually declared inside the component
+        (``const onSave = () => ...``), which the top-level scan misses.
+        The last result is kept so a file's JSX expressions share one walk.
+        """
+        root = node
+        while root.parent is not None:
+            root = root.parent
+        key = (file_path, root.id, root.end_byte, root.child_count)
+        cached = self._jsx_names_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        names = set(defined_names)
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            stack.extend(cur.children)
+            if cur.type in ("function_declaration", "generator_function_declaration"):
+                name_node = cur.child_by_field_name("name")
+            elif cur.type == "variable_declarator":
+                name_node = cur.child_by_field_name("name")
+                value = cur.child_by_field_name("value")
+                if value is None or name_node is None or name_node.type != "identifier":
+                    continue
+                if value.type in self._JS_FUNCTION_VALUE_TYPES:
+                    pass
+                elif value.type == "call_expression":
+                    arguments = value.child_by_field_name("arguments")
+                    if arguments is None or not any(
+                        a.type in self._JS_FUNCTION_VALUE_TYPES for a in arguments.children
+                    ):
+                        continue
+                else:
+                    continue
+            else:
+                continue
+            if name_node is not None and name_node.type == "identifier":
+                names.add(name_node.text.decode("utf-8", errors="replace"))
+        self._jsx_names_cache = (key, names)
+        return names
 
     def _emit_reference_if_known(
         self,
@@ -20293,13 +23546,36 @@ class CodeParser:
         configured repository root when there is one, else the nearest VCS
         checkout at or above the caller.
         """
-        caller_dir = Path(file_path).resolve().parent
         if self._repo_root is not None:
             return self._repo_root
+        found = self._boundary_cache.get(file_path)
+        if found is not None:
+            return found
+        caller_dir = self._resolved_file(file_path).parent
+        found = caller_dir
         for candidate in (caller_dir, *caller_dir.parents):
             if (candidate / ".git").exists() or (candidate / ".svn").exists():
-                return candidate
-        return caller_dir
+                found = candidate
+                break
+        if len(self._boundary_cache) >= self._MODULE_CACHE_MAX:
+            self._boundary_cache.clear()
+        self._boundary_cache[file_path] = found
+        return found
+
+    def _resolved_file(self, file_path: str) -> Path:
+        """``Path(file_path).resolve()``, remembered per file for this parser.
+
+        The answer cannot change while one parse runs, and the same file is resolved once per
+        import that names a module, so the walk of lstat calls is paid once per file instead.
+        A parser that lives across a build drops the memo with :meth:`clear_caches`.
+        """
+        found = self._resolved_file_cache.get(file_path)
+        if found is None:
+            found = Path(file_path).resolve()
+            if len(self._resolved_file_cache) >= self._MODULE_CACHE_MAX:
+                self._resolved_file_cache.clear()
+            self._resolved_file_cache[file_path] = found
+        return found
 
     @staticmethod
     def _path_is_within(path: Path, boundary: Path) -> bool:
@@ -20453,6 +23729,7 @@ class CodeParser:
 
     def _python_package_dir(
         self, module: str, file_path: Optional[str],
+        src_layout: bool = False,
     ) -> Optional[Path]:
         """Directory of the package *module* names, or None if it is not one.
 
@@ -20465,6 +23742,11 @@ class CodeParser:
         if not file_path:
             return None
         package_file = self._resolve_module_to_file(module, file_path, "python")
+        if not package_file and src_layout:
+            # Alias call binding only (round 14): the one ``src/`` copy.
+            package_file = self._resolve_module_to_file(
+                module, file_path, "python", form="src_layout",
+            )
         if package_file:
             path = Path(package_file)
             return path.parent if path.name == "__init__.py" else None
@@ -20797,7 +24079,7 @@ class CodeParser:
         is another checkout or a site-packages copy, not this repository's
         module.
         """
-        caller_dir = Path(file_path).resolve().parent
+        caller_dir = self._resolved_file(file_path).parent
         boundary = self._import_repo_boundary(file_path)
         leading_dots = len(module) - len(module.lstrip("."))
         module_name = module[leading_dots:]
@@ -21072,6 +24354,20 @@ class CodeParser:
                     if package_dir is not None
                     else set()
                 )
+                # ``as`` names only: the one ``src/`` copy of a package the
+                # normal walk missed (round 14; calls only).
+                src_package_dir = package_dir
+                src_submodules = submodules
+                if package_dir is None and any(
+                    child.type == "aliased_import" for child in node.children
+                ):
+                    src_package_dir = self._python_package_dir(
+                        module, file_path, src_layout=True,
+                    )
+                    if src_package_dir is not None:
+                        src_submodules = set(
+                            self._python_submodule_names(node, src_package_dir),
+                        )
                 if module.startswith("."):
                     # A relative module string means nothing away from the
                     # file that wrote it, so store the resolved file instead;
@@ -21084,10 +24380,16 @@ class CodeParser:
                     )
                     module = resolved or module
 
-                def _bind(local_name: str, imported_name: str) -> None:
-                    if imported_name in submodules and package_dir is not None:
+                def _bind(
+                    local_name: str, imported_name: str, aliased: bool = False,
+                ) -> None:
+                    pdir, subs = (
+                        (src_package_dir, src_submodules) if aliased
+                        else (package_dir, submodules)
+                    )
+                    if imported_name in subs and pdir is not None:
                         target = self._python_submodule_file(
-                            package_dir, imported_name,
+                            pdir, imported_name,
                         )
                         if target is not None:
                             import_map[local_name] = target
@@ -21130,7 +24432,7 @@ class CodeParser:
                             ]
                             # Last name is the alias (local name)
                             if names:
-                                _bind(names[-1], names[0])
+                                _bind(names[-1], names[0], aliased=True)
 
         elif language in ("javascript", "typescript", "tsx"):
             # import { A, B } from './path' → {A: ./path, B: ./path}
@@ -21231,6 +24533,11 @@ class CodeParser:
                 return
             if imported.endswith(".*"):
                 import_map[_JAVA_WILDCARD_KEY] = "1"
+                package = imported[:-2].strip()
+                known = import_map.get(_JAVA_WILDCARD_PACKAGES_KEY)
+                import_map[_JAVA_WILDCARD_PACKAGES_KEY] = (
+                    f"{known},{package}" if known else package
+                )
                 return
             original, separator, alias = imported.partition(" as ")
             local_name = alias.strip() if separator else original.rsplit(".", 1)[-1]
@@ -21303,6 +24610,7 @@ class CodeParser:
         self._excluded_files = {normalize_file_path(Path(p).resolve()) for p in paths}
         # Drop resolutions cached before the exclusions were applied.
         self._module_file_cache.clear()
+        self._python_src_files_cache = None
         self._python_reexport_cache.clear()
         self._python_module_alias_cache.clear()
 
@@ -21344,6 +24652,66 @@ class CodeParser:
         if resolved is not None and language == "python":
             resolved = self._python_module_alias_target(resolved)
         return resolved
+
+    def _python_src_copy_count(self, candidates: list[str]) -> int:
+        """How many ``<anything>/src/<candidate>`` files the repository holds."""
+        if self._repo_root is None:
+            return 0
+        if self._python_src_files_cache is None:
+            found: list[str] = []
+            skip = {"node_modules", "__pycache__", "site-packages"}
+            for root, dirs, files in os.walk(self._repo_root):
+                dirs[:] = [
+                    d for d in dirs
+                    if d not in skip and not d.startswith(".")
+                    and not d.endswith(("venv", ".egg-info"))
+                ]
+                if "src" in Path(root).relative_to(self._repo_root).parts:
+                    found.extend(
+                        (Path(root) / f).relative_to(self._repo_root).as_posix()
+                        for f in files if f.endswith(".py")
+                    )
+            self._python_src_files_cache = found
+        suffixes = tuple(f"/src/{c}" for c in candidates)
+        return sum(
+            1 for rel in self._python_src_files_cache
+            if ("/" + rel).endswith(suffixes)
+        )
+
+    def _python_src_layout_module(
+        self, module: str, caller_dir: Path, candidates: list[str],
+    ) -> Optional[str]:
+        """``import pkg.mod`` where ``pkg`` sits in a ``src/`` folder of an ancestor.
+
+        A ``src`` layout keeps the package beside, not above, its tests, so the
+        walk up from the caller never meets it. The nearest ancestor whose
+        ``src/`` holds the module wins; a standard-library name never does.
+
+        Only alias-call binding asks (``form="src_layout"``); the IMPORTS_FROM
+        target stays bare for :mod:`python_resolver`, which owns ambiguity.
+        The same duplicate check applies here: when another ``src/`` tree in
+        the repository holds the module too, nothing is bound.
+        """
+        if module.split(".", 1)[0] in sys.stdlib_module_names:
+            return None
+        if self._python_src_copy_count(candidates) > 1:
+            return None
+        current = caller_dir
+        while True:
+            for candidate in candidates:
+                target = current / "src" / candidate
+                if self._file_exists_exact(target):
+                    found = target.resolve()
+                    if self._repo_root is not None and not _path_is_within(
+                        found, self._repo_root,
+                    ):
+                        return None
+                    return str(found)
+            if current == current.parent:
+                return None
+            if self._repo_root is not None and current == self._repo_root:
+                return None
+            current = current.parent
 
     def _do_resolve_module(
         self,
@@ -21443,6 +24811,9 @@ class CodeParser:
                 if self._repo_root is not None and current == self._repo_root:
                     break
                 current = current.parent
+            if form == "src_layout":
+                return self._python_src_layout_module(module, caller_dir, candidates)
+            return None
 
         elif language in ("javascript", "typescript", "tsx", "vue"):
             if module.startswith("."):
@@ -21853,7 +25224,7 @@ class CodeParser:
     ) -> Optional[Path]:
         """The uncached body of :meth:`_resolve_go_package_dir`."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22060,7 +25431,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22083,7 +25454,7 @@ class CodeParser:
         out of its reach. ``main`` sees none of the others. Returns
         ``(None, [])`` outside that layout.
         """
-        directory = Path(file_path).resolve().parent
+        directory = self._resolved_file(file_path).parent
         boundary = self._import_repo_boundary(file_path)
         for root in (directory, *directory.parents):
             if not self._path_is_within(root, boundary):
@@ -22196,7 +25567,7 @@ class CodeParser:
         if not module:
             return None
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         boundary = self._import_repo_boundary(file_path)
@@ -22268,7 +25639,7 @@ class CodeParser:
     ) -> Optional[tuple[Path, Path, Path, dict[str, Path], Path]]:
         """Discover a bounded Cargo crate/workspace once per source directory."""
         try:
-            caller_dir = Path(file_path).resolve().parent
+            caller_dir = self._resolved_file(file_path).parent
         except (OSError, RuntimeError, ValueError):
             return None
         if self._repo_root is not None and not _path_is_within(
@@ -22675,11 +26046,14 @@ class CodeParser:
                 # module's file node; `<pkg>/__init__.py::cli` (what this used
                 # to produce) matches no node in any graph.
                 return module_binding
+            imported_symbol = self._js_imported_symbol_name(call_name, import_map)
             resolved = self._resolve_imported_symbol(
-                self._js_imported_symbol_name(call_name, import_map),
+                imported_symbol,
                 import_map[call_name],
                 file_path,
                 language,
+                # ``from m import a as b``: the one ``src/`` copy of ``m``.
+                src_layout=imported_symbol != call_name,
             )
             if resolved:
                 return resolved
@@ -22691,6 +26065,7 @@ class CodeParser:
         module: str,
         file_path: str,
         language: str,
+        src_layout: bool = False,
     ) -> Optional[str]:
         """Resolve an imported symbol to its defining qualified name when possible."""
         module_path = Path(module)
@@ -22705,6 +26080,10 @@ class CodeParser:
             resolved = normalize_file_path(candidate)
         else:
             resolved = self._resolve_module_to_file(module, file_path, language)
+            if not resolved and src_layout and language == "python":
+                resolved = self._resolve_module_to_file(
+                    module, file_path, language, form="src_layout",
+                )
         if not resolved:
             return None
 
@@ -22975,6 +26354,12 @@ class CodeParser:
 
     def _get_name(self, node, language: str, kind: str) -> Optional[str]:
         """Extract the name from a class/function definition node."""
+        # An arrow function has no name of its own. ``items.map(item => item.id)``
+        # is not a function called ``item``: the first identifier child is its
+        # parameter. A bound arrow (``const f = () => 1``) is named by
+        # ``_extract_js_variable_function`` from the variable instead.
+        if node.type == "arrow_function" and language in ("javascript", "typescript", "tsx"):
+            return None
         if language == "powershell":
             for child in node.children:
                 if child.type in ("function_name", "simple_name"):
@@ -23022,7 +26407,7 @@ class CodeParser:
         # ``identifier`` (e.g. ``Task``). Prefer the name field; unusual shapes
         # still fall through.
         if language in ("java", "csharp") and kind == "function" and node.type in (
-            "method_declaration", "constructor_declaration",
+            "method_declaration", "constructor_declaration", "compact_constructor_declaration",
         ):
             name_node = node.child_by_field_name("name")
             if name_node is not None:
@@ -23789,6 +27174,17 @@ class CodeParser:
 
     def _get_return_type(self, node, language: str, source: bytes) -> Optional[str]:
         """Extract return type annotation if present."""
+        if language == "java":
+            # The declared type is a field, not a node type; ``void`` and a
+            # constructor return nothing a call chain can continue on.
+            declared = node.child_by_field_name("type")
+            if declared is None or declared.type == "void_type":
+                return None
+            dimensions = node.child_by_field_name("dimensions")
+            text = declared.text.decode("utf-8", errors="replace")
+            if dimensions is not None:
+                text += dimensions.text.decode("utf-8", errors="replace")
+            return text
         for child in node.children:
             if child.type in ("type", "return_type", "type_annotation", "return_type_definition"):
                 return child.text.decode("utf-8", errors="replace")
@@ -23813,12 +27209,14 @@ class CodeParser:
             # (extends/implements) around type_identifier children.
             # Taking .text would include the keyword (e.g. "implements Foo").
             # Drill into the children to extract bare type names.
+            # ``interface A extends B, C`` keeps its supertypes in
+            # extends_interfaces, with the same type_list inside.
             for child in node.children:
                 if child.type == "superclass":
                     for sub in child.children:
                         if sub.type in ("type_identifier", "generic_type"):
                             bases.append(sub.text.decode("utf-8", errors="replace"))
-                elif child.type == "super_interfaces":
+                elif child.type in ("super_interfaces", "extends_interfaces"):
                     for sub in child.children:
                         if sub.type == "type_list":
                             for ident in sub.children:

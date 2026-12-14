@@ -2,8 +2,820 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `pr_blast_radius_tool` walks 4 hops by default (it was 3; at most 6, as before). A call that passes
+  `depth` is unchanged; a default call can reach more symbols, so `reached` and the endpoints it lists can grow.
+- `pr_blast_radius_tool` replies carry a `size` signal (a band from `small` to `very_large`, its drivers and the
+  raw fan-out and line counts, as a share of the changed files and of the repo's code) and a `change_kind`
+  (`breaking`, `additive` or `internal`, with a reason per rule). Both describe the pull request alone, use no
+  runtime data, and the thresholds are not calibrated. Query side only; the index fingerprint does not move.
+- New opt-in warm-up entry `search` for `CRG_CROSS_REPO_WARMUP_ORIGINS`: it reads every graph's
+  stamp and runs the real per-repo search for a query that matches nothing, so the pages of each
+  `nodes` table (which the substring scan of a name the full-text index misses reads) are in
+  the OS cache before the first registry-wide `cross_repo_search_tool` call. No answer changes.
+  The warm-up log no longer says "not fully cached" when only the page was cut: it says so only
+  when the budget skipped repos. Query side only; the index fingerprint does not move.
+- `cross_repo_requests_tool` (`feign` and `js`) is much faster on a large registry, with the same
+  rows. The JS variable-route step reads an inverted (segment count, position, segment) index
+  instead of every server route per call; one server index over all repos is built once per
+  registry state and each client repo searches it with its own endpoints left out (it was rebuilt
+  for every client repo); each repo's endpoint read is kept while its graph is unchanged; client
+  repos are read on a few threads. A call that ran out of time (`skipped_repos`) starts with those
+  repos when repeated unchanged, and says so with `resumes_skipped_on_repeat`. Query side only;
+  the index fingerprint does not move.
+
 ### Added
 
+- Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
+  evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
+  parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.
+  The `not_found_reason` of an unmatched SSM or STS call is now `not_declared_in_registry`
+  (or `declared_name_dynamic`); `no_owner_lookup` stays for services with no Terraform owner type.
+  Parse-time change: the index fingerprint moves, so repos need one reindex.
+- `cross_repo_requests_tool origin=awssdk` lists the state machines a module constant names (`_PROD_NBC_STATE_MACHINE_ARN = 'arn:aws:states:...:stateMachine:<name>'`, or a `*_STATE_MACHINE*` name constant) as `operation: arn_reference` rows (`sdk: arn-constant`, `evidence`, `constant`) and joins them to the ASL definition, a Terraform resource or a Terragrunt unit of that name in another repo; a `states` filter written `acme_next_best_customer` or `acme-next-best-customer` finds both. Resource constants with one leading underscore are now kept at parse time (needs a reindex).
+- `origin=stepfunction` joins a Task target to a Terraform declaration whose name the name evaluator read (a topic named by `module "x" { name = "OpsTeam" }` or `acme-pipeline-${var.environment}-fail`), by exact name, so those rows are `matched` instead of `not_found`.
+
+- `origin=amqp` reads queue-to-exchange bindings declared in code, so a queue bound that way
+  joins the publishers of its exchange. New `BINDS` edges (`extra.declaration`, `queue`,
+  `binding_key`, `resolution` `queue_binding_class` or `binding_builder`) come from
+  `new QueueBinding(queue, exchange, key)` (the service-side data class kept in a static list, as
+  in acme-api `SalesforceAmqpConfig` and `ProjectAdminAmqpConfig`) and from
+  `BindingBuilder.bind(queue).to(exchange).with(key)`, where the queue, exchange and key are
+  literals, constants (also of another class) or a same-class `@Bean` method returning `new
+  Queue(..)`. A binding is not a listener or a publisher: it adds no listener to the exchange,
+  and a name that only has bindings is not listed. A binding with an unresolved name is not
+  written. Parse time; the index fingerprint moves.
+- `origin=amqp` (exchange list) credits a queue with the publishers of the exchange it is bound
+  to. A queue listed apart used to count only publishers that wrote to it directly, so a queue
+  bound with `@RabbitListener(bindings=@QueueBinding(...))` to an exchange that has publishers
+  showed `unpublished`. Each queue row now has `bound_to` (exchange, binding key, publisher count,
+  `matched_via`) and, when a published routing key reaches the binding key (exact or AMQP topic
+  wildcard), `bound_publisher_count`; its `publisher_count`, `publisher_repos` and `status` include
+  those publishers. A queue with no binding, or bound to a key nobody publishes, stays
+  `unpublished`. Query time; no reindex.
+- Python `requests`/`httpx` calls whose URL is an f-string over a string constant now get a host.
+  `requests.get(f"{BASE}/users")` resolves when `BASE` is a module-level string literal in the same
+  file, or one imported by name (`from settings import BASE`, `from .conf import BASE`) from a module
+  file next to or up to four directories above the caller. A name bound twice, an environment
+  variable (`os.getenv("X", "default")`), a settings attribute and anything computed stay
+  `host_unresolved`. Parse time; the index fingerprint moves.
+- `origin=awssdk` reads more Python names, so more rows are `matched`. A plain function whose
+  every `return` is one literal-service boto3 client (`def _client(): return boto3.client("s3")`)
+  now binds its call sites in the same file (`_client().head_object(...)`, `self._s3()`), when the
+  call passes no argument or only literals. `NAME = {"key": "literal"}` tables resolve a
+  `NAME["key"]` / `NAME.get("key")` lookup with a literal key (a table written to, or a key with a
+  non-literal value, stays unresolved). Class attributes read as `self.X` / `Cls.X` resolve when
+  the class body assigns one literal. Function parameters and environment values stay unresolved.
+  Parse-time, so the index fingerprint moves.
+- Terraform names the parser could not read are now resolved from the files alone
+  (`terraform_names.py`, using the `terragrunt_static` evaluator in a Terraform mode): names
+  built from `locals`, `variable` defaults, interpolation, `lower`/`upper` and ternaries on known
+  strings, with the `inputs` the deploying Terragrunt unit passes; and names set inside a wrapper
+  module called with a local `source` (an SNS topic or bucket module). A name that depends on an
+  unknown value is not written. Declare edges gain `terraform_module` and `name_evaluated`.
+  This moves the index fingerprint.
+- Capped lists in replies now state their true size, additively. `cross_repo_requests_tool`
+  `origin="external"` rows gain `files_total`, `files_truncated`, `samples_total`,
+  `samples_truncated` and (with `hosts_seen`) `hosts_seen_total`/`hosts_seen_truncated`; the reply
+  gains `results_shown` and `hosts_shown`, and the summary says rows list at most five files and
+  three samples. The Feign/JS reply gains `results_shown` (the page size; `total` and `counts` cover
+  every row). `pr_blast_radius_tool` first pages gain `*_total`/`*_truncated` for `contract_changes`,
+  `endpoints`, `same_file_endpoints` and `schema_changes`, and `external_callers_truncated`.
+  `query_graph_tool` gains `repos_matched_total`/`repos_matched_truncated` (route `handlers_of`
+  across repos), `matched_endpoints_total`/`_truncated` and `java_classes_total`. Query-time only.
+- `cross_repo_requests_tool` `origin=awssdk` and `origin=stepfunction`: a `not_found` row now also
+  carries `not_found_reason` (`no_owner_lookup`, `declared_name_dynamic`, `test_double`,
+  `data_source_only`, `declared_via_module`, `source_without_unit`, `environment_cluster`,
+  `not_declared_in_registry`), the reply adds `counts_by_reason` and a summary clause, and
+  `status=<reason>` selects those rows. `status` and `counts` are unchanged. `origin=stepfunction`
+  with `service=<indexed state machine>` and no rows adds a `hint` pointing at `origin=awssdk`.
+- `cross_repo_requests_tool` reasons (no status changes): every `unresolved` `awssdk` row now has an
+  `unresolved_reason` (new values `name_not_literal`, `constant_not_resolved`,
+  `config_key_not_resolved`, `host_not_literal`); `counts_by_reason` and the summary cover them. A call
+  under a mock, fixture or `msw` folder is `test_double`. `declared_name_dynamic` is documented as a
+  statement about the registry, and the row adds `dynamic_declared_in`. `origin=js` `no_route_match`
+  rows get a `reason` (`no_servers_indexed`, `no_endpoint_under_base_path`,
+  `variable_segments_unmatched`, `route_missing_under_served_base`), a Feign `no_route_match` the
+  caller repo serves gets `served_by_caller_repo`, and `counts_by_reason` also tallies `unmatchable`
+  and these reasons; `status` accepts each. Query-time only.
+- Cold cross-repo calls are faster to warm and stay warm. The cache stamp of a repo's graph
+  (`repo_cache.graph_stamp`) no longer uses the mtime and size of the database and its `-wal`: an
+  indexer writing, a checkpoint or any reader opening the database moved those and threw away
+  every cached `awssdk`/`feign`/`js`/`stepfunction` result. It is now the file's inode plus what
+  the graph holds (build time, head sha, highest node and edge ids and counts), re-read only when
+  the file signature moved. New opt-in background warm-up, `CRG_CROSS_REPO_WARMUP=1` (default off;
+  `CRG_CROSS_REPO_WARMUP_ORIGINS`, default `awssdk,feign,js`; `..._MAX_SECONDS` default 1800;
+  `..._INTERVAL_SECONDS` default 60): after start and after the graphs change it makes the
+  unscoped call for each origin in turn on the shared pool, one line per origin in the log.
+  `cross_repo_search_tool` opens each repo's graph read-only (no schema or migration writes, no
+  second embedding connection) unless it holds vectors, runs on the shared pool, tries repos a
+  previous identical first-page call skipped first, and a budget skip now starts the summary with
+  `INCOMPLETE: searched 84 of 122 repos; 38 skipped by the time budget` and adds `truncated_reason`
+  and `repos_total` (`skipped_repos` and `truncated: true` were already set). Query-time only:
+  same index fingerprint.
+- `cross_repo_requests_tool` Feign rows with `status: no_target_repo` now carry `no_target_reason`
+  (`external_vendor` when the service name names a known SaaS vendor, `repo_not_registered` for any
+  other name no registered repo carries, `target_unreadable`), the reply has `counts_by_reason`, and
+  `status=` also accepts those three values. `status` and `reason` are unchanged. Query-time only.
+- `query_graph_tool` `handlers_of` with a route (`POST /v2/respondents/avmap`) no longer needs
+  `repo_root`: omit it on a multi-repo server, or pass `"*"`, and every registered repo with a graph
+  is asked. The reply names `repos_matched` and tags rows with `repo`, stays small (default 20
+  rows, ten per repo) and counts the repos it could not ask. Other patterns and non-route targets
+  keep the `repo_root is required` error. Query-time only.
+- `query_graph_tool` `callers_of` on a name several nodes share (`ambiguous`) now reports
+  `direct_callers` per candidate (standard mode; the summary names them in minimal) and `total_direct_callers`, and its summary starts `AMBIGUOUS, not
+  'no callers'`, so a candidate with no callers is not read as the answer. `target` may carry the
+  file hint as `path/File.java::name` (the same hint as the `file_hint` parameter). Query-time only.
+- Flows have a key that survives a reindex. Flow ids are row numbers and are renumbered when the
+  flows are rebuilt (`onboard_run_outputs` was #323 and became #1). `list_flows_tool`,
+  `get_flow_tool` and `get_affected_flows_tool` (both detail levels) now give every flow
+  `flow_key` (its entry node's qualified name, relative to the repository) and `file`, and
+  `get_flow_tool` takes `flow_key` as a lookup (`flow_id` still wins, then `flow_key`, then
+  `flow_name`). Read from the entry node at query time: no build change, same index fingerprint.
+  The minimal affected-flow rows (also in `detect_changes_tool`) gain the two fields.
+- Flow ids are now the same for two builds of the same code. A full rebuild stored flows in
+  detection order and kept counting up (`AUTOINCREMENT` survives `DELETE`), so unchanged flows moved
+  from #1, #3, #4 to #4, #6, #7. `store_flows` now orders by criticality, then the entry node's
+  qualified name, and restarts the counter. Integer ids keep working; `flow_key` stays the durable
+  reference. No schema change. Build time (flows are stored at build): the index fingerprint moves.
+- `pr_blast_radius_tool` pages its `files`: `files_limit` (default 50, at most 200) and `cursor`.
+  Before, a pull request of 196 files showed the first 50 with `files_truncated` and no way to
+  read the rest. `files_total` gives the full count and `next_cursor` the next page; the cursor is
+  refused for another `pr`, `head`, `base`, `depth` or `include_external`, or if the changed files
+  differ. Later pages leave out the endpoint, config, caller and schema lists (first page only).
+  The first page is unchanged apart from `files_total`.
+- `cross_repo_requests_tool` `origin="awssdk"` rows carry `is_test`, and there are new filters
+  that apply before counts and paging (a cursor is refused for different values): `path_prefix`
+  (awssdk, stepfunction), `source` (awssdk), `machine` (stepfunction, exact state machine name)
+  and `include_tests` (awssdk; default True so counts do not change; False hides test rows and
+  reports `tests_hidden`). Agents could not reach rows under a late directory because the list is
+  path-sorted in pages of 100. Query-time only.
+- `cross_repo_search_tool` takes `match="exact"` (only `exact`, `exact_ci` and `qualified` rows) and
+  its reply carries `exact: "found"|"none"`; the summary says `exact: none` when no row is an exact
+  name. With the default `match="fuzzy"` and no exact hit, `fuzzy` rows that share fewer than half
+  of the query's words are dropped and at most 10 are kept, with `fuzzy_dropped` giving the count
+  (an unmatched hyphenated name returned 600 rows). `include_fuzzy=True` returns everything as
+  before. The cursor is tied to `match`. Query-time only.
+- `cross_repo_search_tool` and the Feign/JS origins of `cross_repo_requests_tool` return
+  `repos_searched_total` (a count) on every reply and `repos_searched` (the names) only for 10
+  repos or fewer, or with the new `include_repo_list=True`; the name list was ~2.5 KB of every
+  reply on a 122-repo registry. `skipped_repos` is now listed in full instead of cut at 20
+  (`skipped_repos_truncated` is always false). Query-time only.
+- `transitions_of_tool`: every transition of one Step Functions state machine (name, `<file>::<machine>`
+  or `*.asl.json` file) in a single call, with `from`, `to`, `kind` (Next, Choice, Default, Catch,
+  Branch, Map), the Choice `condition`, `line` and, for Catch, `errors`. It pages like the other
+  tools; `detail_level="minimal"` returns one string per transition. It replaces a
+  `next_states_of` call per state. Query-time only; the index fingerprint is unchanged.
+- `query_graph_tool` `children_of` on a Step Functions definition file (`*.asl.json`) now lists the
+  states of its machine, nested Parallel and Map states included, with a `note` saying so; it used
+  to return only the machine node, whose qualified name (`<file>::<machine>`) had to be guessed. A
+  file with several machines lists them with `state_count`. Other files and `<file>::<machine>`
+  are unchanged. Query-time only.
+- `query_graph_tool` `next_states_of` and `previous_states_of` with `detail_level="minimal"` now
+  return a compact `edges` list (`target`, `via`, `condition`, `line`) beside the names, so a
+  Choice branch's test is no longer lost; it stays about a third of the standard reply.
+  Query-time only; the index fingerprint is unchanged.
+- Python boto3: `logs`, `cloudwatch`, `application-autoscaling` and `sts` clients are bound
+  (`cwl.get_log_events(logGroupName=...)` gets a `logs` row), ECS service and cluster calls name the
+  service or cluster, Batch queue and job calls and EventBridge rule calls (`put_rule`,
+  `put_targets` ...) name theirs. A call on a bound client that passes arguments but names no resource parameter now
+  keeps a `?` row marked `unresolved_reason: no_resource_param` at confidence 0.3 (filter on it);
+  existing rows are unchanged. Not added: sagemaker, ec2, ses and emr (many resource kinds, mostly
+  dynamic ids). This changes the index fingerprint.
+- Python `requests` / `httpx` calls (module-level verbs, `request`, `Session()`/`Client()` objects)
+  become client `Endpoint` nodes (`client="py_http"`) holding only the host of a literal URL, or
+  the name of the variable it comes from; paths, query strings and credentials are never stored
+  (a webhook URL shows as its host). `cross_repo_requests_tool` `origin="external"` lists them.
+  This changes the index fingerprint.
+- Module-level Python constants that name a resource (an ARN, `s3://` location, or a name like
+  `*_BUCKET`, `*_QUEUE`, `*_STATE_MACHINE_ARN`) are stored as `Variable` nodes with a masked
+  `resource_value` (secret-looking values dropped, account ids replaced by `ACCOUNT`, 200
+  characters). An unresolved boto3 call that names an UPPER_CASE constant of another module
+  (`BUCKET` or `consts.BUCKET`) carries `const_ref` and is resolved at build time into
+  `resolved_names` when the repo has one value for it. `make_client("svc")` / `get_client("svc")`
+  with a literal service binds a low-confidence client (`client_inferred`). This changes the index
+  fingerprint.
+- `cross_repo_requests_tool` `origin="trigger"` reads the triggers a Terragrunt Lambda unit sets in
+  `inputs` (`aws_cloudwatch_event_rules`, `..._ignore_changes`, `existing_sns_topics`,
+  `include_sqs`/`sqs_name`) as rows with `via: terragrunt_inputs`, keyed on the unit's
+  `function_name`; the rule's `input` is never read. Shared-module rows whose firing side is only a
+  Terraform label are marked `template: true`. Units need a rebuild.
+- The Java SQS/SNS and AWS SDK extractors follow one same-file hop to a configuration getter or `@Value` field: a
+  local variable, a no-argument own-class method that only returns it, a resource-lookup wrapper
+  (`helper.getQueueUrl(props.getQueueName())`), a request variable built earlier in the method, and a chained
+  getter (`props.getDynamo().getTableName()`, a placeholder only when the repo's configuration defines the nested
+  key). Ambiguous cases (reassigned or shadowed locals, overloaded or multi-statement methods, parameters) yield
+  no key. This changes the index fingerprint, so every repo is reindexed once. New module `java_config_hops.py`.
+- `cross_repo_requests_tool` `origin="awssdk"`: a row named per profile at build time (`resolved_names`) now
+  reports `target_source: "config"`, and a key defined only in profile-bound documents with differing values
+  reports `target_source: "config"`, `config_profile: "differs"` and the per-profile names in
+  `config_alternatives` (the name stays unresolved; secret-looking values are filtered as before).
+  Query-time only.
+- `cross_repo_requests_tool` with `origin="amqp"` and no `service` lists every RabbitMQ exchange
+  (it used to be an error): publisher and listener counts and repos, routing and binding keys,
+  and a `status` of `unlistened`, `unpublished` or `matched`. `status` filters on those,
+  `route` is a key substring, and the rows page. With an exchange the reply is unchanged.
+- A JavaScript or TypeScript call that was `no_route_match` can now be `method_not_served` (the
+  route exists on a registered server, but only with other methods; the row names them in
+  `served_methods` and the serving repo and file in `candidates`) or `prefix_mismatch` (the same
+  last two path segments exist under a different prefix: a low-confidence lead, not a match).
+  `status` accepts both and the summary counts them. `no_route_match` remains for calls nothing
+  fits. Query-time only; the index fingerprint is unchanged.
+- `cross_repo_requests_tool` `origin="trigger"`: what invokes a Lambda, queue, state machine,
+  topic or bucket handler, joined at query time from the indexed Terraform (EventBridge rules and
+  schedules, event source mappings, SNS subscriptions, S3 notifications, API Gateway,
+  `aws_lambda_permission`, EventBridge Pipes). Filters by target (`service`) and source
+  (`route`); rows are `resolved`, `source_unresolved` or `target_unresolved`. No rebuild needed.
+- `cross_repo_requests_tool` `origin="external"` groups the HTTP calls that reach no registered
+  service by host (JavaScript absolute URLs, `baseURL`, Ember adapter hosts, Feign clients of an
+  unregistered service), with a vendor guess from a small static table and `host_unresolved` for
+  placeholder hosts. `origin="consumers"` looks up one named queue, bucket, SSM parameter, table,
+  topic or secret and lists its Terraform declarations and every repo that references it (`exact`,
+  `prefix`, `config_key`); with no name it lists SSM reads that match no declared
+  `aws_ssm_parameter`. Both page and are query-time only: no index change.
+- `ConfigProperty` nodes of Spring `application*`/`bootstrap*` files now carry the literal value
+  (`extra.value`, cut at 200 characters with `value_truncated`; a YAML document bound by
+  `spring.config.activate.on-profile` carries `doc_profiles`). The value of a key that looks like a secret
+  (password, secret, token, key, credential ...) is never stored, nor is a private key, JWT, access token,
+  URL with credentials, hex or long random string; a 12-digit AWS account id is replaced by `ACCOUNT`.
+  This changes the index fingerprint, so every repo is reindexed once.
+- `cross_repo_requests_tool` with `origin="awssdk"` names a call whose queue, bucket, topic or table comes from a
+  configuration key by reading that value at query time: `${KEY:default}` and `${ENV_VAR}` placeholders that refer to
+  another property of the same repo are expanded, per profile (default preferred; `config_profile` and
+  `config_alternatives` say which), with Spring relaxed binding. Rows carry `target_source` (`config` or
+  `config_key_unresolved`) and `via`. New module `config_values.py`.
+- `cross_repo_requests_tool` marks a `matched` row that has several `candidates` with
+  `multiple_candidates: true` and counts them in `multiple_candidates_total` and the summary. `status`
+  and `counts` are unchanged. Query-time only.
+- `list_flows_tool` reports the count before merging when `group_duplicates` (default true)
+  removed flows: `total_before_grouping` and the summary ("329 execution flow(s) (594 before
+  merging duplicates; ...)"). The default and `total` are unchanged.
+- `semantic_search_nodes_tool` hits and `query_graph_tool` `file_summary` rows of a `ConfigProperty`
+  now carry `value` (at most 200 characters), `value_truncated` and `doc_profiles` where present.
+  Values of secret-looking keys and credential-looking values stay hidden (the parse-time filter is
+  applied again on output); `detail_level="minimal"` is unchanged. Query-time only.
+- `get_knowledge_gaps_tool` takes `exclude_data_types` (default false, as on `get_hub_nodes_tool`):
+  enums, records, Lombok or accessor-only classes and other data carriers leave `untested_hotspots`
+  before ranking, and `data_types_excluded` counts them.
+
+### Changed
+
+- `query_graph_tool` `detail_level="minimal"` honours an explicit `max_results` (it used to cap at 5
+  whatever was asked); with no `max_results` it still shows 5. A cut answer carries `paging_hint`
+  (rows left, `next_cursor` or a larger `max_results`). In `callees_of`, only the first edge of a target keeps its candidate list
+  (`ambiguous_targets` / `unresolved_targets`; counts stay on every edge), which
+  is what made a `callees_of` answer tens of kilobytes. `max_results` still caps rows and `edges`
+  together and minimal still has no `edges`.
+- `query_graph_tool` `callees_of` answers `resolution="direct"` when `resolution` is omitted (it
+  was `"all"`): a callee list was mostly bare-name noise (`map`, `stream`, `get`). The summary and
+  `hidden_call_sites` say how many name-matched call sites were hidden and how many of them are
+  JDK, stream or builtin names; `resolution="all"` returns the earlier answer. New
+  `hide_unresolved` flag hides bare-name call sites and well-known names under any resolution.
+  `callers_of` and `references_to` are unchanged. Query-time only.
+- `cross_repo_requests_tool` with `origin` `terraform`, `workflow`, `stepfunction`, `awssdk` or
+  `amqp` now pages. A list cut at `max_results` carries `next_cursor`; passing it back as `cursor`
+  returns the next page, until the last page has none. Before, those origins ended at
+  `max_results` rows with `truncated` set and no way to read the rest. The first page is
+  unchanged. A cursor is refused when the query or the rows changed.
+- The `infrastructure` block of a cross-repo reply stops after 20 repos or when the time
+  budget is spent. When it does, `repos_not_checked` names the repos it left out (up to 50,
+  with `repos_not_checked_total`), so a call with `repos` narrowed to them covers the rest.
+- A cross-repo call that takes `CRG_CROSS_REPO_SLOW_SECONDS` (default 10) or longer logs its
+  per-phase timing line as a warning. The server does not configure INFO logging, so the
+  timing line was never visible before.
+- `cross_repo_requests_tool` is faster over a large registry. The `stepfunction` and `awssdk`
+  joins, and the service-identity facts the Feign join reads, use up to `CRG_CROSS_REPO_WORKERS`
+  threads (default 4) instead of one repo after another, and keep what they read about a repo (its
+  definitions, declarations and identity facts) while its graph file is unchanged, so a server reads
+  a repo again only after a rebuild of it. `CRG_REPO_MEMO_ENTRIES` (default 4096, `0` = off) bounds that cache. A `service` or
+  `route` filter on `stepfunction` and `awssdk` skips the owner lookup of the rows it drops; the rows
+  returned are unchanged. Each call logs the seconds its phases took. No graph rebuild is needed,
+  and the index fingerprint is unchanged.
+
+### Fixed
+
+- Terragrunt `include` precedence for `inputs` now follows the documented rules: when two
+  `include` blocks set the same input the later one wins (it was the earlier one), and an
+  include with `merge_strategy = "no_merge"` contributes no inputs. The unit's own value still
+  wins, `deep` still combines maps key by key, and `expose` does not change what is merged. This
+  changes the index build path (`terragrunt_static.py`), so the index fingerprint moves.
+
+- `origin="awssdk"` no longer makes a data-store row from an AWS endpoint host that is only written
+  somewhere: in a comment, a Python docstring, a log or print call, a sample config (`*.example`,
+  `*.sample`, `*.dist`), a fixture, mock, example or docs directory, or a config key that does not name
+  an endpoint (`description`). A host counts under a key such as `spring.datasource.url`, `DB_HOST`,
+  `REDIS_URL` or `*_ENDPOINT`, in a known client call, or in a connection URL; a bare host in code
+  still gives a row, marked `evidence: hostname_only` with `confidence` 0.4 (rows now carry
+  `evidence`: `client_call`, `connection_url`, `config_key` or `hostname_only`). A URL whose password
+  contains `;`, `?`, `#`, `)` or `]` no longer yields the user name as a host. Docker Compose
+  `environment` entries and Terraform `variable` defaults are read for endpoint keys.
+  **The index fingerprint changes: every repo is reindexed.**
+
+### Added
+
+- `cross_repo_requests_tool` with `origin` `awssdk` now finds calls to RDS, load balancers
+  (ELB, ALB, NLB and target groups), ElastiCache and OpenSearch/Elasticsearch. Two sources feed it:
+  SDK operations (boto3 `rds`, `elbv2`, `elb`, `elasticache`, `es` and `opensearch`; the Java v1 and v2
+  packages; the `@aws-sdk/client-*` packages) and client connections that name a host: JDBC and
+  R2DBC URLs, Spring `application*` files (`spring.datasource.url`, `spring.data.redis.host`, the
+  Elasticsearch `uris`), psycopg2, psycopg, asyncpg, pymysql, SQLAlchemy, redis-py, Jedis, Lettuce,
+  Redisson, the Elasticsearch/OpenSearch clients, `pg`, `mysql2`, `ioredis`, `redis` and the
+  `@elastic`/`@opensearch-project` clients, and AWS endpoint hosts written in code. The service
+  is `rds`, `elasticloadbalancing`, `elasticache` or `es`; rows carry `resource_kind`
+  (`db-instance`, `db-cluster`, `db-proxy`, `load-balancer`, `target-group`, `cache-cluster`,
+  `replication-group`, `search-domain`) and, for a connection, `host`, `port`, `database`, `engine`
+  and `client`. A host or environment variable that is not written out gives an `unresolved` row
+  with its `placeholder`. Users, passwords and query strings of a URL are never stored. A name is
+  joined to a Terraform declaration (`aws_db_instance`, `aws_rds_cluster`, `aws_db_proxy`,
+  `aws_elasticache_replication_group`, `aws_elasticache_cluster`, `aws_lb`, `aws_alb`, `aws_elb`,
+  `aws_lb_target_group`, `aws_opensearch_domain`, `aws_elasticsearch_domain`) only when the
+  declared name equals it exactly and the kind is the same. **The index fingerprint changes: every
+  graph needs a full rebuild.**
+
+- AMQP exchange queries, at query time (no graph rebuild; the links need graphs whose publisher and
+  listener edges meet on `external:rabbitmq:<exchange>`, so older graphs show nothing until
+  rebuilt). `query_graph_tool` `listeners_of` and `publishers_of` accept `routing_key` on such a
+  target and keep the rows linked to it with AMQP topic semantics (words split on `.`, `*` one
+  word, `#` zero or more), applied only when a binding key actually holds a wildcard; the exchange
+  type is never inferred. Rows carry `binding_key`, `routing_key` and `queue`, and `matched_via`
+  says `exact_key`, `topic_pattern` (matched only through a wildcard) or `key_unknown` (no key on
+  the edge). `publishers_of` now also takes an `external:` target. A zero for an exchange in a
+  graph with no AMQP edges at all now says that no AMQP bindings are indexed, instead of reading as
+  a confirmed absence. `cross_repo_requests_tool` `origin="amqp"` lists the publishers and
+  listeners of one exchange across the registered repos (`service` = exchange, `route` = optional
+  key, `status` = `publisher` or `listener`) and names repos with no AMQP edges in
+  `repos_without_amqp`.
+- A test pins how a Step Functions `startExecution` state links to the machine it starts: a
+  `REFERENCES` edge that `cross_repo_requests_tool` `origin="stepfunction"` joins to the machine
+  definition (`next_states_of` keeps to transitions inside one machine).
+- Spring AMQP bindings and cross-class constants. A `@RabbitListener(bindings = @QueueBinding(..))`
+  now also writes a `CONSUMES` edge on `external:rabbitmq:<exchange>` for each (exchange, key)
+  pair, with `extra.binding_key` (wildcards `*` and `#` kept verbatim), `extra.queue` and
+  `resolution` `rabbit_listener_binding`, so a publisher and a listener on one exchange meet in
+  the graph; the existing queue-keyed edge is unchanged. String constants declared in another
+  class (`Names.EXCHANGE`, a static import, a concatenation of constants) are resolved through a
+  repository-wide `static final String` index for listener annotations, `convertAndSend` and
+  `RabbitTemplate.send` arguments and routing keys; a name bound to more than one value stays
+  unresolved. Rebuild the graph to get these edges.
+
+- Cross-repo service-name aliases and infrastructure joins, all at query time (no graph rebuild).
+  A Feign service name that is not a registered repo name now resolves through an optional JSON or
+  YAML alias file (`CRG_SERVICE_ALIASES_FILE`, `{"alias": "repo", "prefix:billing-api-": "repo"}`)
+  or through names the repositories declare: Spring `spring.application.name`, ECS service and
+  task-definition names, ECR repository names (compared after folding case, `-`/`_` and one
+  environment suffix). `cross_repo_requests_tool` rows report `matched_via`; a name that reaches
+  several repos is `ambiguous` with `candidate_repos`, never guessed. `origin` `terraform`,
+  `stepfunction` and `awssdk` return an `infrastructure` summary per repo (ECR, ECS, stack and
+  module directories, declared queues, buckets, topics and tables, each with repo, file, line and
+  `matched_via`); `awssdk` rows matched to a Terraform declaration carry `declared_by`, the join now
+  finds declarations in registered repos that were not selected, and `query_graph_tool`
+  `external_targets` shows `matched` with `declared_by`. See `docs/SERVICE_ALIASES.md`.
+
+- Java flows, schedulers and queue consumers (rebuild the graph to get these; the build now
+  writes more edges and node metadata). `list_flows_tool` names a Java flow `Class.method`
+  instead of the bare method name and tags each flow with an `entry_kind` (`http`, `scheduler`,
+  `queue_listener`, `event`, `main`, `other`), plus `route`, `schedule` and `queues` where they
+  apply. Flows whose call tree below the entry is the same (a public and an admin controller
+  delegating to one service method) are grouped into one row that lists every entry point;
+  `group_duplicates=false` returns one row per entry and `entry_kind` filters the list.
+  `get_flow_tool` shows `same_call_tree_as`. Flow ids are unchanged.
+- `@Scheduled` timing is stored as written: the scheduler node, its `TRIGGERS` edge and the
+  scheduled method carry `fixedDelay`, `fixedRate`, `initialDelay`, `cron`, `zone`, `timeUnit`
+  and their `*String` variants; a property placeholder keeps its text, key and inline default and
+  is never resolved from configuration.
+- Queue consumers are triggers. `@SqsListener`, `@JmsListener`, `@RabbitListener`, `@KafkaListener`
+  and `@StreamListener` methods, and methods that receive from a queue through an SDK call, get a
+  `HANDLES` edge (`extra.trigger = "queue"`, `extra.via = "listener"` or `"poll"`) to the same
+  target as their `CONSUMES` edge, so `query_graph_tool` `listeners_of` answers for a queue,
+  topic or channel target (`external:aws-sqs:<queue>`, `kafka:<topic>`, ...). A flow that starts at
+  a listener, or at a scheduled or runner method that polls a queue, is tagged `queue_listener`.
+- A call on a Java interface now also gets a `CALLS` edge to the implementing method when the
+  repository has exactly one implementing class (`extra.via = "interface"`). With several
+  implementations only the interface edge remains; injected fields keep their `@Qualifier`,
+  `@Primary` and bean-name resolution.
+
+- The change tools share one rule for a call that names no change: `detect_changes_tool`,
+  `get_review_context_tool`, `get_impact_radius_tool`, `get_affected_flows_tool` and
+  `pr_blast_radius_tool` review the last commit (`HEAD~1..HEAD`; the whole commit, from the empty
+  tree, in a one-commit repository) and label it. The reply carries a `scope` object (`kind`
+  `last_commit`, `base`, `head`, `files_considered`, `reason`, `hint`) and a `note` with one shared
+  hint: pass `pr`, `head`, `base` (for example `base="HEAD~20"`) or `changed_files` to widen it. A
+  named change reports `scope.kind: "explicit"` and behaves as before. Where a call used to
+  fail or silently differ (`detect_changes_tool` on a `serve --multi-repo` server refused it,
+  `pr_blast_radius_tool` required a `pr` or `head`, `get_affected_flows_tool` did not say what it
+  looked at), it now returns the labelled result. A repository with no commit or no git history
+  still answers with an error, which carries the same hint. In a one-commit repository
+  `pr_blast_radius_tool` has no parent to compare with and says so (`scope.analysed: false`).
+
+- `query_graph_tool` pattern `endpoints`: lists `Endpoint` nodes as one compact line each
+  (method, path, owner, file:line, direction) with `direction_counts`, filtered by an optional
+  `<METHOD> <route>` substring and `direction` (`inbound`, `outbound`, `simulator`), and paged with
+  `cursor`. The direction is derived at query time (client role or `REQUESTS` edge, simulator-like
+  path segment or class name; `CRG_SIMULATOR_PATHS` overrides the path test) and the reply says how.
+- `handlers_of` takes a route (`POST /v1/items`, `/v1/items/{id}`). For `handlers_of` and
+  `references_to`, a name that several nodes share answers with the best match (exact name,
+  `file_hint`, non-test, kind, in-degree) plus `ambiguous`, `resolved_to` and `alternatives` with a
+  reason each; `strict=true` keeps the previous `ambiguous` candidate list.
+- `get_hub_nodes_tool` rows carry `resolved_degree`, `unresolved_degree` and `resolved_share`, and
+  the new `rank_by` parameter (`resolved`, the default, or `total`) picks the order. Hubs are now
+  ranked by resolved edges by default, so names that only look hot through collisions drop.
+- `importers_of` on a Java file lists the class-level importers of the classes it declares,
+  including imports that kept the dotted class name and `pkg.*` wildcards, labelled with
+  `import_level` and `importers_level`.
+- `python -m code_review_graph.index_fingerprint` prints an index fingerprint: a short hash of
+  the code a graph build runs (the import closure of the build, update, post-processing, embed
+  and schema-migration entry points, each module as a normalised syntax tree so comment, docstring
+  and formatting edits do not move it), the installed tree-sitter grammar and embedding
+  dependency versions, and the environment variables that pick an embedding model. A deployment
+  can rebuild its graphs when the fingerprint changes instead of on every version or commit
+  change. `compute_fingerprint()` is importable, cached per process and never raises; it returns
+  `unknown` when it cannot compute. A test fails when a new module is neither reached from the
+  build nor listed as query-side only.
+
+- Terraform wiring between AWS resources, read from `.tf` files and listed by
+  `cross_repo_requests_tool` with `origin="awssdk"`: declarations of queues, topics, Lambda
+  functions, DynamoDB tables, EventBridge rules and Scheduler schedules; and what fires what (a
+  Lambda event source mapping, an SNS subscription, an EventBridge or Scheduler target, an API
+  Gateway v2 route). A rule or schedule keeps its `cron(...)` or `rate(...)` expression, a rule the
+  `source` values of its event pattern, a queue the name of its dead-letter queue. The edge sits on
+  the resource that fires and lists what it reaches in `notify_targets`; a declared function row
+  carries `triggered_by`. A reference to a resource in another file of the same directory is named
+  at query time; one that cannot be named from the files (a name taken from a variable) is left
+  unresolved. No value is stored.
+
+- AWS resource names held in Spring configuration are resolved per profile. After every build or
+  update, an unresolved bucket, queue or topic edge (a `@Value("${key}")` field, or a bean getter
+  such as `props.getQueueName()` on an SQS or SNS call) gets `resolved_names`
+  (`{"default": ..., "dev": ..., "prod": ...}`) read from `application`/`bootstrap` `.yml`,
+  `.yaml` and `.properties` files, their `-<profile>` variants and multi-document files
+  (`spring.config.activate.on-profile`). `${ENV_VAR:default}` stores the default; with no default
+  the profile stays unresolved and `env_placeholder` names the variable. `cross_repo_requests_tool`
+  `origin="awssdk"` joins each profile's name to Terraform declarations by exact equality (`names`,
+  `matched_profiles`; SQS and SNS publish and listen edges are now rows too), and `query_graph`
+  `external_targets` shows the names. Security policy: a value is stored only when it names an AWS
+  resource at a call (bucket, queue, topic, table, rule, function, stream); keys that look like
+  secrets are masked (`names_masked`); URLs and ARNs are reduced to the resource name; values over
+  128 characters, with whitespace or an `@`, or outside `[A-Za-z0-9._:/${}-]` are dropped; no other
+  configuration value is stored. This changes what a build writes: rebuild graphs after upgrading.
+  `bootstrap.*` files are now indexed as Spring configuration.
+- SQS and SNS edges (Java, Python) carry `operation`, `sdk_operation` and `access`, and an SQS
+  `deleteMessage`/`deleteMessageBatch` is recorded as a `CONSUMES` edge with `access: "delete"`;
+  S3 and other SDK edges carry `sdk_operation` (`PutObject`, `GetObject`, `DeleteObjects` ...).
+
+### Changed
+
+- `access` on AWS SDK edges now distinguishes `delete` (`delete_*`, `purge_*`), `list`
+  (`list_*`) and `admin` (`create_*`, `set_*`, tagging, policy and configuration changes) from
+  `read` and `write`; `invoke` and `unknown` are unchanged.
+
+### Fixed
+
+- The Java constants index (cross-class `static final String` values for AMQP exchanges and keys)
+  now reads only plain files: a `.java` path that is a symlink, a named pipe or a device is skipped
+  (it used to follow a symlink out of the repository, and a pipe or a size-0 device could block or
+  read without end), the read is bounded by the size cap, and a file that fails to parse is skipped
+  instead of failing the build. Nested classes are followed to 16 levels, so a crafted file can no
+  longer exhaust the stack, and the `static final` modifier test no longer uses a pattern that
+  could go quadratic. A constant nested deeper than 16 levels stays unresolved, never guessed.
+  This changes what the parser stores, so the index fingerprint changes (one rebuild, with the
+  AMQP binding change that is already waiting for one).
+- Fewer false positives in `refactor_tool` dead-code results for Java. At query time, constructors
+  (of utility, enum, record and inner classes) are never reported, the class being judged on its
+  own evidence; classes annotated `@Component`, `@Service`, `@Repository`, `@Controller`,
+  `@RestController`, `@Configuration` or `@ConfigurationProperties` are not reported; public setters
+  of `@ConfigurationProperties` and `@Component` classes and a record's own accessor overrides are
+  not reported; and a class named as the receiver of a call (`Util.make()`) counts as used even
+  when the call matches several overloads, including from another file of the same package. Other
+  members of those classes are still reported.
+- Java parsing (rebuild the graph to get these): records are now `Class` nodes (with
+  `type_form: record` and `record_components`), so their methods and compact constructors belong to
+  the record and a call on a record-typed value resolves to it; `import static pkg.Cls.NAME;` and
+  `import static pkg.Cls.*;` add a `REFERENCES` edge to the class, and a bare call to an imported
+  static method goes to `Cls.method`; a call through a field or parameter typed `Outer.Inner`, or
+  typed with a class that an `import pkg.*;` brings in, resolves to that class. Ambiguous receivers
+  stay unresolved.
+- The Step Functions link passes no longer treat a Terraform declaration edge as a state machine's
+  call, which would have linked a Lambda resource to itself.
+- `cross_repo_requests_tool` no longer reports every `receiver_inferred` JavaScript match as `low`. It
+  is `medium`, and `high` for one handler answering an exact method and a literal, untemplated
+  route. Handlers of one path in one repository (`several_handlers_in_repo`) are `medium`.
+- Handlers of one route that differ by a Spring `params` condition are told apart when the call's
+  URL spells out its query keys: the index now records `params` and `headers` on server
+  endpoints and `query_keys` on JavaScript calls, and the most specific handler whose conditions
+  can hold is kept. Several handlers in one repository remain `matched` with all candidates
+  (documented behavior); only a call whose query is unknown lists them all.
+- `find_large_functions_tool` ranks functions and methods by default. It used to list each file twice
+  (a File node and the Class node spanning it) and fill the top with test files, msw handlers,
+  `.stories.tsx` files and an 18,754-line SQL baseline. `kind` still overrides (one kind or a comma
+  list; a class spanning its file is dropped when File is also listed), `include_tests=true` (CLI
+  `--include-tests`) brings back tests, mocks and generated files, and with `detail_level="minimal"`
+  the summary no longer repeats the hits.
+- `semantic_search_nodes_tool` ranks YamlPath, JsonPath and DocSection nodes at half score unless the
+  query names configuration (a `$` path, `.yml`/`.json`, a dotted key, or such a `kind`), so a
+  workflow's `$.on.schedule` no longer outranks the code that does the scheduling.
+- A Spring mapping such as `@PostMapping(path = {"", "/"})` produced two identical Endpoint nodes
+  for one route, so `get_review_context_tool` listed the endpoint twice. It is now one endpoint
+  whose `path_variants` lists the spellings.
+- `pr_blast_radius_tool` and `detect_changes_tool` with `pr` or `head` now report the configuration
+  a pull request changes. A YAML, JSON or Spring `.properties` file of the pull request is parsed in
+  memory and compared with the base, path by path; each path the pull request adds, changes (its
+  value hash differs, so a comment or a reformatting is not a change) or removes is listed. A Spring
+  `application.yml` is indexed as `ConfigProperty` nodes, which `changed_yaml_paths` skipped, so an
+  8-line timeout change to it used to show `changed_yaml_path_count: 0`. `pr_blast_radius_tool`
+  adds `config_changes` (file, `change`, kind, path, line, value type; never the value), and
+  `detect_changes_tool` puts the same paths in `changed_yaml_paths` and `changed_json_paths` with a
+  `change` field. Lists are capped per file (200), in all (1000) and by files compared (50); the
+  result says when they are cut.
+- `pr_blast_radius_tool` no longer counts every endpoint of a changed file as affected. `endpoints`
+  and `external_callers` now cover a route the pull request adds or removes, an endpoint whose
+  handler it adds or changes (or whose own lines it edits) and one a changed symbol reaches. The
+  other endpoints of the same files come back in `same_file_endpoints` and their callers are not
+  counted.
+- A pull request that is already merged (its head commit is an ancestor of the base) is no longer a
+  bare "No files differ" or "No changed files detected". Both tools say "Pull request already merged
+  into <base>; the graph already includes it" and set `already_merged`. It is read from Git's merge
+  base, not from GitHub.
+
+### Added
+
+- Step Functions state machines link to the code and resources they call. A Task whose target is a
+  `${placeholder}` is named from the Terragrunt unit that deploys the definition
+  (`step_function_file_path` and the `replacement_vars` maps): the state gets a `REFERENCES` edge to
+  `external:aws-<service>:<name>` (`extra.resolution: "asl_replacement_vars"`), one per distinct
+  name. A state that runs a Lambda of the repository gets an edge to the handler function
+  (`asl_lambda_handler`), found through the Lambda unit's `handler`, `function_name` and
+  `git_repo_sub_dir`; execution flows continue from the machine into the handler's calls, and impact
+  analysis reaches the machine from a changed handler. `cross_repo_requests_tool` takes
+  `origin="stepfunction"` to list what state machines call and the registered repo that defines it.
+  Terragrunt `inputs` is now read, for an allowlist of keys only, and each value is reduced to
+  naming data before anything is stored (see `docs/INFRASTRUCTURE_REFERENCES.md`, "Terragrunt
+  inputs"). The static Terragrunt evaluator gains `split`, `join`, `slice`, `length`, `basename`,
+  list indexes and whole-number `+` / `-`. Run `code-review-graph build` once to add the links.
+- Step Functions state machines now start flows. The `StartAt` state of each machine is a flow entry
+  point, and the flow follows `TRANSITIONS_TO` (next, choice, catch, Parallel branch, Map
+  processor) and the inferred link from a Task state to its Terraform Lambda or ECS task
+  definition. The flow is named by the machine. Machine and state nodes keep their kinds (`Class`
+  and `Function`: no new kind, no schema change) but now record `asl_role`, `state_machine`,
+  `state_path`, `is_machine_start`, `display_name` (`orders/Notify Failure`, `statemachine orders`)
+  and an indexed `docstring` naming the machine, so identical state names from different machines
+  can be told apart in search. Responses carry `display_name` for ASL nodes.
+
+- Terraform and Terragrunt flows. A root module (a directory with `terragrunt.hcl`, or `.tf` files that
+  no other directory calls) is now a flow entry point, named `terraform:<dir>`. The flow follows each
+  `module "x" { source = "./path" }` call, and a Terragrunt `terraform { source = ... }`, into the
+  called directory, and ends at the `resource`, `data` and `module` blocks they declare. Variables,
+  outputs, locals and providers are not steps. A root that creates many resources ranks high (resource
+  count replaces the external-call weight in its criticality). Nothing is added to the schema: the
+  schema version is unchanged and the node kinds stay `Class` and `Function`. The block type is read
+  from the `extra.hcl_type` the parser already wrote (`resource`, `data`, `module`, `variable`,
+  `output`, `local`, `provider`) and is now returned as `hcl_type` by node results and by the steps of
+  `get_flow`. On a copy of a large Terraform repository the flow count went from 100 to 1067.
+- `detect_changes_tool` with `pr` or `head` now scores the code a pull request adds. That code has
+  no callers in the graph, so it used to look safe: a pull request adding 75 production symbols
+  reported one changed function. `pull_request.new_code` gives the totals (symbols added, tests
+  added, symbols no test in the pull request calls, the highest score) and, beyond `minimal`, one
+  page of scored symbols, riskiest first, each with how a test was tied to it (`coverage`: `linked`,
+  `name_only`, `unit_only` or `none`), the tests, and the reasons: no test, a new endpoint, a
+  security-looking name, size and branching. The overall `risk_score` is now the higher of that and
+  the changed symbols' score, and `risk_breakdown` shows both. The score is a heuristic: a test
+  is tied to a symbol by the names the parser reads, not by a resolved call. The same `cursor` pages
+  the scored symbols with the changed functions and the symbol names.
+- `CRG_DEFAULT_IGNORE` sets ignore patterns for every repository without editing each one, for
+  example `src/generated/**,.claude/**` (comma or newline separated, same syntax as
+  `.code-review-graphignore`). Full builds and updates honour it, and a file already in the graph
+  that it excludes is removed on the next update. A `!path` line in a repository's own
+  `.code-review-graphignore` spares a path the setting would exclude. A bad value (over 200 patterns,
+  a pattern over 256 characters, a control character, or a `!` entry) is reported as an error.
+- `cross_repo_search_tool` and `cross_repo_requests_tool` stop after
+  `CRG_CROSS_REPO_BUDGET_SECONDS` (default 300, `0` = no limit) instead of running for minutes over a
+  large registry. When the time is spent no new repo is started; the ones left come back in
+  `skipped_repos` (with `skipped_repos_total`), `truncated` is set and the summary says so. A cursor
+  made on such a partial answer is refused unless the same repos are skipped again. The repos left
+  out of the full search still get a plain exact-name lookup (at most 30 s in all), so an exact
+  match in a late repo is returned instead of lost to the time limit (`exact_lookup_repos_total`
+  counts them); their fuzzy matches are not searched.
+- `cross_repo_search_tool` searches up to `CRG_CROSS_REPO_WORKERS` repos at once (default 4, `1` = one
+  after another, at most 32), each on its own graph connection. The rows come back in the same order
+  whatever search finishes first, and the time budget is checked in registry order each time a worker
+  is free, so the repos it skips do not depend on timing.
+- Every `cross_repo_search_tool` row has a `match` field: `exact`, `exact_ci`, `qualified`, `prefix`,
+  `tokens` or `fuzzy`.
+- `detect_changes_tool` takes `pr` (or `head`) to score a pull request's files, new ones included. The
+  files are read from Git and parsed in memory as `pr_blast_radius_tool` does, matched to the base
+  graph, and scored by the same analysis as a working-tree diff (risk score, flows, test gaps,
+  priorities, churn). A `pull_request` section lists the symbols the pull request adds and removes.
+- `pr_blast_radius_tool` gives the blast radius of a pull request from its changed files, so files the
+  pull request adds are included although the graph, built from the default branch, has never seen
+  them. It reads the files from Git (`pr=<number>` fetches `refs/pull/<n>/head` into a temporary repository that is removed after the call),
+  parses them in memory and compares them with the base graph, then reports per file the symbols
+  changed, added and removed and what reaches them, the routes added or removed, the endpoints
+  affected with the client calls in other registered repos that reach them, migrations the pull
+  request adds, and changed members no test names. Nothing is written to the graph. A stacked pull
+  request names its parent as `base`.
+- `cross_repo_requests_tool` no longer reads and joins every repo's `Endpoint`
+  nodes on each call. A build or update now stores each repo's client calls and
+  server endpoints, FastAPI and Flask router prefixes already joined, in the
+  graph's `metadata` table (no schema change). The tool reads that and falls
+  back to the graph for a repo with no current index, with the same answer; the
+  reply's `endpoint_index` says how many repos were read each way. On a
+  synthetic repo of 4,410 endpoints the load took 16.5 ms instead of 110.4 ms.
+- `cross_repo_requests_tool` reads past its row ceilings the same way: a reply
+  with more calls than fit carries `next_cursor`, and `cursor` returns the next
+  page, taking up to `limit` more rows from each calling repo. The cursor is
+  refused if the filters or the calls changed since it was made.
+- `get_review_context_tool` and `detect_changes_tool` take a `cursor` too. When
+  a review has more changed files (review context) or changed functions
+  (detect changes) than one reply holds, the reply carries `next_cursor`; pass
+  it back to read the next page. A cursor is refused if the base, the changed
+  files, the depth or the graph differ from when it was made. The other lists
+  of a review stay on the first page. See `docs/COMMANDS.md`.
+- `get_impact_radius_tool`, `query_graph_tool`, `semantic_search_nodes_tool`,
+  `find_large_functions_tool` and `traverse_graph_tool` take a `cursor` too, so
+  the rows their caps hid can be read: a reply with more rows carries
+  `next_cursor`. Impact pages its impacted nodes (compact: files), search pages
+  its ranked window, and a traversal continues the same walk. A cursor is
+  refused if the query or graph changed, or the search ranking did. Equal-sized
+  large functions now come in a fixed order. See `docs/COMMANDS.md`.
+- `get_bridge_nodes_tool`, `get_surprising_connections_tool`,
+  `get_knowledge_gaps_tool`, `get_community_tool`, `get_architecture_overview_tool`,
+  `get_flow_tool` and `cross_repo_search_tool` no longer stop at their ceiling either.
+  When more rows exist the reply carries `next_cursor`; pass it back as `cursor`
+  for the next page. A knowledge-gaps page moves every category together, the
+  overview pages its cross-community rows and warnings, a community pages its
+  members and a flow its steps. `get_knowledge_gaps_tool` now reports the true
+  count of isolated nodes and untested hotspots, and bridge ranking on large
+  graphs no longer changes between calls. See `docs/COMMANDS.md`.
+- `list_flows_tool`, `list_communities_tool` and `get_hub_nodes_tool` no longer
+  stop at their ceiling. When more rows exist the reply carries `next_cursor`;
+  pass it back as `cursor` to read the next page. A page after the first adds
+  `offset`. A cursor is refused, with a message to start over, if the query or
+  the graph changed since it was made. Equal-ranked flows, communities and hubs
+  now come in a fixed order, so pages never repeat or skip a row. See
+  `docs/COMMANDS.md`.
+- Ember Data models now take part in the cross-repo join. The parser derives
+  the routes a model uses from its adapter's `namespace` (and `pathForType`
+  when it is a literal), as `INFERRED` client `Endpoint` nodes at 0.6, so a
+  match through one carries `confidence: "low"` and the note
+  `ember_data_convention`. Models that extend `ember-data-model-fragments`
+  `Fragment` are never requested and are skipped. Rebuild a graph to index
+  existing Ember models; see `docs/COMMANDS.md`.
+- FastAPI and Flask routes are indexed as server endpoints, with
+  `APIRouter(prefix=...)`, `Blueprint(url_prefix=...)`, `include_router` and
+  `register_blueprint` prefixes joined across files, so a JavaScript caller or
+  another service can match them. Non-literal prefixes and paths are never
+  guessed. Rebuild a graph to index existing Python; see `docs/COMMANDS.md`.
+- `cross_repo_requests_tool` matches a JavaScript or TypeScript call whose variable
+  segment stands against a fixed server segment (`/agents/{name}/threads` against
+  `/agents/planner/threads`). It is the last rule tried, so only calls that were
+  `no_route_match` can change. It needs the same segment count, an equal method and
+  at least two segments the call spells out, and is skipped when more than 10 server
+  routes fit. The row has the reason `variable_matches_literal` and
+  `confidence: "low"`.
+- `cross_repo_requests_tool` reports a call whose route matches a server route
+  except for letter case (for example `/v1/attributeGroups` against
+  `/v1/attributegroups`) as `case_mismatch` instead of `no_route_match`. The row
+  names those endpoints as `candidates`, has `confidence: "low"` and the reason
+  `route_differs_by_case`. It is a lead to check, not a match; matching stays
+  case-sensitive and only calls that were `no_route_match` can change. Filter
+  with `status="case_mismatch"`.
+- `cross_repo_requests_tool` now joins JavaScript and TypeScript calls to the
+  server endpoints they reach. A call names no service, so it is matched by
+  HTTP method and route, first against the caller's own repository (a relative
+  URL goes to the origin that served the page) and then against every other
+  registered repository. One location, or several in one repository, is
+  `matched` (`reason` `several_handlers_in_repo`); several repositories are
+  `ambiguous` with the candidate repositories. Each row has an `origin`
+  (`feign` or `js`); the new `origin` argument narrows to one. A catch-all
+  route such as a Next.js `[...path]` proxy matches only by exact method and
+  literal prefix, with `confidence: "low"`. A variable URL is never guessed.
+- JavaScript and TypeScript servers now take part too: the parser records served
+  routes (the Next.js app and pages routers, and Express, Koa, Fastify and Hono
+  style `app.get('/x', handler)`) as server `Endpoint` nodes with `HANDLES`
+  edges. A rest-of-path route such as a Next.js `[...path]` is marked
+  `catch_all`. A handler written inline gets its own function node, so each
+  route has its own handler. Rebuild a graph to index existing JavaScript; see
+  `docs/COMMANDS.md`.
+- JavaScript and TypeScript frontends now record the HTTP calls they make with
+  a statically known route (`axios` and `axios.create` instances, `fetch`,
+  `$.ajax`, Ember `ajax`) as client `Endpoint` nodes with `REQUESTS` edges from
+  the enclosing function. A variable URL is never guessed, and a query string
+  glued to the path (`/feeds${query}`) is dropped when the name only ever holds
+  a query string. Rebuild a graph to index existing JavaScript; see
+  `docs/COMMANDS.md`.
+- New `cross_repo_requests_tool` answers "which endpoint does this Feign call
+  reach?" across your registered repositories. For each outbound Spring Feign
+  call it names the controller endpoint in the repository the service name
+  points at, matched by HTTP method and route, and says `matched`,
+  `ambiguous` (several endpoints fit), `no_route_match` or `no_target_repo`
+  (no registered repository carries that service name). A call whose target
+  cannot be known from the code, such as a placeholder service name, a fixed
+  `url` or a `URI` argument, is `unmatchable` and says why instead of being
+  guessed. Narrow it with `repos` (the calling repositories), `service`,
+  `route` and `status`. Service names resolve through registry aliases, folder
+  names and `repo-aliases.toml`, then through a case-insensitive match that
+  ignores `-` versus `_`. It reads each graph read-only and stores nothing, so
+  there is nothing to rebuild; see `docs/COMMANDS.md`.
+- Spring Cloud OpenFeign client methods are shown as calls the service makes
+  to other services, not as routes it serves. The route includes the interface
+  path prefix, and a route built from a constant is shown as unresolved.
+  `query_graph_tool` has two new patterns, `requests_of` and `requesters_of`,
+  to follow these calls.
+- A Feign route built from a constant or a method call is shown with an
+  `<unresolved>` marker, and `route_literal_parts` lists the literal pieces, so
+  a route is never shown as fully literal when something was dropped. A method
+  with a `java.net.URI` argument is flagged `url_from_argument`, because Feign
+  sends the request to that argument and `route` is not the target. Run
+  `code-review-graph build` once to update an existing graph.
+- Spring Cloud OpenFeign clients are indexed as outbound calls. Each method of
+  a `@FeignClient` interface becomes a client `Endpoint` (with the
+  `@FeignClient` `path` prefix applied) linked to the method by a `REQUESTS`
+  edge, and the new `requests_of` and `requesters_of` patterns of
+  `query_graph_tool` follow those edges.
+- An optional `repo-aliases.toml` next to `registry.json` (in `$CRG_HOME`) gives
+  a registered repository extra names, for example
+  `cross_repo_search_tool(repos=["old-service-name"])`. A registry alias or
+  folder name always wins over the file, a bad entry is skipped with a
+  warning, and `register` never changes the file. See `docs/REPO_ALIASES.md`.
+- `query_graph_tool` can answer "who points at this?" for code outside the
+  repository. A target written `external:<kind>:<name>` (the form parsers use
+  for a GitHub Action, a Docker image, a Terragrunt module or a Lambda) now works
+  with `callers_of`, `references_to` and `importers_of`; it used to return
+  `not_found` because no node has that name. See `docs/COMMANDS.md`.
+- `refactor_tool` pages its long lists the same way: the edits of a rename
+  preview, the dead-code symbols and the suggestions. Pass `next_cursor` back as
+  `cursor` to read the rest. Reading further pages never applies a rename and
+  never issues a new `refactor_id`; apply with the id the first page returned.
+- Ember.js modules are given a role, `ember_kind` (`service`, `route`, `controller`,
+  `component`, `model`, `adapter`, `serializer`, `helper`, `modifier`, `mixin`,
+  `transform` or `template`), from their path and base class, and `.hbs` templates
+  are indexed as the `handlebars` language. Service injections, Ember Data names
+  and the components a template invokes are recorded by name for a later step to
+  bind. No template text or literal value is stored. Run `code-review-graph build`
+  once to refresh an existing graph.
+- Ember.js projects are understood by their naming convention. A service
+  injected with `@service`, `service()` or `Ember.inject.service()` now points
+  at the service file (the lookup name is the explicit name or the dasherized
+  property name), and `this.foo.bar()` or `this.get('foo').bar()` goes to that
+  service's `bar`, so `callers_of` on a service method finds its callers. Ember
+  Data names resolve too: `store.findRecord('post')` and `belongsTo('post')`
+  point at the model. `.hbs` templates are indexed: each component, helper or
+  modifier a template invokes points at its file, and a component's class
+  points at its template. Imports written as `<app>/services/x` resolve to the
+  file under `app/` or `addon/`. Each route in `router.js` becomes an
+  `Endpoint` handled by the route, controller and template modules its name
+  implies. Service, route, component and other modules carry an `ember_kind`.
+  An injection or template name that matches no file, or several, stays
+  unresolved and says why (`ember_reason`). No template text or literal value
+  is stored. See `docs/EMBER.md`.
+- GitHub Actions workflows, Dockerfiles and Terragrunt files now record the
+  workflows, actions, images and modules they use, so you can ask which files
+  use a given one. Dockerfile build stages are also indexed, with the stages
+  they copy from. Credentials in URLs and query strings other than the ref are
+  never stored, and neither are other values from these files. Run
+  `code-review-graph build` once to add these to an existing graph. See
+  [docs/INFRASTRUCTURE_REFERENCES.md](docs/INFRASTRUCTURE_REFERENCES.md).
+- Terragrunt references written as expressions now point at the file or module
+  they name: `find_in_parent_folders()`, `get_parent_terragrunt_dir("root")`,
+  `get_repo_root()`, same-file `locals` and exposed `include` locals are worked
+  out from the files, so most `include`, `terraform.source` and `dependency`
+  references that were `dynamic` now have a target. `dependencies { paths }`
+  entries are recorded too. A reference that cannot be resolved (`get_env`,
+  `run_cmd`, `sops_*`, `var.*`) stays `dynamic` and says why in
+  `dynamic_reason`. Nothing is run, no environment variable is read, and no
+  file outside the repository is opened. Registry and git `module` sources in
+  `.tf` files are now stored as `external:terraform-module:` targets without
+  credentials. Run `code-review-graph build` once to update an existing graph.
+- A Step Functions Task state that runs a Lambda function or an ECS task is now
+  linked to the Terraform resource (`aws_lambda_function`,
+  `aws_ecs_task_definition`) that defines it, when the repository has one, so
+  `references_to` on the resource lists the state machines that run it. Names are
+  matched by convention (case, `-` and `_` ignored, one resource only) and the
+  link is marked `INFERRED`; the edge to the external target stays. See
+  `docs/schema.md`.
+- AWS Step Functions state machines are indexed. A file named `*.asl.json` or
+  `*.asl` is read as a state machine instead of as generic JSON, so it no longer
+  adds a `JsonPath` node for every key (on two real repositories, 61
+  definitions went from about 20,900 nodes to about 1,500). Each machine is a
+  `Class` node and each state a `Function` node, with its type, whether it
+  starts the machine or ends it, and, for a Task, the kind of service it calls.
+  Parallel branches and Map processors are included, and a state keeps a
+  unique name by the path of the states around it. New `TRANSITIONS_TO` edges
+  follow the flow (`via` is `next`, `default`, `choice`, `catch`, `branch` or
+  `map`). `query_graph_tool` has two new patterns, `next_states_of` and
+  `previous_states_of`, to list the states a state hands over to and the states
+  that hand over to it, and `path_to` now follows transitions from one state to
+  another. A Task that calls a Lambda function, a nested state machine, an
+  ECS task, an SNS topic, an SQS queue, a DynamoDB table or a few other
+  resources gets a `REFERENCES` edge to `external:aws-<service>:<name>`. Only
+  the resource name is kept: no account ID, region, parameter, path, choice
+  value or comment ever enters the graph. A `${placeholder}` or an intrinsic
+  function in place of a name is recorded as dynamic, with the placeholder's
+  key name and nothing else. A definition that is not valid JSON, or is over
+  1 MiB, keeps only its file node.
+- `get_hub_nodes_tool` takes `exclude_leaf_primitives` (default false), which
+  skips nodes that call or reference no indexed non-test node, such as
+  design-system components. The default ranking is unchanged by it.
 - `install` keeps a record of the files it writes inside the repository, in
   `.code-review-graph/install-manifest.json`, even when `--data-dir` or
   `CRG_DATA_DIR` keeps the graph somewhere else. Each install adds to it and
@@ -18,9 +830,79 @@
   finished, and which git and editor hooks are installed and the version of
   the copy they run. It changes nothing, exits 1 when a check
   fails, and takes `--json`.
+- Calls to an injected interface that has several implementations now resolve
+  to the one implementation picked by `@Qualifier`, `@Primary` or the bean or
+  field name, so call graphs and impact analysis reach the real class. Calls
+  that cannot be decided stay on the interface as before. Run
+  `code-review-graph build` once to update an existing graph.
+- Scala calls now link across files. `callers_of`, `get_impact_radius_tool` and
+  `path_to` follow `Foo.bar(...)` into an object in another file, `new Foo(...)`
+  and `Foo(...)` for a companion `apply` or a case class, calls on a value
+  declared as `Foo`, bare calls to members the enclosing class inherits or an
+  import brings in, and test calls into the code under test. Scala imports
+  (plain, selectors, renames, wildcards on an object, imports relative to
+  chained `package` clauses) now point at the file that declares the name; an
+  import of something outside the repository stays external, a renamed import
+  is no longer dropped, and a call that several declarations could mean is
+  marked ambiguous instead of guessed. Library names such as `assert`, `load` or
+  `drop` are never linked by name alone. Run `code-review-graph build` once to
+  refresh an existing Scala graph.
 
 ### Changed
 
+- `cross_repo_search_tool` orders its merged results by match tier first (exact name, exact name
+  ignoring case, qualified-name suffix, prefix, every query word in the name, everything else), then
+  by each repo's rank, then registry order.
+- `get_hub_nodes_tool`, `get_bridge_nodes_tool`, `get_surprising_connections_tool`,
+  `get_suggested_questions_tool` and `get_knowledge_gaps_tool` now leave test code out by default, so
+  test methods no longer crowd the ranking. Pass `include_tests=true` to get the old output back.
+  Tests are removed before ranking, so `total`, `next_cursor` and the summaries describe the list
+  without them, and a paging cursor made with one `include_tests` value is refused for the other.
+  `get_knowledge_gaps_tool` also stops listing configuration keys (JSON and YAML paths, Liquid outputs,
+  Spring properties) as isolated nodes, whatever `include_tests` says.
+
+- `detect_changes_tool` on a `serve --multi-repo` server refuses a call that names no pull request,
+  head or changed files. The server holds each repository's default branch with no working tree, so
+  such a call used to review that branch's last commit as if it were the change. The error says to
+  pass `pr`, `head` or `changed_files`. The bundled `review-pr` reference now describes the
+  pull-request route (`pr` on `detect_changes_tool` and `pr_blast_radius_tool`) for a shared server.
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
+- Feign client methods are no longer listed as served routes by `endpoints_for`
+  or `handlers_of`. Run `code-review-graph build` once to re-index existing
+  Feign interfaces.
+- `get_knowledge_gaps_tool` leaves documentation sections, lockfile entries,
+  Dockerfile stages and files under `.storybook` or `.github` out of
+  `isolated_nodes` and `untested_hotspots`; the new `include_non_code` parameter
+  (default false) brings them back. Constructors held by their class (Guice and
+  Spring call them, so no edge names them) are left out too. A hotspot's `degree` counts only edges that
+  name a node, as hub nodes do.
+- `get_hub_nodes_tool`, `get_bridge_nodes_tool` and
+  `get_surprising_connections_tool` no longer count calls and references whose
+  target is only a bare name (`unresolved`, as in `query_graph_tool`): they
+  inflated whatever symbol made many calls to names such as `get`, `parse` or
+  `main`. Hub rows carry `resolution_split` (`direct` edges counted, `bare_name`
+  edges left out). `get_surprising_connections_tool` also shows a call made in
+  several places once per (source, target, edge kind), and counts it once in
+  `total`.
+- `get_surprising_connections_tool` no longer lists structural containment (a
+  class holding its method, a JSON key holding its child) and does not count it
+  in `total`. Its rows carry `source_file` and `target_file`.
+- Minimal rows of `get_bridge_nodes_tool`, `get_surprising_connections_tool` and
+  `list_flows_tool` carry `qualified_name` and `file` (relative to the repository
+  root), so rows that share a bare name can be told apart. A flow row gives its
+  entry point's.
+- `query_graph_tool` `tests_for` lists direct tests first, then indirect ones by
+  path length, each with `hops`. A test of something the target only calls is
+  labelled `inferred_by: "callee_test"` with the callee as `via`, and counted
+  among the guesses, instead of passing as coverage.
+- `get_knowledge_gaps_tool` reports an untested hotspot by the same rule as
+  `tests_for` (a direct test, or one reaching it through test helpers; a test of a
+  callee does not count), and no longer reports config documents (communities of
+  only JSON or YAML paths) as `thin_communities` or `single_file_communities`.
 - The reference that `get_docs_section_tool` serves no longer sets a budget of
   800 tokens per task, and says that `detail_level="minimal"` drops source, so
   a search with `include_source=True` stays at standard. It now also covers
@@ -35,6 +917,88 @@
 
 ### Fixed
 
+- Dead-code detection (`refactor_tool` dead-code mode, `code-review-graph dead-code`) no longer
+  reports code that is used without a call naming it. A bare name passed as a value
+  (`xs.map(fn)`, `register(handler)`, `callback=fn`) counts as a use of a function of that name in
+  the same file, including functions nested in a wrapper or an HTML script block. A type in a type
+  position (Python annotations, Java and Scala type identifiers, a TypeScript `const X: T = () => ...`
+  annotation) and a `Class.MEMBER` read count as a use of the class. Names re-exported from an
+  `__init__.py`, or by `export { X } from` and `export * from`, count as used. A Scala `main`, an
+  `object` that has one, and an `object ... extends App` are entry points. `onclick="fn(...)"`,
+  `hx-on*` and `js:fn()` handler text, in a template or built inside any source file, counts as a
+  use of a function of that name in an HTML or JavaScript file. Terraform `resource`, `module`,
+  `output` and `provider` blocks are never reported; `variable` and `local` still are. On the
+  four repositories measured, reports fell from 354 to 202 (Python), 1,733 to 440 (TypeScript),
+  231 to 189 (Scala) and 2,877 to 300 (HCL).
+- A JavaScript or TypeScript arrow function passed inline (`items.map(item => item.id)`) no longer
+  becomes a function node named after its parameter, which dead-code reports listed as unused.
+- Dunder methods (`__init__`, `__repr__`) are no longer flow entry points just because nothing calls
+  them by name. A framework decorator or an entry name such as `__main__` still makes one.
+- `query_graph_tool` `handlers_of` on a FastAPI handler (for example `token_endpoint`) returned 0
+  with "a real absence", because `handlers_of` takes an endpoint and HANDLES edges run from the
+  handler to it. Given a handler, it now returns the endpoints that handler serves and says so in
+  `confidence`. An empty `handlers_of` or `endpoints_for` for a decorated or handler-like function
+  no longer says "a real absence": it says the route may not be statically visible and names what
+  was checked.
+- Python route detection takes `@router.websocket(...)` (method `WEBSOCKET`), the decorator-free
+  `add_api_route`, `add_api_websocket_route` and `add_url_rule` registrations (including Flask
+  `View.as_view(...)`) and `include_router(router=...)`. A decorator on an imported object that does
+  not read as a router (`@cache.get(...)` with `from app.cache import cache`) is no longer a route.
+- A plain Java call such as `givenAuthenticated()` now links to the method in the base class that
+  declares it, the way `this.givenAuthenticated()` already did. Before, such a call stayed
+  unresolved unless the base class was imported, so `callers_of` and impact radius missed every
+  test or subclass that used an inherited helper. On a 935-file Java service this linked 693
+  more calls (15,908 to 16,601 resolved Java calls). A call whose class extends a type outside
+  the repository, or whose method name is overloaded, is still left unresolved or marked
+  ambiguous rather than guessed.
+- `refactor_tool(mode="dead_code")` no longer lists a Dockerfile build stage (`stage:0`, `stage:builder`) as dead code.
+- `cross_repo_search_tool` ranks an exact name first. Scores differ between repos, so ordering by
+  repo-local rank alone put other repos' weak first hits ahead of the exact match, and a repo's
+  `limit` could cut its own exact match behind fuzzier hits.
+- `detect_changes_tool` with `pr` or `head` no longer sends every added symbol name when
+  `detail_level="minimal"`: the `pull_request` section then carries the two commits and the
+  added and removed totals only. In the standard level the names are paged like the other lists:
+  `max_results` rows a page, `symbols_truncated` says while rows remain, and the same `next_cursor`
+  reads the next page of changed functions and of symbols together. The totals count every symbol.
+  Names are sanitised like any node name.
+- `pr_blast_radius_tool` and `detect_changes_tool` accept a `head` commit or a `base` branch the
+  checkout has not fetched. A full commit SHA, or a branch name, is fetched from `origin` when the
+  checkout lacks it. An unresolvable ref now fails with an error naming the ref (`head` or
+  `base`) and Git's own message, instead of "git rev-parse failed: no detail".
+- Server logs now carry every tool error reply (tool name, repository and error), so a failed call
+  can be found in the server's log.
+- A write that fails part-way (a full disk, an unencodable string) no longer leaves a `.tmp` file
+  behind for the install manifest or the watcher health file.
+- When class names, file-name parts or keywords tie on count, a community is
+  now named after the alphabetically first one, not the one that came first
+  among its members, so presenting the same files in another order no longer
+  renames it.
+- `@FeignClient` interfaces are no longer reported as dead code. Run
+  `code-review-graph build` once to update an existing graph.
+- Feign client methods no longer start an execution flow just because of their
+  mapping annotation. Run `code-review-graph build` once to update an existing graph.
+- Community detection no longer splits a class from its own members. A class
+  and the methods it CONTAINS, and a method and the endpoint it HANDLES, are
+  detected as one unit (Leiden runs on one vertex per owner, with the group's
+  internal edges kept as vertex strength), and the same holds when an
+  oversized community is split. Class-to-method CONTAINS edges stop showing up
+  as cross-community coupling and as "surprising connections". On a Java
+  Spring service (1,583 nodes) 35 of 578 class-to-member CONTAINS edges
+  crossed communities before; none do now.
+- JSON and YAML document rows (`JsonPath`, `YamlPath`) are kept out of Leiden
+  and grouped into one community per directory and file type (for example
+  `taskdefs-json`). The same file checked in for several environments used to
+  become one identical clone community per copy.
+- Communities with fewer than three members are merged into the neighbour
+  they share the most edge weight with (or, with no edges, the one holding
+  nodes of the same file, then the same directory). No community is created
+  by the merge, and config-document communities only merge with each other.
+- Community names come from the dominant non-generic directory, or from the
+  class of a dominant file, and ignore test files; a slice across layers is
+  named by its shared vocabulary (`wave-hierarchy`). Descriptions now give the
+  node count and kind mix, the top three files, and how many endpoints and
+  entry points the community holds, instead of "Community of N nodes".
+  Community ids and names change on the next full build or re-detection.
 - The MCP entry and every hook `install` writes now run the copy of
   code-review-graph that ran `install`. The MCP entry used `uvx` whenever it
   was on PATH, and hooks ran the first copy on PATH, so an older copy could
@@ -166,6 +1130,31 @@
   its analysis; it leaves a notice naming both commits.
 - A call that could mean several functions now stores them in sorted order, so
   the same code gives the same graph whatever order its files are read in.
+
+### Internal
+
+- `new_code.py` scores a pull request's added symbols; `pr_blast_radius.analyse` keeps each file's
+  added production symbols and test symbols (`FileReport.new_symbols`) for it. Tests are
+  `test_new_code.py`.
+- `tests/test_cross_repo_ranking_budget.py` covers the match tiers, the paging walk in ranked order,
+  the call budget (a monkeypatched clock through `registry_tools._now`) and the
+  `CRG_CROSS_REPO_BUDGET_SECONDS` validation in `constants.cross_repo_budget_seconds`.
+- `analyze_changes` accepts `changed_nodes`, for callers that already know the changed symbols.
+- `ember_extract.py`, `ember_template.py` and `ember_resolver.py` add the Ember
+  support; tests are `test_ember_parser.py`, `test_ember_template.py` (including
+  hostile-input bounds) and `test_ember_resolver.py`, over the synthetic apps in
+  `tests/fixtures/ember/`. `ember_resolved` is a resolver-bound key in
+  `graph.py`, so Ember edges are `INFERRED`.
+- `query_graph_tool` `publishers_of` and `listeners_of` rows now carry `call_site` (the call-site
+  `line`, and `file` when it differs), so `detail_level="minimal"` keeps the line the exchange
+  form of `cross_repo_requests_tool` returns. Additive.
+- `query_graph_tool` `requesters_of` with a route target (`GET /v2/attributevalues`) matches Endpoint
+  nodes only, like `handlers_of`, instead of an `ambiguous` list that mixed in classes. Several
+  matching endpoints are all answered (each row names its `endpoint`); no match is `not_found`.
+- `cross_repo_search_tool` no longer reads as complete when the per-repo `limit` cut matches off:
+  the repo is named in `repos_capped`, `total` is flagged `total_is_lower_bound` (`Found N+` in the
+  summary) and `truncated` is set. The row caps are unchanged; one row more than `limit` is fetched
+  per repo only to detect the cut.
 
 ## [2.4.0] - 2026-11-10
 
@@ -401,6 +1390,11 @@ settings are off unless you turn them on. Read the
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - Dependency minimums are raised to versions that are tested and that install
   on every supported Python: `mcp>=1.29.0`, `anyio>=4.8.0`, `tree-sitter>=0.26.0`,
   `tree-sitter-language-pack>=0.13.0` and `pyyaml>=6.0.2`. PyYAML 6.0 fails to
@@ -1182,6 +2176,11 @@ settings are off unless you turn them on. Read the
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - Keyword search is rebuilt, and it needs a rebuilt graph. `_fts_search`
   wrapped the whole query in one pair of double quotes, so every multi-word
   search was an exact-adjacency phrase match: on a build of this repository
@@ -1812,6 +2811,11 @@ breaking changes.
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - Updated supported async, embedding, watchdog, checkout, cache, and Python
   setup dependencies while keeping the published compatibility bounds explicit
   (PRs #544, #629, and #631).
@@ -1889,6 +2893,11 @@ reviews its own pull requests with its own graph. No breaking changes.
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - README benchmarks section now leads with the ~82x median per-question
   reduction (528x presented as the best case, not the headline), the
   limitations block is visible instead of collapsed, and "100% impact recall"
@@ -2046,6 +3055,11 @@ Focused reliability and token-efficiency release for MCP/CLI review workflows. N
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - **Architecture overview is compact by default**: `get_architecture_overview_tool` now defaults to `detail_level="minimal"`, dropping per-community member lists and aggregating cross-community edges by community pair. Full per-edge output remains available with `detail_level="standard"`.
 - **Bounded change analysis**: `detect_changes_tool` can now cap very large changed-function and transitive-test frontiers with `CRG_MAX_CHANGED_FUNCS` and `CRG_MAX_TRANSITIVE_FRONTIER`, and can return a structured timeout error via `CRG_TOOL_TIMEOUT`.
 
@@ -2250,6 +3264,11 @@ Major feature release — 15 new capabilities, 6 community PRs merged, 6 new MCP
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - MCP tool count: 22 → 28.
 - Schema version: 8 → 9 (edge confidence columns).
 - Community detection uses resolution scaling for large graphs.
@@ -2287,6 +3306,11 @@ Additive feature release — new language parsers, new platform install target, 
 
 ### Changed
 
+- Pull request fetches no longer write into the checkout. `pr_blast_radius_tool` and
+  `detect_changes_tool` fetch into a throwaway repository that borrows the checkout's objects and
+  is deleted when the call ends (leftovers of a killed call are swept on the next one). The
+  checkout gains no refs and no objects, so repeated calls cannot fill the disk, and `refs/crg/*`
+  refs an earlier version left are removed.
 - `install` and `init` commands now preview instruction-file targets before writing (no-op if nothing would change). This is always-on and does not require `--dry-run`.
 - Default embedding path remains fully local (`sentence-transformers`); no behavior change unless you explicitly opt in to a cloud provider.
 

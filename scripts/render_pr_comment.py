@@ -731,6 +731,59 @@ def _section_impact(data: Any) -> list[str]:
             if known > len(shown):
                 text += f" and {known - len(shown):,} more"
             lines.append(f"- **{_name(entry.get('qualified_name'))}** is called by {text}")
+    lines.extend(_impact_unit_lines(data))
+    return lines
+
+
+def _impact_unit_lines(data: dict[str, Any]) -> list[str]:
+    """Dependents no graph edge leads to: Terraform module users and workflow users."""
+    lines: list[str] = []
+    units = _rows(data.get("module_units"))
+    if units:
+        lines.extend(["", "Terraform module folders used through another of their files:", ""])
+        for unit in units[:_DETAIL_ROWS]:
+            through = [p for p in unit.get("linked_through") or [] if isinstance(p, str)]
+            via = ", ".join(f"`{md_escape(relativize_path(p), 120)}`" for p in through[:2])
+            lines.append(
+                f"- `{md_escape(unit.get('module') or '?', 120)}`: "
+                f"{_num(unit.get('dependents_added'))} dependent(s) in "
+                f"{_num(unit.get('files_added'))} file(s)" + (f", through {via}" if via else "")
+            )
+        _more(lines, data.get("module_units_total"), min(len(units), _DETAIL_ROWS), "module(s)")
+    users = data.get("workflow_users")
+    if isinstance(users, dict):
+        if users.get("other_repos_checked"):
+            least = "" if users.get("other_repos_complete") else "at least "
+            elsewhere = (
+                f"{least}{_num(users.get('other_repo_references'))} reference(s) in "
+                f"{_num(users.get('other_repo_count'))} other registered repo(s)"
+            )
+        else:
+            elsewhere = "other repos not counted (this repo is not in the multi-repo registry)"
+        lines.extend([
+            "",
+            "Users of the changed workflow or action files: "
+            f"{_num(users.get('in_this_repo'))} reference(s) in this repo, {elsewhere}.",
+        ])
+        rows = _rows(users.get("references"))
+        repos = _rows(users.get("repos"))
+        if rows or repos:
+            lines.append("")
+        for row in rows[:_DETAIL_ROWS]:
+            lines.append(
+                f"- `{md_escape(row.get('file') or '?', 120)}`:{_num(row.get('line'))} uses "
+                f"`{md_escape(row.get('uses') or '?', 120)}`"
+            )
+        _more(lines, users.get("in_this_repo"), min(len(rows), _DETAIL_ROWS), "reference(s)")
+        for row in repos[:_DETAIL_ROWS]:
+            lines.append(
+                f"- {md_escape(row.get('repo') or '?', 80)}: "
+                f"{_num(row.get('references'))} reference(s)"
+            )
+        _more(lines, users.get("other_repo_count"), min(len(repos), _DETAIL_ROWS), "repo(s)")
+    risk = data.get("impact_risk")
+    if isinstance(risk, str) and (units or isinstance(users, dict)):
+        lines.extend(["", f"Impact risk with these dependents: **{md_escape(risk, 20)}**."])
     return lines
 
 

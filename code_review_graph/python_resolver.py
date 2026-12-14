@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -159,3 +161,208 @@ def resolve_python_imports(store: GraphStore) -> dict[str, int]:
         logging.INFO if updates else logging.DEBUG, "Python import resolution: %s", result,
     )
     return result
+
+
+#: Edge ``extra`` key naming the rule that bound a Python member call whose
+#: receiver the file itself does not type: ``module_attribute`` or
+#: ``related_directory``.
+PYTHON_SCOPED_BINDING_KEY = "python_scoped_binding"
+
+# A method of a builtin container, string, number or file is called on values
+# of every origin, so its name says nothing about an owned definition.
+_BUILTIN_MEMBER_NAMES = frozenset(
+    name
+    for builtin_type in (dict, list, str, set, frozenset, bytes, tuple, int, float)
+    for name in dir(builtin_type)
+)
+# Names that standard-library and client-library objects answer to (files,
+# sockets, database cursors, HTTP responses, loggers, datetimes, futures, AWS
+# clients). An owned definition of the same name is usually a wrapper around
+# the library call, and the call being read is the library call itself.
+_LIBRARY_MEMBER_NAMES = frozenset({
+    "acquire", "apply", "call", "cancel", "close", "commit", "connect",
+    "cursor", "debug", "delete", "done", "dump", "dumps", "error", "exception",
+    "execute", "executemany", "exists", "fetchall", "fetchmany", "fetchone",
+    "filter", "flush", "get_object", "get_paginator", "get_parameter",
+    "head_object", "info", "invoke", "isoformat", "json", "load", "loads",
+    "log", "map", "match", "next", "now", "open", "paginate", "post", "publish",
+    "put", "put_metric_data", "put_object", "raise_for_status", "read",
+    "readline", "readlines", "recv", "release", "result", "rollback", "run",
+    "save", "search", "seek", "send", "set", "start", "stop", "strftime",
+    "submit", "today", "total_seconds", "utcnow", "wait", "warning", "write",
+    "writelines",
+})
+# A receiver named like an AWS or database client: ``ec2_client.create_snapshot``
+# is the library call, whatever the repository's own ``create_snapshot`` is.
+_CLIENT_RECEIVER_RE = re.compile(
+    r"(?:^|_)(?:"
+    r"client|clients|resource|session|boto|boto3|paginator|waiter|cursor|conn|"
+    r"connection|response|resp|s3|ec2|rds|ses|sns|sqs|ssm|iam|sts|kms|ecs|ecr|"
+    r"emr|ddb|dynamo|dynamodb|cloudwatch|cw|logs|glue|athena|sfn|lambda|"
+    r"secretsmanager|autoscaling|elb|elbv2|route53|cloudformation|cfn"
+    r")(?:_|$)",
+    re.IGNORECASE,
+)
+# Names a test gives the module it loaded by hand (``importlib``, a fixture).
+_MODULE_RECEIVER_NAMES = frozenset({"mod", "module"})
+# A shared directory this shallow is the repository, not a component of it.
+_MIN_RELATED_DEPTH = 2
+
+
+def _posix_dir(path: str) -> str:
+    return path.replace("\\", "/").rpartition("/")[0]
+
+
+def _related_directory_depth(
+    caller_dir: str, candidate_dir: str, repo_root: str,
+) -> int:
+    """Depth below the root of the directory two related files share, or 0.
+
+    Related means one file's directory is the other's, or contains it. Two
+    sibling directories are not related: each Lambda in a monorepo keeps its
+    own ``handler``.
+    """
+    if candidate_dir == caller_dir or caller_dir.startswith(candidate_dir + "/"):
+        shared = candidate_dir
+    elif candidate_dir.startswith(caller_dir + "/"):
+        shared = caller_dir
+    else:
+        return 0
+    root = repo_root.replace("\\", "/").rstrip("/")
+    if shared == root or not shared.startswith(root + "/"):
+        return 0
+    return shared[len(root) + 1:].count("/") + 1
+
+
+def python_module_attribute_target(
+    bare_name: str,
+    edge_extra: dict,
+    context_file: str,
+    candidates: list[tuple[str, str]],
+    parent_lookup: dict[str, str | None],
+    python_functions: dict[str, str],
+    imported_files: set[str],
+    raw_imports: dict[str, str],
+) -> str | None:
+    """The top-level function ``mod.f()`` calls when ``mod`` is a submodule.
+
+    ``from pkg import mod`` reads as a symbol import whenever the parser cannot
+    place ``pkg`` from the importing file (a Lambda layer, a ``sys.path`` entry,
+    an alias installed by ``conftest.py``), so ``mod.f()`` is stamped as a call
+    on a class named ``mod``. No class answers it. A module does when the file
+    imports the package the module sits in: by file, once the repository-suffix
+    resolver has placed the import, or by a dotted name ending in the package's
+    directory name. Exactly one module must fit.
+    """
+    receiver = edge_extra.get("receiver")
+    if (
+        edge_extra.get("receiver_binding") != "class"
+        or not isinstance(receiver, str)
+        or not receiver
+        or edge_extra.get("receiver_class") != receiver
+        or edge_extra.get("receiver_class_file")
+    ):
+        return None
+    matched: list[str] = []
+    for qualified, candidate_file in candidates:
+        if (
+            python_functions.get(qualified) != "python"
+            or parent_lookup.get(qualified)
+            or candidate_file == context_file
+        ):
+            continue
+        normalized = candidate_file.replace("\\", "/")
+        if normalized.endswith(f"/{receiver}.py"):
+            package_dir = _posix_dir(normalized)
+        elif normalized.endswith(f"/{receiver}/__init__.py"):
+            package_dir = _posix_dir(_posix_dir(normalized))
+        else:
+            continue
+        package_name = package_dir.rpartition("/")[2]
+        raw_module = raw_imports.get(package_name)
+        if f"{package_dir}/__init__.py" in imported_files or (
+            isinstance(raw_module, str)
+            and raw_module.split(".", 1)[0] not in sys.stdlib_module_names
+        ):
+            matched.append(qualified)
+    return matched[0] if len(matched) == 1 else None
+
+
+def python_related_directory_target(
+    bare_name: str,
+    edge_extra: dict,
+    context_file: str,
+    caller: str,
+    candidates: list[tuple[str, str]],
+    parent_lookup: dict[str, str | None],
+    python_functions: dict[str, str],
+    imported_files: set[str],
+    repo_root: str | None,
+    is_test: Callable[[str], bool],
+) -> str | None:
+    """The one owned definition near the call that an untyped receiver can mean.
+
+    ``store.persist()`` on a parameter nobody annotated has no receiver
+    evidence. It is still bound when exactly one Python definition of the name
+    lives in a directory related to the caller's (the same one, an ancestor or
+    a descendant, at least two levels below the root) and the call site backs
+    that definition up:
+
+    * a method, when the caller's file defines or imports its class's file and
+      the caller is not a method of that class (``client.create_snapshot()``
+      inside a wrapper's own ``create_snapshot`` is the library call);
+    * a top-level function of another file, when the receiver is named after
+      that file's module, or is a test's ``mod`` / ``module``.
+
+    Never bound: names builtin and library objects answer to, receivers named
+    like an AWS or database client, ``self`` / ``cls``, expression receivers,
+    and a production caller reaching a definition in a test file.
+    """
+    receiver = edge_extra.get("receiver")
+    if (
+        edge_extra.get("receiver_binding") != "unknown"
+        or not isinstance(receiver, str)
+        or not receiver
+        or receiver in ("self", "cls", "super")
+        or edge_extra.get("receiver_form")
+        or not repo_root
+        or bare_name in _BUILTIN_MEMBER_NAMES
+        or bare_name in _LIBRARY_MEMBER_NAMES
+        or (bare_name.startswith("__") and bare_name.endswith("__"))
+        or _CLIENT_RECEIVER_RE.search(receiver)
+    ):
+        return None
+    caller_dir = _posix_dir(context_file)
+    related = [
+        (qualified, candidate_file)
+        for qualified, candidate_file in candidates
+        if python_functions.get(qualified) == "python"
+        and _related_directory_depth(
+            caller_dir, _posix_dir(candidate_file), repo_root,
+        ) >= _MIN_RELATED_DEPTH
+    ]
+    if len(related) != 1:
+        return None
+    target, target_file = related[0]
+    if target == caller:
+        return None
+    caller_is_test = is_test(context_file)
+    if not caller_is_test and is_test(target_file):
+        return None
+    if parent_lookup.get(target):
+        if target_file != context_file and target_file not in imported_files:
+            return None
+        if caller.startswith(target.rpartition(".")[0] + "."):
+            # A method calling the same name on another object.
+            return None
+        return target
+    if target_file == context_file:
+        # A module is never the receiver of a call inside itself.
+        return None
+    normalized = target_file.replace("\\", "/")
+    stem = normalized.rpartition("/")[2].removesuffix(".py")
+    if stem == "__init__":
+        stem = _posix_dir(normalized).rpartition("/")[2]
+    if receiver == stem or (caller_is_test and receiver in _MODULE_RECEIVER_NAMES):
+        return target
+    return None

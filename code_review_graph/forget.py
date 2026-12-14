@@ -180,6 +180,9 @@ def forget_files(
     # 6. Drop embedding vectors that now reference a deleted node.
     purged = _purge_orphan_embeddings(store)
 
+    # 7. The rows changed: store the totals for the readers (the deletes dropped the old row).
+    store.record_graph_counts()
+
     return {
         "forgotten": sorted(forgotten),
         "reparsed": reparsed,

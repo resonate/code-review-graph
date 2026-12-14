@@ -32,7 +32,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, graph_totals
 
 OK = "ok"
 INFO = "info"
@@ -555,10 +555,14 @@ def check_graph(root: Path) -> tuple[dict[str, Any], list[Finding]]:
                 "SELECT key, value FROM metadata WHERE key IN (?, ?, ?)",
                 (BUILD_STATE_KEY, "git_head_sha", "last_updated"),
             ).fetchall())
-            nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
-            files = conn.execute(
-                "SELECT COUNT(*) FROM nodes WHERE kind = 'File'"
-            ).fetchone()[0]
+            stored = graph_totals.read(conn)
+            if stored is not None:
+                nodes, files = stored["nodes"], stored["files"]
+            else:
+                nodes = conn.execute("SELECT COUNT(*) FROM nodes").fetchone()[0]
+                files = conn.execute(
+                    "SELECT COUNT(*) FROM nodes WHERE kind = 'File'"
+                ).fetchone()[0]
         finally:
             conn.close()
     except sqlite3.Error as exc:

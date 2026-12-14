@@ -235,11 +235,13 @@ code-review-graph build              # once: new file types and fixes reach only
   <img src="diagrams/diagram9_language_coverage.png" alt="按类别划分的语言覆盖：Web、后端、系统、移动端、脚本、Shell、领域专用、配置和其他，外加 Jupyter 和 Databricks 笔记本" width="90%" />
 </p>
 
-解析器提取函数、类、导入、调用点、继承和测试：有语法的地方用 Tree-sitter，其他地方用有针对性的回退解析。支持范围：Python、JavaScript/TypeScript/TSX（包括 `.mjs`、`.cjs`、`.mts` 和 `.cts`）、Go、Rust、Java、C/C++、C#、VB.NET、Ruby、Kotlin（`.kt`、`.kts`）、Swift、PHP、Scala、Solidity、Dart、R、Perl、Lua/Luau、Objective-C、shell 脚本、Elixir、Zig、PowerShell、Julia、ReScript、GDScript、Nix、Verilog/SystemVerilog、SQL/PL/SQL（Oracle）和 dbt 模型、Terraform/OpenTofu（`.tf`，以及 `.hcl` 文件中的 Terraform 块；不含 Terraform 块的 `.hcl` 文件只保留文件节点）、Ansible YAML（playbook、role、task）、Spring Boot 应用配置（`application.properties`、`application.yml`、`application.yaml` 及其 `application-<profile>` 变体；只记录键名和值的类型，绝不记录值）、不含值的通用 YAML 结构（`locales/` 等文件夹中的翻译文件只生成文件节点）、XSLT 样式表（`.xsl`、`.xslt`）、不含值的 JSON 结构（`.json`；翻译、测试、文档、示例和数据文件只保留文件节点，锁文件会被跳过）、Vue/Svelte 单文件组件、HTML 页面（`.html`、`.htm`；内联脚本，以及带 id 的 `div`、`section` 和 `article` 块作为 `DocSection` 节点）、Astro 文件（用 TypeScript 语法解析）、Jupyter 和 Databricks 笔记本（`.ipynb`，以及 Databricks 导出的 `.py` 文件）、Perl XS 文件（`.xs`）、Robot Framework 文件（`.robot`、`.resource`），以及 Liquid 模板（`.liquid`）。其他 `.properties` 文件不被当作源代码。
+解析器提取函数、类、导入、调用点、继承和测试：有语法的地方用 Tree-sitter，其他地方用有针对性的回退解析。支持范围：Python、JavaScript/TypeScript/TSX（包括 `.mjs`、`.cjs`、`.mts` 和 `.cts`）、Go、Rust、Java、C/C++、C#、VB.NET、Ruby、Kotlin（`.kt`、`.kts`）、Swift、PHP、Scala、Solidity、Dart、R、Perl、Lua/Luau、Objective-C、shell 脚本、Elixir、Zig、PowerShell、Julia、ReScript、GDScript、Nix、Verilog/SystemVerilog、SQL/PL/SQL（Oracle）和 dbt 模型、Terraform/OpenTofu（`.tf`，以及 `.hcl` 文件中的 Terraform 块；不含 Terraform 块的 `.hcl` 文件只保留文件节点）、Ansible YAML（playbook、role、task）、Spring Boot 应用配置（`application.properties`、`application.yml`、`application.yaml` 及其 `application-<profile>` 变体；只记录键名和值的类型，绝不记录值）、不含值的通用 YAML 结构（`locales/` 等文件夹中的翻译文件只生成文件节点）、XSLT 样式表（`.xsl`、`.xslt`）、不含值的 JSON 结构（`.json`；翻译、测试、文档、示例和数据文件只保留文件节点，锁文件会被跳过）、Vue/Svelte 单文件组件、HTML 页面（`.html`、`.htm`；内联脚本，以及带 id 的 `div`、`section` 和 `article` 块作为 `DocSection` 节点）、Astro 文件（用 TypeScript 语法解析）、Jupyter 和 Databricks 笔记本（`.ipynb`，以及 Databricks 导出的 `.py` 文件）、Perl XS 文件（`.xs`）、Robot Framework 文件（`.robot`、`.resource`）、AWS Step Functions 状态机（`.asl.json`、`.asl`；只记录状态和转换，从不记录参数或值），Liquid 模板（`.liquid`），以及 Ember Handlebars 模板（`.hbs`）。其他 `.properties` 文件不被当作源代码。 Dockerfile（`Dockerfile`、`Dockerfile.*`、`*.Dockerfile`、`Containerfile`，只读阶段以及 `FROM` 和 `COPY --from` 的镜像）、GitHub Actions 工作流（只读 `uses:` 引用）和 Terragrunt `.hcl` 文件（只读 `source`、`include`、`dependency`）会被索引为指向 `external:` 目标的引用，从不存储其值。
 
 PHP 项目还会得到仓库范围内的 Composer PSR-4 解析、Blade 模板引用，以及在源码中出现明确的框架导入、模型继承和接收者证据时生成的 Laravel Route 与 Eloquent 边。`routes/*.php` 中的静态 Laravel 路由会生成 Endpoint 节点和指向控制器的 HANDLES 边，包括字面量的路由组前缀。
 
-Java 项目会得到 Spring 依赖注入的调用解析、请求端点与 WebFlux 路由、定时触发器、应用事件的发布者到监听者的边、Spring AOP 通知到目标的边，以及 Temporal 工作流与活动的边。每个解析器都在解析之后运行，并且需要被注入的字段、发布的事件或工作流 stub 在仓库中可见。
+Java 项目会得到 Spring 依赖注入的调用解析、请求端点与 WebFlux 路由、OpenFeign 客户端请求、定时触发器、应用事件的发布者到监听者的边、Spring AOP 通知到目标的边，以及 Temporal 工作流与活动的边。每个解析器都在解析之后运行，并且需要被注入的字段、发布的事件或工作流 stub 在仓库中可见。
+
+Ember.js 项目会得到基于约定的解析：各种写法的 `@service` 与 `service()` 注入（包括 `this.get('x')` 调用）会绑定到服务文件，`store.findRecord('post')` 与 `belongsTo('post')` 绑定到模型，`.hbs` 模板中的组件、辅助函数与修饰符调用绑定到对应文件，`<app>/...` 形式的导入绑定到其指向的文件，`router.js` 中的路由绑定到处理它的路由、控制器和模板。解析器在解析之后运行，只读取图，从不存储模板文本或字面值；详见 [docs/EMBER.md](docs/EMBER.md)。
 
 </details>
 
@@ -413,7 +415,9 @@ jobs:
 | **增量更新** | 只重新解析哈希发生变化的文件。在一个约 3,000 个文件的仓库上，修改两个文件沿钩子路径约需 2.5 秒（[实测](docs/REPRODUCING.md#incremental-update-latency)）。 |
 | **语言与笔记本支持** | 见上文[语言覆盖](#语言覆盖与笔记本)。 |
 | **框架感知的 PHP 解析** | 仓库范围内的 Composer PSR-4 导入、Blade 模板引用、有证据支撑的 Laravel Route 到控制器以及 Eloquent 关系边 |
-| **框架感知的 Java 解析** | Spring 依赖注入的调用解析、请求端点与 WebFlux 路由、定时触发器、应用事件的发布者到监听者的边、Spring AOP 通知边、Temporal 工作流与活动的边，以及只索引键名不索引值的 Spring Boot 配置键 |
+| **框架感知的 Java 解析** | Spring 依赖注入的调用解析、请求端点与 WebFlux 路由、OpenFeign 客户端请求、定时触发器、应用事件的发布者到监听者的边、Spring AOP 通知边、Temporal 工作流与活动的边，以及只索引键名不索引值的 Spring Boot 配置键 |
+| **框架感知的 Ember 解析** | 按 Ember 命名约定绑定服务与控制器注入、Ember Data 模型名、模板到组件的引用、`<app>/...` 模块导入和 `router.js` 路由，不存储模板文本或值 |
+| **基础设施引用** | GitHub Actions 的 `uses:`、Dockerfile 的 `FROM` 与 `COPY --from`，以及 Terragrunt 的 `source`、`include` 和 `dependency` 会成为指向 `external:` 目标的边，因此可以查询哪些文件使用了某个共享工作流、基础镜像或模块；这些文件中的其他值一律不存储，URL 中的凭据以及 ref 以外的查询参数也会被丢弃 |
 | **影响半径分析** | 一次改动可能影响哪些函数、类和文件 |
 | **自动更新钩子** | 编辑器钩子、git 钩子（每次提交前，以及 checkout、merge 和 rebase 之后）和 watch 模式在你工作时更新图谱 |
 | **语义搜索** | 可选的向量嵌入，通过 sentence-transformers、Google Gemini、MiniMax、Voyage AI，或任何 OpenAI 兼容端点 |
@@ -592,7 +596,7 @@ alias = "project-b"
 </details>
 
 <details>
-<summary><strong>30 个 MCP 工具</strong></summary>
+<summary><strong>32 个 MCP 工具</strong></summary>
 <br>
 
 图谱构建完成后，助手会使用这些工具。只读的 25 个工具带有 `readOnlyHint: true`，客户端可以不经询问直接运行；会写入的五个（`build_or_update_graph_tool`、`run_postprocess_tool`、`embed_graph_tool`、`apply_refactor_tool`、`generate_wiki_tool`）则没有。
@@ -629,6 +633,9 @@ alias = "project-b"
 | `get_wiki_page_tool` | 单个 Wiki 页面 |
 | `list_repos_tool` | 已注册的仓库 |
 | `cross_repo_search_tool` | 搜索已注册的仓库；`repos` 可把搜索限定到一个子集 |
+| `cross_repo_requests_tool` | 把 Spring Feign 调用关联到其他已注册仓库中对应的端点；Feign 服务名通过可选的别名文件或仓库自身声明的名称（Spring 应用名、ECS 服务、ECR 仓库；见 [docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md)）找到仓库；`origin="awssdk"` 关联 AWS SDK 调用，包括按配置档从 Spring 配置中读取的名称（只存储资源名称；见 [docs/INFRASTRUCTURE_REFERENCES.md](docs/INFRASTRUCTURE_REFERENCES.md#aws-names-held-in-spring-configuration)） |
+| `pr_blast_radius_tool` | 从 Git 读取拉取请求的变更文件（包括新增文件），并通过基线图求出其影响范围 |
+| `transitions_of_tool` | 一次调用返回某个 Step Functions 状态机的全部转换（源状态、目标状态、类型、Choice 条件和行号） |
 
 **MCP 提示模板**（5 个工作流模板）：
 `review_changes`、`architecture_map`、`debug_issue`、`onboard_developer`、`pre_merge_check`
@@ -668,6 +675,7 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 |----------|-------------|---------|
 | `CRG_GIT_TIMEOUT` | Git 操作的超时秒数（build / update / watch） | `30` |
 | `CRG_DISCOVERY_TIMEOUT` | 审查工具或命令未显式给出文件清单时，用于识别变更的每个 Git 命令的超时秒数。超时会返回错误，而不会报告“没有变更” | `5`（显式设置 `CRG_GIT_TIMEOUT` 时取该值） |
+| `CRG_DEFAULT_IGNORE` | 应用于每个仓库的额外忽略模式，与仓库自己的 `.code-review-graphignore` 叠加（语法相同，用逗号或换行分隔），例如 `src/generated/**,.claude/**`。仓库的 `.code-review-graphignore` 中的 `!path` 行可保留这些模式排除的路径。模式超过 200 个、单个超过 256 个字符、含控制字符或以 `!` 开头都会报错 | - |
 | `CRG_DATA_DIR` | 存放图谱数据库和生成产物的目录。`install` 对其所写文件的记录仍放在仓库的 `.code-review-graph/` 中 | - |
 | `CRG_HOME` | 存放每个用户状态的文件夹：多仓库注册表（`registry.json`）、守护进程的 `watch.toml`、它的 pid 和状态文件，以及 `logs/` | `~/.code-review-graph` |
 | `CRG_HOOK_WORKTREES` | 设为 `1` 时允许生成的 git 钩子在链接的 git worktree 中运行 | - |
@@ -684,6 +692,10 @@ pip install "code-review-graph[all]"                 # All optional dependencies
 | `CRG_MAX_TRANSITIVE_FRONTIER` | `tests_for` 和 `detect-changes` 查找测试时每一跳最多跟随的被调用者数。按名称取前面的，因此同一张图谱总是给出同一个答案 | `50` |
 | `CRG_CALLER_TEST_ROUTE_DEPTH` | 为没有测试的变更符号向上回溯 `CALLS` 寻找已测试调用者的跳数。仅作为提示报告，不计为覆盖率 | `2` |
 | `CRG_CALLER_TEST_ROUTE_MAX_CALLERS` | 寻找该已测试调用者时检查的调用者数量上限 | `500` |
+| `CRG_SERVICE_ALIASES_FILE` | JSON 或 YAML 文件的路径，把 Feign 服务名映射到已注册的仓库（`{"alias": "repo", "prefix:billing-api-": "billing-api"}`）；见 [docs/SERVICE_ALIASES.md](docs/SERVICE_ALIASES.md) | 未设置 |
+| `CRG_CROSS_REPO_BUDGET_SECONDS` | 单次 `cross_repo_search_tool` 或 `cross_repo_requests_tool` 调用在停止启动新仓库并将其余仓库列入 `skipped_repos` 之前可运行的秒数。`0` 表示不限制 | `300` |
+| `CRG_CROSS_REPO_WORKERS` | 单次 `cross_repo_search_tool` 调用同时搜索的仓库数。`1` 表示逐个搜索。大于 32 的值按 32 处理 | `4` |
+| `CRG_CROSS_REPO_WARMUP` | `1` 在多仓库服务器上启动后台线程，对 `CRG_CROSS_REPO_WARMUP_ORIGINS`（逗号分隔列表）中的每个来源发起不带范围的 `cross_repo_requests_tool` 调用，在启动后以及各仓库的图发生变化后再次执行，使第一次客户端调用直接命中缓存。共享线程池上一次处理一个来源；超过 `CRG_CROSS_REPO_WARMUP_MAX_SECONDS`（1800）后不再启动新的来源；每隔 `CRG_CROSS_REPO_WARMUP_INTERVAL_SECONDS`（60）轮询一次 | 关闭；来源为 `awssdk,feign,js` |
 | `CRG_TOOL_TIMEOUT` | 只读 MCP 工具的超时秒数（`0` 表示禁用）。不限制写入类工具：build、postprocess、embed、wiki 和 apply-refactor | `0` |
 | `CRG_CHURN_WINDOW_DAYS` | `detect-changes --churn` 统计提交数的时间窗口 | `90` |
 | `CRG_CONTEXT_HISTORY` | 设为 `1` 时，把每次 `context_savings` 估算记入本地日志 `.code-review-graph/context-history.jsonl`；用 `code-review-graph context-history` 查看。记录 token 数、工具名、时间戳、详细级别以及文件数和深度，从不记录文件名、路径或源代码，也从不外发 | - |
@@ -740,7 +752,7 @@ code-review-graph embed --provider voyage --model voyage-code-3
 
 #### 工具过滤
 
-CRG 默认暴露 30 个 MCP 工具。要把服务器限制到一个子集，使用 `--tools` 或 `CRG_TOOLS` 环境变量：
+CRG 默认暴露 32 个 MCP 工具。要把服务器限制到一个子集，使用 `--tools` 或 `CRG_TOOLS` 环境变量：
 
 ```bash
 # CLI flag
