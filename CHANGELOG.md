@@ -85,6 +85,9 @@
   watches: the resource a dimension of a known AWS metric namespace names (`reference:
   dimensions`, `dimension`) and the SNS topics of its `alarm_actions`, `ok_actions` and
   `insufficient_data_actions`.
+- Terraform `aws_batch_job_queue` and `aws_batch_compute_environment` are declared by `name`
+  (the job queue on the `batch` node SDK calls already use), with `data` lookups by name, the
+  compute environments a queue lists, and their ARNs in policy documents.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

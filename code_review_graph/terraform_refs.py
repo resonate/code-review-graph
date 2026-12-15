@@ -76,6 +76,8 @@ LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
 HOSTED_ZONE: Target = ("route53", "hosted-zone")
+JOB_QUEUE: Target = ("batch", "job-queue")
+COMPUTE_ENVIRONMENT: Target = ("batch", "compute-environment")
 LOG_GROUP: Target = ("logs", "log-group")
 SNS_TOPIC: Target = ("sns", "topic")
 NAMESPACE: Target = ("servicediscovery", "namespace")
@@ -99,6 +101,8 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_service_discovery_dns_namespace": (NAMESPACE, ("name",)),
     "aws_service_discovery_http_namespace": (NAMESPACE, ("name",)),
     "aws_cloudwatch_log_group": (LOG_GROUP, ("name",)),
+    "aws_batch_job_queue": (JOB_QUEUE, ("name",)),
+    "aws_batch_compute_environment": (COMPUTE_ENVIRONMENT, ("name", "compute_environment_name")),
 }
 
 
@@ -160,6 +164,11 @@ RULES: dict[tuple[str, str], Rule] = {
     ("*", "alarm_actions"): Rule(SNS_TOPIC),
     ("*", "ok_actions"): Rule(SNS_TOPIC),
     ("*", "insufficient_data_actions"): Rule(SNS_TOPIC),
+    # The compute environments a Batch job queue runs on, and what submits to a queue.
+    ("aws_batch_job_queue", "compute_environments"): Rule(COMPUTE_ENVIRONMENT),
+    ("aws_batch_job_queue", "compute_environment"): Rule(COMPUTE_ENVIRONMENT),
+    ("*", "job_queue"): Rule(JOB_QUEUE, plain=True),
+    ("*", "job_queue_arn"): Rule(JOB_QUEUE),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -177,6 +186,8 @@ ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
     ),
     TARGET_GROUP: ("elasticloadbalancing", re.compile(r"^targetgroup/([^/]+)/[0-9a-f]{16}$")),
     LOG_GROUP: ("logs", re.compile(r"^log-group:([^:*]+)(?::\*)?$")),
+    JOB_QUEUE: ("batch", re.compile(r"^job-queue/([^/*]+)$")),
+    COMPUTE_ENVIRONMENT: ("batch", re.compile(r"^compute-environment/([^/*]+)$")),
 }
 LISTENER_TYPES = frozenset({"aws_lb_listener", "aws_alb_listener"})
 LISTENER_RULE_TYPES = frozenset({"aws_lb_listener_rule", "aws_alb_listener_rule"})
@@ -239,6 +250,7 @@ MARKERS = (
     b"aws_route53_",
     b"aws_service_discovery_",
     b"aws_cloudwatch_log_group", b"aws_cloudwatch_metric_alarm", b"log_group_name",
+    b"aws_batch_",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50

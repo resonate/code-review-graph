@@ -81,6 +81,8 @@ NAMED_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_cloudwatch_log_group": ("logs", "log-group", "name"),
     "aws_cloudwatch_metric_alarm": ("cloudwatch", "alarm", "alarm_name"),
     "aws_cloudwatch_composite_alarm": ("cloudwatch", "alarm", "alarm_name"),
+    "aws_batch_job_queue": ("batch", "job-queue", "name"),
+    "aws_batch_compute_environment": ("batch", "compute-environment", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {

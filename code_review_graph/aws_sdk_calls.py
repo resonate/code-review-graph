@@ -411,6 +411,7 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
     "hosted-zone": re.compile(r"^[A-Za-z0-9_.\-]{1,255}$"),
     "namespace": re.compile(r"^[A-Za-z0-9_.\-]{1,253}$"),
     "discovery-service": re.compile(r"^[A-Za-z0-9_.\-]{1,510}$"),
+    "compute-environment": re.compile(r"^[A-Za-z0-9_\-]{1,128}$"),
     "policy": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
 }
 #: ARN resource prefix per kind for services ``reduce_arn`` does not know.

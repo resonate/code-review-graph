@@ -564,3 +564,70 @@ def test_an_alarm_names_what_its_dimensions_watch_and_the_topics_it_notifies() -
     # A dimension of a namespace that is not AWS's, an alias qualifier and an action that is
     # not a topic name nothing.
     no_values(edges, "example-not-a-queue", "example-worker:live", "automate", "111122223333")
+
+
+# -- Batch ------------------------------------------------------------------------------------
+
+BATCH = '''
+resource "aws_batch_compute_environment" "spot" {
+  name = "example-spot"
+  type = "MANAGED"
+}
+data "aws_batch_compute_environment" "shared" {
+  name = "example-shared-ce"
+}
+data "aws_batch_job_queue" "shared" {
+  name = "example-shared-queue"
+}
+resource "aws_batch_job_queue" "jobs" {
+  name     = "example-jobs"
+  state    = "ENABLED"
+  priority = 1
+  compute_environment_order {
+    order               = 1
+    compute_environment = aws_batch_compute_environment.spot.arn
+  }
+  compute_environment_order {
+    order               = 2
+    compute_environment = data.aws_batch_compute_environment.shared.arn
+  }
+}
+resource "aws_batch_job_queue" "legacy" {
+  name                 = "example-legacy"
+  compute_environments = ["arn:aws:batch:us-east-1:111122223333:compute-environment/example-od"]
+}
+resource "aws_cloudwatch_event_target" "nightly" {
+  rule     = "example-nightly"
+  arn      = data.aws_batch_job_queue.shared.arn
+  role_arn = "arn:aws:iam::111122223333:role/example-events"
+  batch_target {
+    job_definition = "example-job"
+    job_name       = "example-nightly"
+  }
+}
+data "aws_iam_policy_document" "submit" {
+  statement {
+    actions   = ["batch:SubmitJob"]
+    resources = ["arn:aws:batch:us-east-1:111122223333:job-queue/example-jobs"]
+  }
+}
+'''
+
+
+def test_batch_job_queues_and_compute_environments_join_by_name() -> None:
+    edges = [e for e in edges_of(BATCH) if e.extra["service"] == "batch"]
+    queue = "aws_batch_job_queue"
+    assert refs(edges) == {
+        ("batch", "example-spot", "declare", "", ""),
+        ("batch", "example-jobs", "declare", "", ""),
+        ("batch", "example-legacy", "declare", "", ""),
+        ("batch", "example-shared-ce", "lookup", "data_lookup", ""),
+        ("batch", "example-shared-queue", "lookup", "data_lookup", ""),
+        ("batch", "example-spot", "reference", "compute_environment", queue),
+        ("batch", "example-shared-ce", "reference", "compute_environment", queue),
+        ("batch", "example-od", "reference", "compute_environments", queue),
+        ("batch", "example-jobs", "arn_reference", "policy_document",
+         "data.aws_iam_policy_document"),
+    }
+    kinds = {e.target.rsplit(":", 1)[-1]: e.extra["target_kind"] for e in edges}
+    assert kinds["example-spot"] == "compute-environment" and kinds["example-jobs"] == "job-queue"
