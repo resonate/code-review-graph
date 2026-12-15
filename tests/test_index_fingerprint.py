@@ -33,6 +33,7 @@ QUERY_ONLY = {
     "terraform_links",
     "workflow_links",
     "service_aliases", "infra_join", "amqp_join", "amqp_exchanges", "js_route_leads",
+    "terraform_name_links",
     "repo_cache", "server_route_index", "flow_twins", "query_cache", "xrepo_fast",
     "provenance_cache", "vector_read",
     "xrepo_budget", "cross_repo_warmup", "trigger_links", "external_hosts",

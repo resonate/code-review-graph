@@ -2191,6 +2191,8 @@ def _infra_links(
         # it out (the first page has it) instead of rebuilding it for every page.
         result["infrastructure_note"] = _INFRASTRUCTURE_FIRST_PAGE_ONLY
     timings["infrastructure"] = _now() - phase
+    if origin == "terraform" and page.offset == 0:
+        _attach_name_links(result, all_repos, described)
     if result["truncated"] and reasons:
         result["truncated_reason"] = "; ".join(reasons)
     elapsed = _now() - started
@@ -2240,6 +2242,28 @@ def _infrastructure_key(
         _file_signature(Path(service_file) if service_file else None),
         _file_signature(repo_aliases_path()), ij.MAX_REPOS,
     )
+
+
+def _attach_name_links(
+    result: dict[str, Any], all_repos: list[dict[str, Any]], selected: list[dict[str, Any]],
+) -> None:
+    """Add ``terraform_name_links`` (see that module) to a ``terraform`` reply.
+
+    The resources the selected repos declare or name that another Terraform unit, in any
+    registered repo, names too. Absent when there is none.
+    """
+    from .. import terraform_name_links as tnl
+
+    by_id = {id(e): i for i, e in enumerate(all_repos)}
+    try:
+        block = tnl.registry_links(all_repos, [by_id[id(e)] for e in selected])
+    except Exception as exc:  # noqa: BLE001 - an extra; the rows are still useful
+        logger.warning("Terraform name links could not be read: %s", exc)
+        return
+    if block is None or not block["names"]:
+        return
+    result["terraform_name_links"] = block
+    result["summary"] += "; " + tnl.summary_line(block)
 
 
 def _attach_infrastructure(

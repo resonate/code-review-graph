@@ -27,6 +27,86 @@
 
 ### Added
 
+- Terraform units that name the same resource are joined by that name, across units and repos,
+  starting with IAM policies. An `aws_iam_policy` with a written (or statically evaluated) name
+  is a `declare` edge (service `iam`, kind `policy`), and each place another file names a policy
+  is an edge to the same `external:aws-iam:<name>` (`terraform_refs.py`): a
+  `data "aws_iam_policy"` block by `name` or `arn` (`lookup`), `policy_arn` of
+  `aws_iam_role_policy_attachment` (and the user and group variants) and of
+  `aws_iam_policy_attachment`, `managed_policy_arns` of `aws_iam_role` (`attach`, with the
+  attribute as `reference` and the resource type as `consumer_type`), and any other
+  `arn:aws:iam::<account>:policy/<name>` string (`arn_reference`). The account id is ignored, a
+  path before the name is dropped, an AWS managed policy (account `aws`) gets no edge, a
+  reference such as `aws_iam_policy.<label>.arn` is named from the block in the same directory,
+  and a name that cannot be reduced gives no edge. Attachments that detach what they do not
+  list (`aws_iam_policy_attachment`, `managed_policy_arns`, `*_policy_attachments_exclusive`)
+  carry `exclusive: true`. `pr_blast_radius_tool` adds `terraform_name_links` for the `.tf`
+  files a pull request changes (per name they touch, the other units that declare or reference
+  it, in this repo and the other registered repos, with `repo`, `file`, `reference`,
+  `matched_via` and `exclusive`), and `cross_repo_requests_tool origin=terraform` adds the same
+  block for the names the selected repos share with another unit. Parse-time change: the index
+  fingerprint moves, so repos need one reindex.
+- Terraform IAM roles join the same way (`external:aws-sts:<name>`): a `data "aws_iam_role"`
+  lookup by `name`, and `task_role_arn`, `execution_role_arn`, `role_arn` and `role` on any
+  `aws_` resource, with the resource type that runs as the role as `consumer_type`. A policy
+  document (`data "aws_iam_policy_document"`, or the body of an IAM policy, role or inline
+  policy) is read for the ARNs and block `.arn` references its `resources` and `principals`
+  name (`reference: policy_document`, `statement_field`); a wildcard, a service principal and a
+  service-linked role give no edge.
+- Terraform load balancers and target groups join by name: `data "aws_lb"`, `aws_alb` and
+  `aws_lb_target_group` lookups by `name` or `arn` (a lookup by tag names nothing), and
+  `load_balancer_arn` / `target_group_arn` on any resource. A listener (`aws_lb_listener`,
+  `aws_alb_listener`, resource or `data`) is an edge on its load balancer with its `port` and
+  `protocol`; a listener rule is an edge on the target group it forwards to, with its
+  `host_header` and `path_pattern` values as `route_hosts` and `route_paths`; a target group
+  attachment keeps the block it targets (`target_ref`), never an instance id or an address.
+- Terraform security groups join by name (`external:aws-ec2:<name>`): `aws_security_group` is
+  declared by `name`, `data "aws_security_group"` is a lookup by `name`, and
+  `vpc_security_group_ids`, `security_groups`, `security_group_ids`, `security_group_id` and
+  `referenced_security_group_id` on any resource (an ingress rule keeps its ports and protocol)
+  are references through the block they point at. An `sg-` id and a lookup by tag or filter
+  give no edge.
+- A `kafka_topic` (Kafka Terraform provider) with a written `name` is a `declare` edge to
+  `kafka:<name>`, the node the Kafka listener and producer edges of application code already
+  use, and `terraform_name_links` lists the code that consumes or produces the topic next to
+  the unit that declares it.
+- Terraform `aws_route53_record` (record name) and `aws_route53_zone` (zone name) are declared
+  by `name` (service `route53`, kinds `record` and `hosted-zone`); `data "aws_route53_zone"` by
+  `name` is a lookup, and a `zone_id` that points at a zone block is a reference to the zone. A
+  zone id and a record's values are never read.
+- Terraform Cloud Map names: a service discovery namespace is declared by `name`,
+  `data "aws_service_discovery_dns_namespace"` is a lookup by `name`, and an
+  `aws_service_discovery_service` is declared as `<service>.<namespace>` (kind
+  `discovery-service`) when its `namespace_id` points at a namespace named in the same file;
+  with no namespace name it gets no edge of its own.
+- Terraform `aws_cloudwatch_log_group` is declared by `name` (the `logs` node SDK calls already
+  use), with `data` lookups by `name`, `log_group_name` references and log group ARNs in policy
+  documents. `aws_cloudwatch_metric_alarm` is declared by `alarm_name` and names what it
+  watches: the resource a dimension of a known AWS metric namespace names (`reference:
+  dimensions`, `dimension`) and the SNS topics of its `alarm_actions`, `ok_actions` and
+  `insufficient_data_actions`.
+- Terraform `aws_batch_job_queue` and `aws_batch_compute_environment` are declared by `name`
+  (the job queue on the `batch` node SDK calls already use), with `data` lookups by name, the
+  compute environments a queue lists, and their ARNs in policy documents.
+- Terraform REST APIs: `aws_api_gateway_rest_api` is declared by `name` (so the `api_gateway`
+  trigger rows of `origin=trigger` name the API), `data "aws_api_gateway_rest_api"` is a lookup,
+  and each `aws_api_gateway_resource`, `_method`, `_method_response`, `_integration`,
+  `_deployment` and `_stage` is an edge on its API through `rest_api_id`, with the `route_path`
+  built from the `path_part` chain written in the file, the `http_method`, the `status_code`
+  and the `stage` name. An API given by id gets no edge.
+- Terraform `aws_iam_instance_profile`, `aws_iam_group` and `aws_iam_user` are declared by
+  `name` (service `iam`), with `data` lookups by name, `iam_instance_profile` references,
+  group and user policy attachments, their ARNs in policy documents, and memberships:
+  `aws_iam_user_group_membership` (`attach`) and `aws_iam_group_membership`, which owns the
+  whole member list of its group and so carries `exclusive: true`.
+- Terraform KMS keys join by alias: `aws_kms_alias` is declared as `alias/<name>` (service
+  `kms`), and `data "aws_kms_alias"`, `data "aws_kms_key"` with an alias `key_id`,
+  `kms_key_id` / `kms_master_key_id` / `kms_key_arn` attributes and `alias/<name>` strings in a
+  policy document are references to it. `aws_kms_key` has no name and is not declared; a key
+  id or key ARN gives no edge.
+- Terraform `aws_wafv2_web_acl`, `aws_wafv2_ip_set`, `aws_athena_workgroup` and
+  `aws_emr_security_configuration` are declared by `name`. `aws_acm_certificate`,
+  `aws_vpc_endpoint` and `aws_kms_key` have no name of their own and are not declared.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

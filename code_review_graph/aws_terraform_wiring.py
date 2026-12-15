@@ -5,7 +5,9 @@ rest of the wiring from the ``resource`` blocks of a ``.tf`` file, with the same
 are written out, never a value, no expression is run):
 
 * **Declarations** of a queue, topic, Lambda function, DynamoDB table, EventBridge rule or
-  EventBridge Scheduler schedule: an edge of operation ``declare``. A rule or schedule keeps its
+  EventBridge Scheduler schedule (and the names of ``IDENTITY_TYPES``: an SSM parameter, an IAM
+  role, a customer managed IAM policy): an edge of operation ``declare``. A rule or schedule
+  keeps its
   schedule expression (``cron(...)`` or ``rate(...)``), a rule its event pattern's ``source``
   values, and a queue the name of its dead-letter queue.
 * **Triggers**: a Lambda event source mapping (queue, stream or table to function), an SNS
@@ -57,12 +59,42 @@ DATA_STORES: dict[str, tuple[str, str, str]] = {
     "aws_elasticsearch_domain": ("es", "search-domain", "domain_name"),
 }
 #: Terraform type -> ``(service, target kind, name attribute)`` of a name application code looks up
-#: by string: an SSM parameter (``get_parameter``) and an IAM role (``sts.assume_role`` names it by
-#: ARN). Declared like the resources above, but not in ``DECLARED`` or ``REF_TYPES``: no trigger
-#: or notification wiring points at them.
+#: by string: an SSM parameter (``get_parameter``), an IAM role (``sts.assume_role`` names it by
+#: ARN) and a customer managed IAM policy (another unit looks it up or attaches it by name or
+#: ARN, see ``terraform_refs``). Declared like the resources above, but not in ``DECLARED`` or
+#: ``REF_TYPES``: no trigger or notification wiring points at them.
 IDENTITY_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_ssm_parameter": ("ssm", "parameter", "name"),
     "aws_iam_role": ("sts", "role", "name"),
+    "aws_iam_policy": ("iam", "policy", "name"),
+}
+#: Terraform type -> ``(service, target kind, name attribute)`` of a name other Terraform units
+#: look up or refer to (``terraform_refs``): a security group a service is placed in, a hosted
+#: zone a record is created in ... Declared like the resources above, with no wiring of their own.
+NAMED_TYPES: dict[str, tuple[str, str, str]] = {
+    "aws_security_group": ("ec2", "security-group", "name"),
+    "aws_route53_record": ("route53", "record", "name"),
+    "aws_route53_zone": ("route53", "hosted-zone", "name"),
+    "aws_service_discovery_private_dns_namespace": ("servicediscovery", "namespace", "name"),
+    "aws_service_discovery_public_dns_namespace": ("servicediscovery", "namespace", "name"),
+    "aws_service_discovery_http_namespace": ("servicediscovery", "namespace", "name"),
+    "aws_cloudwatch_log_group": ("logs", "log-group", "name"),
+    "aws_cloudwatch_metric_alarm": ("cloudwatch", "alarm", "alarm_name"),
+    "aws_cloudwatch_composite_alarm": ("cloudwatch", "alarm", "alarm_name"),
+    "aws_batch_job_queue": ("batch", "job-queue", "name"),
+    "aws_batch_compute_environment": ("batch", "compute-environment", "name"),
+    "aws_api_gateway_rest_api": ("apigateway", "api", "name"),
+    "aws_iam_instance_profile": ("iam", "instance-profile", "name"),
+    "aws_iam_group": ("iam", "group", "name"),
+    "aws_iam_user": ("iam", "user", "name"),
+    "aws_kms_alias": ("kms", "alias", "name"),
+    # Declared by name only. ``aws_acm_certificate`` (a domain, which is not a name of the
+    # certificate), ``aws_vpc_endpoint`` (a service name many endpoints share) and
+    # ``aws_kms_key`` have no name of their own, so they are not here.
+    "aws_wafv2_web_acl": ("wafv2", "web-acl", "name"),
+    "aws_wafv2_ip_set": ("wafv2", "ip-set", "name"),
+    "aws_athena_workgroup": ("athena", "workgroup", "name"),
+    "aws_emr_security_configuration": ("emr", "security-configuration", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {
@@ -79,12 +111,17 @@ MARKERS = (
     b"aws_apigatewayv2", b"aws_db_instance", b"aws_rds_cluster", b"aws_db_proxy",
     b"aws_elasticache_", b"aws_lb", b"aws_alb", b"aws_elb", b"aws_opensearch_domain",
     b"aws_elasticsearch_domain", b'"aws_ssm_parameter"', b'"aws_iam_role"',
+    b'"aws_iam_policy"', *(f'"{rtype}"'.encode() for rtype in NAMED_TYPES),
 )
 _MAX_TARGETS = 20
 
-_ATTR_LINE = re.compile(r"^[ \t]*([A-Za-z_][\w\-]*)[ \t]*=[ \t]*(\S.*?)[ \t]*$")
+#: The value runs to the end of the line and the caller strips it; a lazy group followed by
+#: ``[ \t]*$`` backtracks quadratically on a long run of blanks.
+_ATTR_LINE = re.compile(r"^[ \t]*([A-Za-z_][\w\-]*)[ \t]*=[ \t]*(\S[^\n]*)")
 _STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
-_COMMENT = re.compile(r"[ \t]+(?:#|//).*$")
+#: The lookbehind makes only the start of a run of blanks a candidate, so a long run is
+#: scanned once, not once per position.
+_COMMENT = re.compile(r"(?<![ \t])[ \t]+(?:#|//).*$")
 _LITERAL = re.compile(r'"([^"\n$]*)"')
 _INTERP = re.compile(r'"\$\{(.+)\}"')
 _REF = re.compile(
@@ -208,7 +245,7 @@ def scan_wiring(
     found: dict[tuple[str, str], str] = {
         ("aws_s3_bucket", label): name for label, name in bucket_names.items()
     }
-    declarable = {**DECLARED, **DATA_STORES, **IDENTITY_TYPES}
+    declarable = {**DECLARED, **DATA_STORES, **IDENTITY_TYPES, **NAMED_TYPES}
     for _start, rtype, label, attrs, _body in parsed:
         if rtype in declarable:
             _service, kind, attr = declarable[rtype]

@@ -426,6 +426,10 @@ def pr_blast_radius_func(
         t_part = time.perf_counter()
         if not cursor:
             _attach_unit_dependents(store, root, loaded["changes"], result)
+            _attach_name_links(
+                store, root, loaded["changes"], loaded["found"]["files"], result,
+                include_external,
+            )
         stage_ms["build_units"] = int((time.perf_counter() - t_part) * 1000)
         stage_ms["build_reply"] = int((time.perf_counter() - t_build) * 1000)
         stage_ms["build_reply_cpu"] = int((time.thread_time() - cpu_build) * 1000)
@@ -468,6 +472,40 @@ def _attach_unit_dependents(
     result.update(fields)
     if lines:
         result["summary"] += "\n" + lines
+
+
+def _attach_name_links(
+    store: Any, root: Path, changes: list[pbr.FileChange], reports: list[pbr.FileReport],
+    result: dict[str, Any], include_external: bool,
+) -> None:
+    """Add ``terraform_name_links``: the other units that name what a changed ``.tf`` file names.
+
+    A policy, role or other resource is looked up or attached by name or ARN, so the unit that
+    does it is no caller of the unit that declares it and the symbol walk reaches neither from
+    the other. The join is by exact name across this repo and, with *include_external*, the
+    other registered repos (see ``terraform_name_links``). Absent when no changed file names
+    a resource.
+    """
+    from .. import terraform_name_links as tnl
+    from ..registry import Registry
+
+    paths = list(dict.fromkeys(
+        path for change in changes for path in (change.path, change.old_path) if path
+    ))
+    if not any(path.endswith(".tf") for path in paths):
+        return
+    try:
+        block = tnl.changed_file_links(
+            store, root, paths, [row for report in reports for row in report.terraform_rows],
+            Registry().list_repos(), other_repos=include_external,
+        )
+    except Exception as exc:  # noqa: BLE001 - an extra; the report is still useful
+        logger.warning("Terraform name links could not be read: %s", exc)
+        return
+    if block is None or not block["names"]:
+        return
+    result["terraform_name_links"] = block
+    result["summary"] += "\n" + tnl.summary_line(block)
 
 
 def _not_indexed_counts(

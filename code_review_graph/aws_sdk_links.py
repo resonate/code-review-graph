@@ -57,16 +57,23 @@ from .aws_terraform_wiring import REF_TYPES, WIRING_OPS
 from .config_values import ConfigValues, module_root
 from .graph import GraphStore
 from .infra_references import reduce_arn
+from .terraform_refs import REF_OPS
 
 STATUSES = ("matched", "not_found", "ambiguous", "unresolved", "declared")
-_TERRAFORM_OPS = frozenset({"declare", "notification", "policy"}) | WIRING_OPS
+_TERRAFORM_OPS = frozenset({"declare", "notification", "policy"}) | WIRING_OPS | REF_OPS
 #: Extra fields a Terraform edge carries through to its row.
 _ROW_EXTRA = (
     "schedule", "event_sources", "wiring", "route", "protocol", "dead_letter_target",
     "arn_getter", "via", "target_source", "config_profile", "config_alternatives",
     "const_ref", "client_inferred", "constant", "client_factory", "parameter", "bound_via",
     "arg_form", "override_possible", "default_from", "target_alternatives", "env_key",
-    "env_forms", "variable", "hops", "via_parameter", "call_sites",
+    "env_forms", "variable", "hops", "via_parameter", "call_sites", "reference",
+    "consumer_type", "exclusive", "statement_field",
+    "route_path", "http_method", "status_code", "stage",
+    "dimension",
+    "namespace",
+    "from_port", "to_port", "ip_protocol",
+    "port", "load_balancer", "route_hosts", "route_paths", "target_ref",
 )
 #: What a client connection names besides the resource: never a user, password or query.
 _CONNECTION_FIELDS = (

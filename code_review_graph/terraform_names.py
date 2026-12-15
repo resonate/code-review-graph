@@ -10,8 +10,12 @@
   (``../../resources/sns``): the module's resource reads ``var.name``, the module block passes
   an argument that is evaluated here.
 * **S2** is the same rule for an SNS topic created through such a module (any resource type in
-  ``aws_terraform_wiring.DECLARED``, ``DATA_STORES``, ``IDENTITY_TYPES`` (an SSM parameter or an
-  IAM role) or ``aws_s3_bucket``).
+  ``aws_terraform_wiring.DECLARED``, ``DATA_STORES``, ``IDENTITY_TYPES`` (an SSM parameter, an
+  IAM role or an IAM policy), ``NAMED_TYPES`` (a security group ...) or ``aws_s3_bucket``).
+* **R1** the same two rules for a *reference* to a name (``terraform_refs``): the ``name`` or
+  ``arn`` of a ``data`` block that looks a resource up, and an attribute that names one (a
+  ``policy_arn``, the items of a ``managed_policy_arns`` list ...). Only the name has to be
+  known: the region and account id of an ARN may stay unknown.
 
 The expression is reduced by :class:`~code_review_graph.terragrunt_static.TerragruntEvaluator`
 in its Terraform mode (nothing is run; ``data.*``, ``each.*``, ``count.*``, module outputs and a
@@ -28,18 +32,21 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
-from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES
+from . import terraform_refs as _refs
+from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES, NAMED_TYPES
 from .terragrunt_static import (
     TerragruntEvaluator,
     attribute_expression,
     labelled_blocks,
+    list_items,
 )
 
 #: Terraform type -> ``(service, target kind, name attribute)`` of what this module can name.
 NAMEABLE: dict[str, tuple[str, str, str]] = {
-    **DECLARED, **DATA_STORES, **IDENTITY_TYPES, "aws_s3_bucket": ("s3", "bucket", "bucket"),
+    **DECLARED, **DATA_STORES, **IDENTITY_TYPES, **NAMED_TYPES,
+    "aws_s3_bucket": ("s3", "bucket", "bucket"),
 }
 
 MAX_UNITS = 5_000
@@ -70,6 +77,8 @@ def wants(source: bytes) -> bool:
     """Cheap test: the file calls a module or holds a nameable resource."""
     text = source.decode("utf-8", "replace")
     if _MODULE_START.search(text):
+        return True
+    if any(marker in source for marker in _refs.MARKERS):
         return True
     return any(f'"{rtype}"' in text for rtype in NAMEABLE)
 
@@ -226,6 +235,91 @@ def _sites(tree: Any) -> list[tuple[str, str, Any, int]]:
     return found
 
 
+class _RefSite(NamedTuple):
+    """One place that names a resource with an expression the text scan cannot read."""
+
+    operation: str
+    reference: str
+    exclusive: bool
+    rtype: str
+    label: str
+    target: tuple[str, str]
+    plain: bool
+    expr: Any
+    line: int
+
+
+def _ref_sites(tree: Any) -> list[_RefSite]:
+    """The lookups and attributes of ``terraform_refs`` whose value is not written out."""
+    found: list[_RefSite] = []
+
+    def keep(op: str, reference: str, exclusive: bool, rtype: str, label: str,
+             target: tuple[str, str], plain: bool, expr: Any) -> None:
+        text = expr.text.decode("utf-8", "replace").strip()
+        if _refs.block_reference(text) is not None:
+            return  # named from the block it points at, by the text scan or the join
+        if len(text) >= 2 and text[0] == text[-1] == '"' and '"' not in text[1:-1]:
+            if _refs.written_name(text[1:-1], target, plain)[1]:
+                return  # the text scan has already read it
+        found.append(_RefSite(
+            op, reference, exclusive, rtype, label, target, plain, expr,
+            expr.start_point[0] + 1,
+        ))
+
+    for labels, body in labelled_blocks(tree, "data"):
+        if len(labels) != 2 or labels[0] not in _refs.DATA_LOOKUPS:
+            continue
+        target, attrs = _refs.DATA_LOOKUPS[labels[0]]
+        for attr in attrs:
+            expr = attribute_expression(body, attr)
+            if expr is not None:
+                keep(_refs.LOOKUP, "data_lookup", False, f"data.{labels[0]}", labels[1], target,
+                     attr != "arn", expr)
+                break
+    for labels, body in labelled_blocks(tree, "resource"):
+        if len(labels) != 2:
+            continue
+        for attribute in body.children:
+            if attribute.type != "attribute":
+                continue
+            attr = _name(attribute)
+            rule = _refs.rule_for(labels[0], attr)
+            expr = next((c for c in attribute.children if c.type == "expression"), None)
+            if rule is None or expr is None:
+                continue
+            for item in list_items(expr) or [expr]:
+                keep(rule.operation, attr, rule.exclusive, labels[0], labels[1], rule.target,
+                     rule.plain, item)
+    return found
+
+
+def _ref_name(ev: TerragruntEvaluator, site: _RefSite, parse: Parse) -> Optional[str]:
+    """The name the site's expression reduces to under *ev*, or ``None`` (never a guess).
+
+    When the whole expression is unknown only because of the region or account id of a quoted
+    ARN, the part that holds the name is evaluated on its own.
+    """
+    value, _reason = ev.evaluate(site.expr)
+    if value is None:
+        text = site.expr.text.decode("utf-8", "replace").strip()
+        parts = text[1:-1].split(":", 5) if text[:1] == '"' == text[-1:] else []
+        if (
+            len(parts) != 6 or parts[0] != "arn" or "$" in parts[1] + parts[2]
+            or '"' in parts[5] or "\n" in parts[5]
+        ):
+            return None
+        tree = parse(b'x = "' + parts[5].encode("utf-8") + b'"\n')
+        body = next((c for c in tree.children if c.type == "body"), None) if tree else None
+        tail = attribute_expression(body, "x") if body is not None else None
+        rest = ev.evaluate(tail)[0] if tail is not None else None
+        if not rest or "$" in rest or "%" in rest:
+            return None
+        # A region or account that is an interpolation is replaced: it is never read.
+        middle = [part if "$" not in part else "unknown" for part in parts[3:5]]
+        value = ":".join([*parts[:3], *middle, rest])
+    return _refs.written_name(value, site.target, site.plain)[0]
+
+
 def _is_plain_literal(expr: Any) -> bool:
     return _PLAIN_QUOTED.fullmatch(expr.text.decode("utf-8", "replace").strip()) is not None
 
@@ -255,6 +349,7 @@ def scan(
     if not here:
         directory.files.append((entry, tree))
     direct = [s for s in _sites(tree) if not _is_plain_literal(s[2])]
+    direct_refs = _ref_sites(tree)
     modules: list[tuple[str, int, _Dir, dict[str, Any]]] = []
     for labels, body in labelled_blocks(tree, "module")[:MAX_MODULES_PER_FILE]:
         src = attribute_expression(body, "source")
@@ -265,7 +360,7 @@ def scan(
         if target is None or target == entry.parent:
             continue
         callee = _Dir(target, parse)
-        if not any(_sites(t) for _p, t in callee.files):
+        if not any(_sites(t) or _ref_sites(t) for _p, t in callee.files):
             continue
         args = {
             _name(a): e for a in body.children if a.type == "attribute"
@@ -273,14 +368,26 @@ def scan(
             if e is not None and _name(a) not in ("source", "providers", "count", "for_each")
         }
         modules.append((labels[0], body.start_point[0] + 1, callee, args))
-    if not direct and not modules:
+    if not direct and not direct_refs and not modules:
         return
     found: dict[tuple[str, str, str, int], set[str]] = {}
+    #: ``(site without its expression, module, line)`` -> names.
+    refs: dict[tuple[Any, ...], set[str]] = {}
+
+    def keep_ref(ev_: TerragruntEvaluator, site: _RefSite, mlabel: str, line: int) -> None:
+        name = _ref_name(ev_, site, parse)
+        if name and "\x00" not in name and name_ok(site.target[1], name):
+            key = (line, mlabel, site.rtype, site.label, site.reference, site.operation,
+                   site.exclusive, site.target)
+            refs.setdefault(key, set()).add(name)
+
     for lookup in _contexts(directory, root, parse):
         ev = _make_evaluator(root, entry, tree, parse, lookup)
         for rtype, label, expr, line in direct:
             value, _reason = ev.evaluate(expr)
             _keep(found, (rtype, label, "", line), value, name_ok)
+        for site in direct_refs:
+            keep_ref(ev, site, "", site.line)
         for mlabel, mline, callee, args in modules:
             callee_default = _default_lookup(callee, root, parse)
 
@@ -295,6 +402,8 @@ def scan(
                 for rtype, label, expr, _cline in _sites(ctree):
                     value, _reason = cev.evaluate(expr)
                     _keep(found, (rtype, label, mlabel, mline), value, name_ok)
+                for site in _ref_sites(ctree):
+                    keep_ref(cev, site, mlabel, mline)
     for (rtype, label, mlabel, line), names in sorted(
         found.items(), key=lambda kv: (kv[0][3], kv[0][2], kv[0][0], kv[0][1]),
     ):
@@ -310,6 +419,30 @@ def scan(
             source_scope = out.scopes.resource(rtype, label) if not mlabel else None
             out.add(service, "declare", val(name), line, "terraform", kind=kind,
                     access="declare", source=source_scope, extra=dict(extra))
+    for key in sorted(refs, key=lambda k: (k[0], *map(str, k[1:]))):
+        line, mlabel, rtype, label, reference, op, exclusive, target = key
+        names = refs[key]
+        info: dict[str, Any] = {"reference": reference, "name_evaluated": True}
+        if exclusive:
+            info["exclusive"] = True
+        if op == _refs.LOOKUP:
+            info["terraform_type"] = rtype
+        else:
+            info["consumer_type"] = rtype
+        if mlabel:
+            info["terraform_module"] = mlabel
+        elif op == _refs.LOOKUP and len(names) == 1:
+            info["terraform_label"] = label
+        for name in sorted(names):
+            if len(out.edges) >= max_edges:
+                return
+            ref_scope = (
+                out.scopes.resource(rtype, label)
+                if not mlabel and op != _refs.LOOKUP else None
+            )
+            access = {_refs.ATTACH: "attach", _refs.LOOKUP: "read"}.get(op, "reference")
+            out.add(target[0], op, val(name), line, "terraform", kind=target[1],
+                    access=access, source=ref_scope, extra=dict(info))
 
 
 def _name(attribute: Any) -> str:
