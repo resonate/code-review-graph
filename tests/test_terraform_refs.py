@@ -186,3 +186,115 @@ resource "aws_ecs_task_definition" "app" {
         ("sts", "example-task", "reference", "task_role_arn", "aws_ecs_task_definition"),
     }
     assert all(e.extra["name_evaluated"] for e in edges)
+
+
+# -- Load balancers, listeners and target groups ----------------------------------------------
+
+BALANCERS = '''
+data "aws_lb" "shared" {
+  name = "example-shared-alb"
+}
+data "aws_lb_target_group" "blue" {
+  name = "example-blue"
+}
+data "aws_lb" "tagged" {
+  tags = { team = "example" }
+}
+resource "aws_lb" "own" {
+  name = "example-own-alb"
+}
+resource "aws_lb_target_group" "app" {
+  name = "example-app-tg"
+  port = 8080
+}
+resource "aws_lb_listener" "https" {
+  load_balancer_arn = data.aws_lb.shared.arn
+  port              = 443
+  protocol          = "HTTPS"
+  certificate_arn   = "arn:aws:acm:us-east-1:111122223333:certificate/00000000-0000-0000"
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.app.arn
+  }
+}
+data "aws_lb_listener" "shared443" {
+  load_balancer_arn = data.aws_lb.shared.arn
+  port              = 443
+}
+resource "aws_lb_listener_rule" "api" {
+  listener_arn = aws_lb_listener.https.arn
+  priority     = 10
+  action {
+    type             = "forward"
+    target_group_arn = data.aws_lb_target_group.blue.arn
+  }
+  condition {
+    host_header {
+      values = ["api.example.com"]
+    }
+  }
+  condition {
+    path_pattern {
+      values = ["/v1/*", "/health"]
+    }
+  }
+}
+resource "aws_lb_target_group_attachment" "fn" {
+  target_group_arn = aws_lb_target_group.app.arn
+  target_id        = aws_lambda_function.worker.arn
+}
+resource "aws_ecs_service" "svc" {
+  name = "example-svc"
+  load_balancer {
+    target_group_arn = "GREEN_ARN"
+    container_name   = "app"
+    container_port   = 8080
+  }
+}
+'''.replace(
+    "GREEN_ARN",
+    "arn:aws:elasticloadbalancing:us-east-1:111122223333"
+    ":targetgroup/example-green/0123456789abcdef",
+)
+
+LB = "elasticloadbalancing"
+
+
+def test_load_balancers_and_target_groups_are_looked_up_by_name_not_by_tag() -> None:
+    edges = edges_of(BALANCERS)
+    assert refs(edges, "lookup") == {
+        (LB, "example-shared-alb", "lookup", "data_lookup", ""),
+        (LB, "example-blue", "lookup", "data_lookup", ""),
+    }
+    kinds = {e.target.rsplit(":", 1)[-1]: e.extra["target_kind"] for e in edges}
+    assert kinds["example-shared-alb"] == "load-balancer"
+    assert kinds["example-blue"] == "target-group"
+
+
+def test_a_listener_is_its_load_balancer_and_port_and_a_rule_keeps_its_routes() -> None:
+    edges = edges_of(BALANCERS)
+    listener = one(edges, "load_balancer_arn", "aws_lb_listener")
+    assert listener.target == f"external:aws-{LB}:example-shared-alb"
+    assert (listener.extra["port"], listener.extra["protocol"]) == (443, "HTTPS")
+    looked_up = [e for e in edges if e.extra.get("terraform_type") == "data.aws_lb_listener"]
+    assert [(e.target, e.extra["port"]) for e in looked_up] == [
+        (f"external:aws-{LB}:example-shared-alb", 443),
+    ]
+    forward = one(edges, "target_group_arn", "aws_lb_listener")
+    assert forward.target.endswith(":example-app-tg") and forward.extra["port"] == 443
+    rule = one(edges, "target_group_arn", "aws_lb_listener_rule")
+    assert rule.target.endswith(":example-blue")
+    assert rule.extra["load_balancer"] == "example-shared-alb" and rule.extra["port"] == 443
+    assert rule.extra["route_hosts"] == ["api.example.com"]
+    assert rule.extra["route_paths"] == ["/v1/*", "/health"]
+
+
+def test_a_target_group_attachment_names_the_group_and_the_block_it_targets() -> None:
+    edges = edges_of(BALANCERS)
+    attachment = one(edges, "target_group_arn", "aws_lb_target_group_attachment")
+    assert attachment.extra["operation"] == "attach"
+    assert attachment.target.endswith(":example-app-tg")
+    assert attachment.extra["target_ref"] == "aws_lambda_function.worker"
+    # A written target group ARN is reduced to its name; the certificate ARN is not kept.
+    assert one(edges, "target_group_arn", "aws_ecs_service").target.endswith(":example-green")
+    no_values(edges, "111122223333", "0123456789abcdef", "certificate/")

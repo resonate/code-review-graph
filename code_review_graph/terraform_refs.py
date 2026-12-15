@@ -18,6 +18,13 @@ expression is run). Three tables say where to look:
 * ``LOOSE_ARNS``: any other quoted ARN of the kind (operation ``arn_reference``, ``reference``
   ``arn_string``).
 
+A load balancer listener (``aws_lb_listener``, ``aws_alb_listener``, resource or ``data``) is an
+edge on its load balancer with its ``port`` (and ``protocol``): the two together identify it. A
+listener rule is an edge on the target group it forwards to, with the ``host_header`` and
+``path_pattern`` values as ``route_hosts`` and ``route_paths`` and, when the listener is in the
+same file, its ``load_balancer`` and ``port``. A target group attachment keeps the block its
+target is (``target_ref``), never an instance id or an address.
+
 ``exclusive`` is set for an attachment that detaches every policy it does not list:
 ``aws_iam_policy_attachment`` (it owns every attachment of the policy), ``managed_policy_arns``
 and the ``aws_iam_*_policy_attachments_exclusive`` resources.
@@ -51,6 +58,8 @@ REF_OPS = frozenset({LOOKUP, ATTACH, REFERENCE, ARN_REFERENCE})
 Target = tuple[str, str]
 POLICY: Target = ("iam", "policy")
 ROLE: Target = ("sts", "role")
+LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
+TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 
 #: Terraform type -> ``(service, kind, name attribute)`` of every block that declares a name.
 DECLARABLE: dict[str, tuple[str, str, str]] = {
@@ -60,6 +69,10 @@ DECLARABLE: dict[str, tuple[str, str, str]] = {
 DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_iam_policy": (POLICY, ("name", "arn")),
     "aws_iam_role": (ROLE, ("name",)),
+    "aws_lb": (LOAD_BALANCER, ("name", "arn")),
+    "aws_alb": (LOAD_BALANCER, ("name", "arn")),
+    "aws_lb_target_group": (TARGET_GROUP, ("name", "arn")),
+    "aws_alb_target_group": (TARGET_GROUP, ("name", "arn")),
 }
 
 
@@ -93,6 +106,14 @@ RULES: dict[tuple[str, str], Rule] = {
     ("*", "execution_role_arn"): Rule(ROLE),
     ("*", "role_arn"): Rule(ROLE),
     ("*", "role"): Rule(ROLE, plain=True),
+    # A listener names its load balancer; a listener, a rule, a service or a scaling group
+    # names the target group it forwards to; an attachment puts a target in one.
+    ("*", "load_balancer_arn"): Rule(LOAD_BALANCER),
+    ("*", "target_group_arn"): Rule(TARGET_GROUP),
+    ("*", "target_group_arns"): Rule(TARGET_GROUP),
+    ("*", "lb_target_group_arn"): Rule(TARGET_GROUP),
+    ("aws_lb_target_group_attachment", "target_group_arn"): Rule(TARGET_GROUP, ATTACH),
+    ("aws_alb_target_group_attachment", "target_group_arn"): Rule(TARGET_GROUP, ATTACH),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -104,7 +125,17 @@ LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
 #: is AWS's own, not one a repository declares.
 ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
     ROLE: ("iam", re.compile(r"^role/(?!aws-service-role/|aws-reserved/)(?:[^/]+/)*([^/]+)$")),
+    LOAD_BALANCER: (
+        "elasticloadbalancing",
+        re.compile(r"^loadbalancer/(?:(?:app|net|gwy)/)?([^/]+)(?:/[0-9a-f]{16})?$"),
+    ),
+    TARGET_GROUP: ("elasticloadbalancing", re.compile(r"^targetgroup/([^/]+)/[0-9a-f]{16}$")),
 }
+LISTENER_TYPES = frozenset({"aws_lb_listener", "aws_alb_listener"})
+LISTENER_RULE_TYPES = frozenset({"aws_lb_listener_rule", "aws_alb_listener_rule"})
+TARGET_ATTACHMENT_TYPES = frozenset({
+    "aws_lb_target_group_attachment", "aws_alb_target_group_attachment",
+})
 #: Resource types whose body holds a policy document; with ``data "aws_iam_policy_document"``
 #: these are where any ARN (``resources``, ``principals``) is read as a reference.
 POLICY_BLOCKS = frozenset({
@@ -116,6 +147,7 @@ POLICY_DOCUMENT = "aws_iam_policy_document"
 MARKERS = (
     b'"aws_iam_policy"', b"_policy_attachment", b"managed_policy_arns", b":policy/",
     b"aws_iam_role", b"role_arn", b":role/", b"aws_iam_policy_document",
+    b"aws_lb", b"aws_alb", b"target_group_arn", b"load_balancer_arn",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -135,6 +167,12 @@ _COMMENT = re.compile(r"[ \t]+(?:#|//).*$")
 _STATEMENT_FIELD = re.compile(
     r"\b(not_resources|resources|identifiers|NotResource|Resource|NotPrincipal|Principal)\b"
 )
+_ROUTE_VALUES = {
+    key: re.compile(key + r"[ \t]*\{[^{}]*?values[ \t]*=[ \t]*\[([^\]]*)\]", re.S)
+    for key in ("host_header", "path_pattern")
+}
+_ROUTE_LABEL = re.compile(r"[A-Za-z0-9*?._\-/{}:]{1,128}")
+_PROTOCOL = re.compile(r"[A-Z_]{2,12}")
 _FIELD_NAMES = {
     "identifiers": "principals", "Principal": "principals", "NotPrincipal": "principals",
 }
@@ -306,6 +344,8 @@ class Scan:
         self.found: dict[tuple[str, str], str] = {}
         #: Offsets of the strings an attribute rule or a lookup has read.
         self.taken: set[int] = set()
+        #: ``(type, label)`` of a listener block -> ``(load balancer name or None, port)``.
+        self.listeners: dict[tuple[str, str], tuple[Optional[str], Optional[int]]] = {}
         self._starts = [b[0] for b in blocks]
 
     def name_ok(self, kind: str, name: str) -> bool:
@@ -387,6 +427,81 @@ class Scan:
             self.add(target, LOOKUP, "data_lookup", named, line, None,
                      {"terraform_type": f"data.{dtype}", "terraform_label": label})
 
+    def number(self, body: str, attr: str, top: int = 65535) -> Optional[int]:
+        """A whole number written for the top-level *attr* (quoted or not), else ``None``."""
+        span = _top_value(body, attr)
+        text = span[1].strip('"') if span else ""
+        return int(text) if text.isdigit() and len(text) <= 5 and int(text) <= top else None
+
+    def listener_blocks(self) -> None:
+        """Note each listener's load balancer and port; a ``data`` listener is a lookup."""
+        for _start, _end, rtype, label, body in self.blocks:
+            if rtype in LISTENER_TYPES:
+                span = _top_value(body, "load_balancer_arn")
+                item = _ITEM.fullmatch(span[1]) if span else None
+                named = self.reduce(item, LOAD_BALANCER, False) if item is not None else None
+                self.listeners[(rtype, label)] = (
+                    named[0] if named else None, self.number(body, "port"),
+                )
+        for start, open_at, dtype, label, body in self.data_blocks:
+            if dtype not in LISTENER_TYPES:
+                continue
+            span = _top_value(body, "load_balancer_arn")
+            item = _ITEM.fullmatch(span[1]) if span else None
+            if span is None or item is None:
+                continue
+            self.taken.add(open_at + span[0] + item.start())
+            named = self.reduce(item, LOAD_BALANCER, False)
+            port = self.number(body, "port")
+            self.listeners[(f"data.{dtype}", label)] = (named[0] if named else None, port)
+            if named is not None:
+                extra: dict[str, Any] = {"terraform_type": f"data.{dtype}"}
+                if port is not None:
+                    extra["port"] = port
+                self.add(LOAD_BALANCER, LOOKUP, "data_lookup", named, self.line_of(start),
+                         None, extra)
+
+    def block_extra(self, rtype: str, label: str, body: str) -> dict[str, Any]:
+        """What a listener, a listener rule or a target attachment adds to its edges."""
+        extra: dict[str, Any] = {}
+        if rtype in LISTENER_TYPES:
+            port = self.number(body, "port")
+            if port is not None:
+                extra["port"] = port
+            span = _top_value(body, "protocol")
+            protocol = span[1].strip('"') if span else ""
+            if _PROTOCOL.fullmatch(protocol):
+                extra["protocol"] = protocol
+        elif rtype in LISTENER_RULE_TYPES:
+            span = _top_value(body, "listener_arn")
+            ref = block_reference(span[1]) if span else None
+            balancer, port = self.listeners.get(ref, (None, None)) if ref else (None, None)
+            if balancer:
+                extra["load_balancer"] = balancer
+            if port is not None:
+                extra["port"] = port
+            for key, pattern in _ROUTE_VALUES.items():
+                labels = [
+                    value for found in pattern.findall(body)
+                    for value in re.findall(r'"([^"\n$]*)"', found)
+                    if _ROUTE_LABEL.fullmatch(value)
+                ]
+                if labels:
+                    extra["route_hosts" if key == "host_header" else "route_paths"] = labels[:5]
+        elif rtype in TARGET_ATTACHMENT_TYPES:
+            span = _top_value(body, "target_id")
+            match = _REF_ONLY.fullmatch(span[1].strip()) if span else None
+            if match:
+                # The block the target is, never an instance id or an address.
+                extra["target_ref"] = (
+                    ("data." if match.group("data") else "")
+                    + f"{match.group('type')}.{match.group('label')}"
+                )
+            port = self.number(body, "port")
+            if port is not None:
+                extra["port"] = port
+        return extra
+
     def attributes(self) -> None:
         """The attributes of ``RULES``, at any depth of a ``resource`` block."""
         for _start, end, rtype, label, body in self.blocks:
@@ -394,6 +509,7 @@ class Scan:
             if pattern is None:
                 continue
             open_at = end - len(body)
+            block_extra = self.block_extra(rtype, label, body)
             for match in pattern.finditer(body):
                 rule = rule_for(rtype, match.group(1))
                 value = _value_at(body, match.end())
@@ -405,7 +521,7 @@ class Scan:
                     named = self.reduce(item, rule.target, rule.plain)
                     if named is None:
                         continue
-                    extra: dict[str, Any] = {"consumer_type": rtype}
+                    extra: dict[str, Any] = {"consumer_type": rtype, **block_extra}
                     if rule.exclusive:
                         extra["exclusive"] = True
                     self.add(rule.target, rule.operation, match.group(1), named,
@@ -486,6 +602,7 @@ def scan_refs(
     scan = Scan(text, blocks, block_of, line_of, out, val, name_ok, max_edges)
     scan.name_blocks()
     scan.lookups()
+    scan.listener_blocks()
     scan.attributes()
     scan.policy_documents()
     scan.loose_arns()

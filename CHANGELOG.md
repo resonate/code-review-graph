@@ -53,6 +53,13 @@
   policy) is read for the ARNs and block `.arn` references its `resources` and `principals`
   name (`reference: policy_document`, `statement_field`); a wildcard, a service principal and a
   service-linked role give no edge.
+- Terraform load balancers and target groups join by name: `data "aws_lb"`, `aws_alb` and
+  `aws_lb_target_group` lookups by `name` or `arn` (a lookup by tag names nothing), and
+  `load_balancer_arn` / `target_group_arn` on any resource. A listener (`aws_lb_listener`,
+  `aws_alb_listener`, resource or `data`) is an edge on its load balancer with its `port` and
+  `protocol`; a listener rule is an edge on the target group it forwards to, with its
+  `host_header` and `path_pattern` values as `route_hosts` and `route_paths`; a target group
+  attachment keeps the block it targets (`target_ref`), never an instance id or an address.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.
