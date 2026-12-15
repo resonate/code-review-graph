@@ -70,12 +70,25 @@ def test_route_removed_carries_outside_consumers_and_removed_symbols_do_not():
 
 
 def test_added_rows_say_private_and_counts_are_exact_past_the_cap():
-    names = [f"f{i}" for i in range(30)]
+    count = pck.MAX_REASONS + 10
+    names = [f"f{i}" for i in range(count)]
     kind = _classify([_report(added=names, private_names={"f0"})])
     assert len(kind["additive"]) == pck.MAX_REASONS
-    assert kind["additive_total"] == 30
-    assert kind["additive_by_rule"] == {"symbol added": 30}
+    assert kind["additive_total"] == count
+    assert kind["additive_by_rule"] == {"symbol added": count}
     assert kind["additive"][0]["private"] is True and kind["additive"][1]["private"] is False
+
+
+def test_untested_members_lists_up_to_cap_and_names_files():
+    from code_review_graph.tools import pr_tools
+
+    reports = [
+        SimpleNamespace(path="a.py", untested=["f", "g"]),
+        SimpleNamespace(path="b.py", untested=[f"h{i}" for i in range(600)]),
+    ]
+    listed = pr_tools._untested_members(reports)
+    assert len(listed) == pr_tools._MAX_UNTESTED_MEMBERS
+    assert listed[:2] == ["a.py::f", "a.py::g"]
 
 
 def test_size_percentiles_need_enough_history():

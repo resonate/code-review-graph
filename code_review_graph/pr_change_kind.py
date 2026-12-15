@@ -45,8 +45,9 @@ SIZE_THRESHOLDS: dict[str, tuple[int, int, int]] = {
     "external_callers": (3, 11, 41),
 }
 
-#: Reasons listed per kind in a reply; the totals are always exact.
-MAX_REASONS = 20
+#: Rows listed per kind are capped only as a safety bound; the ``*_total`` and
+#: ``*_by_rule`` values are always exact.
+MAX_REASONS = 500
 
 #: Migration statements that remove something another service may still read.
 _DESTRUCTIVE_SQL = ("drop table", "drop column", "drop view", "drop index", "drop constraint",

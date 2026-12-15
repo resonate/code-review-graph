@@ -100,12 +100,18 @@ class TestChangeKind:
                                                                 "internal")
 
     def test_breaking_wins_over_additive_and_reasons_are_capped_with_exact_totals(self):
-        many = [report(path=f"f{i}.py", removed_callers={"x": 1}) for i in range(30)]
+        many = [report(path=f"f{i}.py", removed_callers={"x": 1}) for i in range(pck.MAX_REASONS + 10)]
         got = kind(many + [report(added=["n"])])
         assert got["kind"] == "breaking"
         assert len(got["breaking"]) == pck.MAX_REASONS
-        assert got["breaking_total"] == 30
+        assert got["breaking_total"] == pck.MAX_REASONS + 10
         assert got["additive_total"] == 1
+
+    def test_thirty_rows_are_all_listed(self):
+        many = [report(path=f"f{i}.py", removed_callers={"x": 1}) for i in range(30)]
+        got = kind(many)
+        assert len(got["breaking"]) == 30
+        assert got["breaking_total"] == 30
 
 
 class TestSize:
