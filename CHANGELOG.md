@@ -79,6 +79,12 @@
   `aws_service_discovery_service` is declared as `<service>.<namespace>` (kind
   `discovery-service`) when its `namespace_id` points at a namespace named in the same file;
   with no namespace name it gets no edge of its own.
+- Terraform `aws_cloudwatch_log_group` is declared by `name` (the `logs` node SDK calls already
+  use), with `data` lookups by `name`, `log_group_name` references and log group ARNs in policy
+  documents. `aws_cloudwatch_metric_alarm` is declared by `alarm_name` and names what it
+  watches: the resource a dimension of a known AWS metric namespace names (`reference:
+  dimensions`, `dimension`) and the SNS topics of its `alarm_actions`, `ok_actions` and
+  `insufficient_data_actions`.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

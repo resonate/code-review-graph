@@ -78,6 +78,9 @@ NAMED_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_service_discovery_private_dns_namespace": ("servicediscovery", "namespace", "name"),
     "aws_service_discovery_public_dns_namespace": ("servicediscovery", "namespace", "name"),
     "aws_service_discovery_http_namespace": ("servicediscovery", "namespace", "name"),
+    "aws_cloudwatch_log_group": ("logs", "log-group", "name"),
+    "aws_cloudwatch_metric_alarm": ("cloudwatch", "alarm", "alarm_name"),
+    "aws_cloudwatch_composite_alarm": ("cloudwatch", "alarm", "alarm_name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {

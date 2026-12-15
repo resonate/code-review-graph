@@ -32,6 +32,10 @@ names nothing. A security group rule keeps its ports and protocol, never an addr
 An ``aws_service_discovery_service`` is declared as ``<name>.<namespace name>`` when its
 ``namespace_id`` points at a namespace named in the same file.
 
+An ``aws_cloudwatch_metric_alarm`` names what it watches through its ``dimensions`` (the
+resource a dimension of a known AWS metric namespace names, ``DIMENSIONS``) and the SNS topics
+of its ``alarm_actions``, ``ok_actions`` and ``insufficient_data_actions``.
+
 A ``kafka_topic`` (Kafka provider) with a written ``name`` is a ``declare`` edge to
 ``kafka:<name>``, the node the Kafka listener and producer edges of application code point at.
 
@@ -72,6 +76,8 @@ LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
 HOSTED_ZONE: Target = ("route53", "hosted-zone")
+LOG_GROUP: Target = ("logs", "log-group")
+SNS_TOPIC: Target = ("sns", "topic")
 NAMESPACE: Target = ("servicediscovery", "namespace")
 DISCOVERY_SERVICE: Target = ("servicediscovery", "discovery-service")
 
@@ -92,6 +98,7 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_route53_zone": (HOSTED_ZONE, ("name",)),
     "aws_service_discovery_dns_namespace": (NAMESPACE, ("name",)),
     "aws_service_discovery_http_namespace": (NAMESPACE, ("name",)),
+    "aws_cloudwatch_log_group": (LOG_GROUP, ("name",)),
 }
 
 
@@ -147,6 +154,12 @@ RULES: dict[tuple[str, str], Rule] = {
     ("*", "hosted_zone_id"): Rule(HOSTED_ZONE),
     # The Cloud Map namespace a discovery service registers in.
     ("*", "namespace_id"): Rule(NAMESPACE),
+    # A log group by name, and the SNS topics an alarm notifies.
+    ("*", "log_group_name"): Rule(LOG_GROUP, plain=True),
+    ("*", "log_group_arn"): Rule(LOG_GROUP),
+    ("*", "alarm_actions"): Rule(SNS_TOPIC),
+    ("*", "ok_actions"): Rule(SNS_TOPIC),
+    ("*", "insufficient_data_actions"): Rule(SNS_TOPIC),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -163,6 +176,7 @@ ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
         re.compile(r"^loadbalancer/(?:(?:app|net|gwy)/)?([^/]+)(?:/[0-9a-f]{16})?$"),
     ),
     TARGET_GROUP: ("elasticloadbalancing", re.compile(r"^targetgroup/([^/]+)/[0-9a-f]{16}$")),
+    LOG_GROUP: ("logs", re.compile(r"^log-group:([^:*]+)(?::\*)?$")),
 }
 LISTENER_TYPES = frozenset({"aws_lb_listener", "aws_alb_listener"})
 LISTENER_RULE_TYPES = frozenset({"aws_lb_listener_rule", "aws_alb_listener_rule"})
@@ -187,6 +201,30 @@ DISCOVERY_SERVICE_TYPE = "aws_service_discovery_service"
 _NAMESPACE_ID = re.compile(
     r"^[ \t]*namespace_id[ \t]*=[ \t]*(?P<value>\S.*?)[ \t]*$", re.M,
 )
+ALARM_TYPE = "aws_cloudwatch_metric_alarm"
+#: ``(metric namespace, dimension)`` -> the resource the dimension's value names. A dimension
+#: of any other namespace, or one whose value is an id, is not read.
+DIMENSIONS: dict[tuple[str, str], Target] = {
+    ("AWS/SQS", "QueueName"): ("sqs", "queue"),
+    ("AWS/SNS", "TopicName"): SNS_TOPIC,
+    ("AWS/Lambda", "FunctionName"): ("lambda", "function"),
+    ("AWS/DynamoDB", "TableName"): ("dynamodb", "table"),
+    ("AWS/Events", "RuleName"): ("events", "rule"),
+    ("AWS/Logs", "LogGroupName"): LOG_GROUP,
+    ("AWS/RDS", "DBInstanceIdentifier"): ("rds", "db-instance"),
+    ("AWS/RDS", "DBClusterIdentifier"): ("rds", "db-cluster"),
+    ("AWS/ElastiCache", "CacheClusterId"): ("elasticache", "cache-cluster"),
+    ("AWS/ElastiCache", "ReplicationGroupId"): ("elasticache", "replication-group"),
+    ("AWS/ApplicationELB", "LoadBalancer"): LOAD_BALANCER,
+    ("AWS/ApplicationELB", "TargetGroup"): TARGET_GROUP,
+    ("AWS/NetworkELB", "LoadBalancer"): LOAD_BALANCER,
+    ("AWS/NetworkELB", "TargetGroup"): TARGET_GROUP,
+}
+_DIMENSIONS = re.compile(r"\bdimensions[ \t]*=[ \t]*\{([^{}]{0,2000})\}")
+_DIMENSION = re.compile(
+    r"^[ \t]*\"?([A-Za-z][A-Za-z0-9]{0,63})\"?[ \t]*=[ \t]*(\S.*?)[ \t]*,?[ \t]*$", re.M,
+)
+_METRIC_NAMESPACE = re.compile(r"\bnamespace[ \t]*=[ \t]*\"(AWS/[A-Za-z0-9]{1,40})\"")
 KAFKA_TOPIC = "kafka_topic"
 KAFKA_PREFIX = "kafka:"
 KAFKA_RESOLUTION = "terraform_kafka_topic"
@@ -200,6 +238,7 @@ MARKERS = (
     b'"kafka_topic"',
     b"aws_route53_",
     b"aws_service_discovery_",
+    b"aws_cloudwatch_log_group", b"aws_cloudwatch_metric_alarm", b"log_group_name",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -229,7 +268,9 @@ _FIELD_NAMES = {
     "identifiers": "principals", "Principal": "principals", "NotPrincipal": "principals",
 }
 #: Attributes of a block reference that stand for the resource itself.
-_SELF_ATTRS = frozenset({"arn", "id", "name", "zone_id"})
+_SELF_ATTRS = frozenset(
+    {"arn", "id", "name", "zone_id", "arn_suffix"} | {spec[2] for spec in DECLARABLE.values()}
+)
 
 
 def rule_for(rtype: str, attr: str) -> Optional[Rule]:
@@ -630,6 +671,35 @@ class Scan:
                            "namespace": named[0]},
                 )
 
+    def alarm_dimensions(self) -> None:
+        """The resources a metric alarm watches, from the dimension values that name one.
+
+        The metric namespace says what a dimension names (``DIMENSIONS``); it is the nearest
+        one written before the dimensions, else the block's first.
+        """
+        for _start, end, rtype, label, body in self.blocks:
+            if rtype != ALARM_TYPE:
+                continue
+            open_at = end - len(body)
+            for found in _DIMENSIONS.finditer(body):
+                spaces = _METRIC_NAMESPACE.findall(body[:found.start()])
+                first = _METRIC_NAMESPACE.search(body)
+                space = spaces[-1] if spaces else (first.group(1) if first else None)
+                for entry in _DIMENSION.finditer(found.group(1)):
+                    target = DIMENSIONS.get((space or "", entry.group(1)))
+                    item = _ITEM.fullmatch(_COMMENT.sub("", entry.group(2)))
+                    if target is None or item is None:
+                        continue
+                    at = open_at + found.start(1) + entry.start(2)
+                    self.taken.add(at)
+                    named = self.reduce(item, target, True)
+                    if named is not None:
+                        self.add(
+                            target, REFERENCE, "dimensions", named, self.line_of(at),
+                            self.out.scopes.resource(rtype, label),
+                            {"consumer_type": rtype, "dimension": entry.group(1)},
+                        )
+
     def kafka_topics(self) -> None:
         """A ``kafka_topic`` block with a written name declares ``kafka:<name>``."""
         for start, _end, rtype, label, body in self.blocks:
@@ -731,5 +801,6 @@ def scan_refs(
     scan.attributes()
     scan.policy_documents()
     scan.kafka_topics()
+    scan.alarm_dimensions()
     scan.discovery_services()
     scan.loose_arns()

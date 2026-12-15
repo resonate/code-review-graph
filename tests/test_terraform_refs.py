@@ -483,3 +483,84 @@ def test_a_discovery_service_is_keyed_by_its_name_and_its_namespace() -> None:
     assert orders.extra["namespace"] == "example.internal"
     # A service whose namespace is not named in the file has no key, so no edge of its own.
     no_values(edges, "elsewhere", "pinned", "ns-0123", "vpc-0123")
+
+
+# -- Log groups and alarms --------------------------------------------------------------------
+
+MONITORING = '''
+resource "aws_cloudwatch_log_group" "app" {
+  name              = "/example/app"
+  retention_in_days = 30
+}
+data "aws_cloudwatch_log_group" "shared" {
+  name = "/example/shared"
+}
+resource "aws_cloudwatch_log_subscription_filter" "ship" {
+  name            = "example-ship"
+  log_group_name  = aws_cloudwatch_log_group.app.name
+  filter_pattern  = ""
+  destination_arn = "arn:aws:lambda:us-east-1:111122223333:function:example-shipper"
+}
+resource "aws_cloudwatch_metric_alarm" "backlog" {
+  alarm_name          = "example-backlog"
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = 100
+  dimensions = {
+    QueueName = "example-jobs"
+  }
+  alarm_actions = ["arn:aws:sns:us-east-1:111122223333:example-alerts", aws_sns_topic.pager.arn]
+  ok_actions    = [aws_sns_topic.elsewhere.arn]
+}
+resource "aws_sns_topic" "pager" {
+  name = "example-pager"
+}
+resource "aws_cloudwatch_metric_alarm" "errors" {
+  alarm_name = "example-errors"
+  namespace  = "AWS/Lambda"
+  dimensions = {
+    FunctionName = aws_lambda_function.worker.function_name
+    Resource     = "example-worker:live"
+  }
+  alarm_actions = ["arn:aws:automate:us-east-1:ec2:stop"]
+}
+resource "aws_cloudwatch_metric_alarm" "custom" {
+  alarm_name = "example-custom"
+  namespace  = "Example/App"
+  dimensions = {
+    QueueName = "example-not-a-queue"
+  }
+}
+'''
+
+
+def test_log_groups_join_by_name() -> None:
+    edges = [e for e in edges_of(MONITORING) if e.extra["service"] == "logs"]
+    assert refs(edges) == {
+        ("logs", "/example/app", "declare", "", ""),
+        ("logs", "/example/shared", "lookup", "data_lookup", ""),
+        ("logs", "/example/app", "reference", "log_group_name",
+         "aws_cloudwatch_log_subscription_filter"),
+    }
+
+
+def test_an_alarm_names_what_its_dimensions_watch_and_the_topics_it_notifies() -> None:
+    edges = edges_of(MONITORING)
+    alarm = "aws_cloudwatch_metric_alarm"
+    assert refs(edges, "declare") >= {
+        ("cloudwatch", "example-backlog", "declare", "", ""),
+        ("cloudwatch", "example-errors", "declare", "", ""),
+    }
+    assert {r for r in refs(edges, "reference") if r[4] == alarm} == {
+        ("sqs", "example-jobs", "reference", "dimensions", alarm),
+        ("lambda", "?", "reference", "dimensions", alarm),
+        ("sns", "example-alerts", "reference", "alarm_actions", alarm),
+        ("sns", "example-pager", "reference", "alarm_actions", alarm),
+        ("sns", "?", "reference", "ok_actions", alarm),
+    }
+    watched = [e for e in edges if e.extra.get("reference") == "dimensions"]
+    assert {e.extra["dimension"] for e in watched} == {"QueueName", "FunctionName"}
+    # A dimension of a namespace that is not AWS's, an alias qualifier and an action that is
+    # not a topic name nothing.
+    no_values(edges, "example-not-a-queue", "example-worker:live", "automate", "111122223333")
