@@ -737,11 +737,11 @@ def _count_kinds(reports: list[Any]) -> dict[str, int]:
     return counts
 
 
-_MAX_UNTESTED_MEMBERS = 200
+_MAX_UNTESTED_MEMBERS = 500
 
 
 def _untested_members(reports: list[Any]) -> list[str]:
-    """``file::symbol`` of each changed function no test names, at most 200."""
+    """``file::symbol`` of each changed function no test names, at most 500."""
     names = [f"{r.path}::{name}" for r in reports for name in r.untested]
     return names[:_MAX_UNTESTED_MEMBERS]
 
@@ -903,6 +903,7 @@ def _build_result(
         "change_kind": change_kind,
         "file_kinds": _count_kinds(reports),
         "untested_members": _untested_members(reports),
+        "untested_members_total": sum(len(r.untested) for r in reports),
         "files": page.items,
         "files_total": page.total,
         "files_truncated": files_more,
