@@ -407,6 +407,8 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
     "batch-job": re.compile(r"^[A-Za-z0-9\-]{1,128}$"),
     "role": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,64}$"),
     "security-group": re.compile(r"^(?!sg-)[A-Za-z0-9_.\-]{1,255}$"),
+    "record": re.compile(r"^[A-Za-z0-9_.*\-]{1,255}$"),
+    "hosted-zone": re.compile(r"^[A-Za-z0-9_.\-]{1,255}$"),
     "policy": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
 }
 #: ARN resource prefix per kind for services ``reduce_arn`` does not know.

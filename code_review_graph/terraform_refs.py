@@ -68,6 +68,7 @@ ROLE: Target = ("sts", "role")
 LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
+HOSTED_ZONE: Target = ("route53", "hosted-zone")
 
 #: Terraform type -> ``(service, kind, name attribute)`` of every block that declares a name.
 DECLARABLE: dict[str, tuple[str, str, str]] = {
@@ -83,6 +84,7 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_lb_target_group": (TARGET_GROUP, ("name", "arn")),
     "aws_alb_target_group": (TARGET_GROUP, ("name", "arn")),
     "aws_security_group": (SECURITY_GROUP, ("name",)),
+    "aws_route53_zone": (HOSTED_ZONE, ("name",)),
 }
 
 
@@ -132,6 +134,10 @@ RULES: dict[tuple[str, str], Rule] = {
     ("*", "security_group_id"): Rule(SECURITY_GROUP),
     ("*", "referenced_security_group_id"): Rule(SECURITY_GROUP),
     ("*", "source_security_group_id"): Rule(SECURITY_GROUP),
+    # The hosted zone a record (or a certificate validation, a namespace ...) is created in.
+    # The ``zone_id`` of a load balancer is not a block of this kind, so it gives no edge.
+    ("*", "zone_id"): Rule(HOSTED_ZONE),
+    ("*", "hosted_zone_id"): Rule(HOSTED_ZONE),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -178,6 +184,7 @@ MARKERS = (
     b"aws_lb", b"aws_alb", b"target_group_arn", b"load_balancer_arn",
     b"security_group",
     b'"kafka_topic"',
+    b"aws_route53_",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -207,7 +214,7 @@ _FIELD_NAMES = {
     "identifiers": "principals", "Principal": "principals", "NotPrincipal": "principals",
 }
 #: Attributes of a block reference that stand for the resource itself.
-_SELF_ATTRS = frozenset({"arn", "id", "name"})
+_SELF_ATTRS = frozenset({"arn", "id", "name", "zone_id"})
 
 
 def rule_for(rtype: str, attr: str) -> Optional[Rule]:

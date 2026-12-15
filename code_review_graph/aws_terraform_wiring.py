@@ -73,6 +73,8 @@ IDENTITY_TYPES: dict[str, tuple[str, str, str]] = {
 #: zone a record is created in ... Declared like the resources above, with no wiring of their own.
 NAMED_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_security_group": ("ec2", "security-group", "name"),
+    "aws_route53_record": ("route53", "record", "name"),
+    "aws_route53_zone": ("route53", "hosted-zone", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {

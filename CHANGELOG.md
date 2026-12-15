@@ -70,6 +70,10 @@
   `kafka:<name>`, the node the Kafka listener and producer edges of application code already
   use, and `terraform_name_links` lists the code that consumes or produces the topic next to
   the unit that declares it.
+- Terraform `aws_route53_record` (record name) and `aws_route53_zone` (zone name) are declared
+  by `name` (service `route53`, kinds `record` and `hosted-zone`); `data "aws_route53_zone"` by
+  `name` is a lookup, and a `zone_id` that points at a zone block is a reference to the zone. A
+  zone id and a record's values are never read.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

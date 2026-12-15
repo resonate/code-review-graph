@@ -372,3 +372,59 @@ def test_security_groups_join_by_name_through_block_references_only() -> None:
         8080, 8080, "tcp",
     )
     no_values(edges, "10.0.0.0", "vpc-0123", "subnet-0123")
+
+
+# -- Route 53 ---------------------------------------------------------------------------------
+
+DNS = '''
+data "aws_route53_zone" "main" {
+  name         = "example.com"
+  private_zone = false
+}
+data "aws_route53_zone" "by_id" {
+  zone_id = "Z0123456789ABCDEFGHIJ"
+}
+resource "aws_route53_zone" "internal" {
+  name = "internal.example.com"
+}
+resource "aws_route53_record" "api" {
+  zone_id = data.aws_route53_zone.main.zone_id
+  name    = "api.example.com"
+  type    = "A"
+  alias {
+    name                   = aws_lb.own.dns_name
+    zone_id                = aws_lb.own.zone_id
+    evaluate_target_health = true
+  }
+}
+resource "aws_route53_record" "db" {
+  zone_id = aws_route53_zone.internal.zone_id
+  name    = "db.internal.example.com"
+  type    = "CNAME"
+  ttl     = 300
+  records = ["example-db.cluster-abc.us-east-1.rds.amazonaws.com"]
+}
+resource "aws_route53_record" "pinned" {
+  zone_id = "Z0123456789ABCDEFGHIJ"
+  name    = "${var.host}.example.com"
+  type    = "A"
+  records = ["10.0.0.10"]
+}
+'''
+
+
+def test_route53_records_and_zones_join_by_their_written_names() -> None:
+    edges = [e for e in edges_of(DNS) if e.extra["service"] == "route53"]
+    assert refs(edges) == {
+        ("route53", "internal.example.com", "declare", "", ""),
+        ("route53", "api.example.com", "declare", "", ""),
+        ("route53", "db.internal.example.com", "declare", "", ""),
+        ("route53", "example.com", "lookup", "data_lookup", ""),
+        ("route53", "example.com", "reference", "zone_id", "aws_route53_record"),
+        ("route53", "internal.example.com", "reference", "zone_id", "aws_route53_record"),
+    }
+    kinds = {(e.target.rsplit(":", 1)[-1], e.extra["target_kind"]) for e in edges}
+    assert ("api.example.com", "record") in kinds and ("example.com", "hosted-zone") in kinds
+    # A zone id is not a name, a lookup by id names nothing, a computed record name is not
+    # guessed, and what a record points at is never kept.
+    no_values(edges_of(DNS), "Z0123456789", "var.host", "rds.amazonaws.com", "10.0.0.10")
