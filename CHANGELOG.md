@@ -60,6 +60,12 @@
   `protocol`; a listener rule is an edge on the target group it forwards to, with its
   `host_header` and `path_pattern` values as `route_hosts` and `route_paths`; a target group
   attachment keeps the block it targets (`target_ref`), never an instance id or an address.
+- Terraform security groups join by name (`external:aws-ec2:<name>`): `aws_security_group` is
+  declared by `name`, `data "aws_security_group"` is a lookup by `name`, and
+  `vpc_security_group_ids`, `security_groups`, `security_group_ids`, `security_group_id` and
+  `referenced_security_group_id` on any resource (an ingress rule keeps its ports and protocol)
+  are references through the block they point at. An `sg-` id and a lookup by tag or filter
+  give no edge.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

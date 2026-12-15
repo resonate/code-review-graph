@@ -11,7 +11,7 @@
   an argument that is evaluated here.
 * **S2** is the same rule for an SNS topic created through such a module (any resource type in
   ``aws_terraform_wiring.DECLARED``, ``DATA_STORES``, ``IDENTITY_TYPES`` (an SSM parameter, an
-  IAM role or an IAM policy) or ``aws_s3_bucket``).
+  IAM role or an IAM policy), ``NAMED_TYPES`` (a security group ...) or ``aws_s3_bucket``).
 * **R1** the same two rules for a *reference* to a name (``terraform_refs``): the ``name`` or
   ``arn`` of a ``data`` block that looks a resource up, and an attribute that names one (a
   ``policy_arn``, the items of a ``managed_policy_arns`` list ...). Only the name has to be
@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
 
 from . import terraform_refs as _refs
-from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES
+from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES, NAMED_TYPES
 from .terragrunt_static import (
     TerragruntEvaluator,
     attribute_expression,
@@ -45,7 +45,8 @@ from .terragrunt_static import (
 
 #: Terraform type -> ``(service, target kind, name attribute)`` of what this module can name.
 NAMEABLE: dict[str, tuple[str, str, str]] = {
-    **DECLARED, **DATA_STORES, **IDENTITY_TYPES, "aws_s3_bucket": ("s3", "bucket", "bucket"),
+    **DECLARED, **DATA_STORES, **IDENTITY_TYPES, **NAMED_TYPES,
+    "aws_s3_bucket": ("s3", "bucket", "bucket"),
 }
 
 MAX_UNITS = 5_000

@@ -25,6 +25,10 @@ listener rule is an edge on the target group it forwards to, with the ``host_hea
 same file, its ``load_balancer`` and ``port``. A target group attachment keeps the block its
 target is (``target_ref``), never an instance id or an address.
 
+A security group is named only through a reference to its block (``aws_security_group.x.id``
+or a ``data`` lookup by ``name``): an ``sg-`` id is not a name, and a lookup by tag or filter
+names nothing. A security group rule keeps its ports and protocol, never an address range.
+
 ``exclusive`` is set for an attachment that detaches every policy it does not list:
 ``aws_iam_policy_attachment`` (it owns every attachment of the policy), ``managed_policy_arns``
 and the ``aws_iam_*_policy_attachments_exclusive`` resources.
@@ -45,7 +49,7 @@ import functools
 import re
 from typing import Any, Callable, NamedTuple, Optional
 
-from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES
+from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES, NAMED_TYPES
 from .infra_references import reduce_arn
 
 LOOKUP = "lookup"
@@ -60,10 +64,12 @@ POLICY: Target = ("iam", "policy")
 ROLE: Target = ("sts", "role")
 LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
+SECURITY_GROUP: Target = ("ec2", "security-group")
 
 #: Terraform type -> ``(service, kind, name attribute)`` of every block that declares a name.
 DECLARABLE: dict[str, tuple[str, str, str]] = {
-    **DECLARED, **DATA_STORES, **IDENTITY_TYPES, "aws_s3_bucket": ("s3", "bucket", "bucket"),
+    **DECLARED, **DATA_STORES, **IDENTITY_TYPES, **NAMED_TYPES,
+    "aws_s3_bucket": ("s3", "bucket", "bucket"),
 }
 #: ``data`` type -> ``(target, attributes that name it)``. ``arn`` takes an ARN, any other a name.
 DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
@@ -73,6 +79,7 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_alb": (LOAD_BALANCER, ("name", "arn")),
     "aws_lb_target_group": (TARGET_GROUP, ("name", "arn")),
     "aws_alb_target_group": (TARGET_GROUP, ("name", "arn")),
+    "aws_security_group": (SECURITY_GROUP, ("name",)),
 }
 
 
@@ -114,6 +121,14 @@ RULES: dict[tuple[str, str], Rule] = {
     ("*", "lb_target_group_arn"): Rule(TARGET_GROUP),
     ("aws_lb_target_group_attachment", "target_group_arn"): Rule(TARGET_GROUP, ATTACH),
     ("aws_alb_target_group_attachment", "target_group_arn"): Rule(TARGET_GROUP, ATTACH),
+    # Where a security group is used. Only a reference to a block is read: an ``sg-`` id is
+    # not a name, and a lookup by tag or filter names nothing.
+    ("*", "vpc_security_group_ids"): Rule(SECURITY_GROUP),
+    ("*", "security_groups"): Rule(SECURITY_GROUP),
+    ("*", "security_group_ids"): Rule(SECURITY_GROUP),
+    ("*", "security_group_id"): Rule(SECURITY_GROUP),
+    ("*", "referenced_security_group_id"): Rule(SECURITY_GROUP),
+    ("*", "source_security_group_id"): Rule(SECURITY_GROUP),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -133,6 +148,10 @@ ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
 }
 LISTENER_TYPES = frozenset({"aws_lb_listener", "aws_alb_listener"})
 LISTENER_RULE_TYPES = frozenset({"aws_lb_listener_rule", "aws_alb_listener_rule"})
+SECURITY_GROUP_RULE_TYPES = frozenset({
+    "aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule",
+    "aws_security_group_rule",
+})
 TARGET_ATTACHMENT_TYPES = frozenset({
     "aws_lb_target_group_attachment", "aws_alb_target_group_attachment",
 })
@@ -148,6 +167,7 @@ MARKERS = (
     b'"aws_iam_policy"', b"_policy_attachment", b"managed_policy_arns", b":policy/",
     b"aws_iam_role", b"role_arn", b":role/", b"aws_iam_policy_document",
     b"aws_lb", b"aws_alb", b"target_group_arn", b"load_balancer_arn",
+    b"security_group",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -346,6 +366,7 @@ class Scan:
         self.taken: set[int] = set()
         #: ``(type, label)`` of a listener block -> ``(load balancer name or None, port)``.
         self.listeners: dict[tuple[str, str], tuple[Optional[str], Optional[int]]] = {}
+        self._nameless: Optional[set[tuple[str, str]]] = None
         self._starts = [b[0] for b in blocks]
 
     def name_ok(self, kind: str, name: str) -> bool:
@@ -382,7 +403,20 @@ class Scan:
         if ref is None or ref[0] not in _types_of(target):
             return None
         name = self.found.get(ref)
+        if not name and ref in self.nameless():
+            return None
         return (name, None) if name else (None, f"{ref[0]}.{ref[1]}")
+
+    def nameless(self) -> set[tuple[str, str]]:
+        """The ``data`` lookups of this file that go by tag or filter: they name nothing."""
+        if self._nameless is None:
+            self._nameless = {
+                (f"data.{dtype}", label)
+                for _start, _open, dtype, label, body in self.data_blocks
+                if dtype in DATA_LOOKUPS
+                and not any(_top_value(body, attr) for attr in DATA_LOOKUPS[dtype][1])
+            }
+        return self._nameless
 
     def add(
         self, target: Target, op: str, reference: str,
@@ -488,6 +522,15 @@ class Scan:
                 ]
                 if labels:
                     extra["route_hosts" if key == "host_header" else "route_paths"] = labels[:5]
+        elif rtype in SECURITY_GROUP_RULE_TYPES:
+            for attr in ("from_port", "to_port"):
+                port = self.number(body, attr)
+                if port is not None:
+                    extra[attr] = port
+            span = _top_value(body, "ip_protocol") or _top_value(body, "protocol")
+            protocol = span[1].strip('"') if span else ""
+            if re.fullmatch(r"[a-z0-9\-]{1,10}", protocol):
+                extra["ip_protocol"] = protocol
         elif rtype in TARGET_ATTACHMENT_TYPES:
             span = _top_value(body, "target_id")
             match = _REF_ONLY.fullmatch(span[1].strip()) if span else None

@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from . import name_templates
-from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES
+from .aws_terraform_wiring import DATA_STORES, DECLARED, IDENTITY_TYPES, NAMED_TYPES
 
 AWSSDK_REASONS = (
     "no_owner_lookup", "declared_name_dynamic", "test_double", "not_declared_in_registry",
@@ -82,6 +82,7 @@ _TYPES: dict[str, tuple[str, str]] = {
     **{t: (v[0], v[1]) for t, v in DECLARED.items()},
     **{t: (v[0], v[1]) for t, v in DATA_STORES.items()},
     **{t: (v[0], v[1]) for t, v in IDENTITY_TYPES.items()},
+    **{t: (v[0], v[1]) for t, v in NAMED_TYPES.items()},
     "aws_s3_bucket": ("s3", "bucket"),
 }
 #: Services that have some owner lookup (Terraform declaration or definition rules).

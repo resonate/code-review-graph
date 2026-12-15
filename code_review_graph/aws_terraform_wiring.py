@@ -68,6 +68,12 @@ IDENTITY_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_iam_role": ("sts", "role", "name"),
     "aws_iam_policy": ("iam", "policy", "name"),
 }
+#: Terraform type -> ``(service, target kind, name attribute)`` of a name other Terraform units
+#: look up or refer to (``terraform_refs``): a security group a service is placed in, a hosted
+#: zone a record is created in ... Declared like the resources above, with no wiring of their own.
+NAMED_TYPES: dict[str, tuple[str, str, str]] = {
+    "aws_security_group": ("ec2", "security-group", "name"),
+}
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {
     **{rtype: (v[0], v[1]) for rtype, v in DECLARED.items()},
@@ -83,7 +89,7 @@ MARKERS = (
     b"aws_apigatewayv2", b"aws_db_instance", b"aws_rds_cluster", b"aws_db_proxy",
     b"aws_elasticache_", b"aws_lb", b"aws_alb", b"aws_elb", b"aws_opensearch_domain",
     b"aws_elasticsearch_domain", b'"aws_ssm_parameter"', b'"aws_iam_role"',
-    b'"aws_iam_policy"',
+    b'"aws_iam_policy"', *(f'"{rtype}"'.encode() for rtype in NAMED_TYPES),
 )
 _MAX_TARGETS = 20
 
@@ -213,7 +219,7 @@ def scan_wiring(
     found: dict[tuple[str, str], str] = {
         ("aws_s3_bucket", label): name for label, name in bucket_names.items()
     }
-    declarable = {**DECLARED, **DATA_STORES, **IDENTITY_TYPES}
+    declarable = {**DECLARED, **DATA_STORES, **IDENTITY_TYPES, **NAMED_TYPES}
     for _start, rtype, label, attrs, _body in parsed:
         if rtype in declarable:
             _service, kind, attr = declarable[rtype]

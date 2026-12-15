@@ -298,3 +298,77 @@ def test_a_target_group_attachment_names_the_group_and_the_block_it_targets() ->
     # A written target group ARN is reduced to its name; the certificate ARN is not kept.
     assert one(edges, "target_group_arn", "aws_ecs_service").target.endswith(":example-green")
     no_values(edges, "111122223333", "0123456789abcdef", "certificate/")
+
+
+# -- Security groups --------------------------------------------------------------------------
+
+SECURITY_GROUPS = '''
+resource "aws_security_group" "app" {
+  name   = "example-app-sg"
+  vpc_id = "vpc-0123456789abcdef0"
+}
+data "aws_security_group" "shared" {
+  name = "example-shared-sg"
+}
+data "aws_security_group" "by_tag" {
+  tags = { Name = "example-tagged" }
+}
+data "aws_security_group" "by_filter" {
+  filter {
+    name   = "group-name"
+    values = ["example-filtered"]
+  }
+}
+resource "aws_vpc_security_group_ingress_rule" "from_shared" {
+  security_group_id            = aws_security_group.app.id
+  referenced_security_group_id = data.aws_security_group.shared.id
+  from_port                    = 8080
+  to_port                      = 8080
+  ip_protocol                  = "tcp"
+  cidr_ipv4                    = "10.0.0.0/16"
+}
+resource "aws_lambda_function" "worker" {
+  function_name = "example-worker"
+  vpc_config {
+    subnet_ids         = ["subnet-0123456789abcdef0"]
+    security_group_ids = [aws_security_group.app.id, "sg-0123456789abcdef0"]
+  }
+}
+resource "aws_ecs_service" "svc" {
+  name = "example-svc"
+  network_configuration {
+    security_groups = [data.aws_security_group.shared.id, data.aws_security_group.by_tag.id]
+  }
+}
+resource "aws_db_instance" "db" {
+  identifier             = "example-db"
+  vpc_security_group_ids = [aws_security_group.other_file.id]
+}
+'''
+
+
+def test_security_groups_join_by_name_through_block_references_only() -> None:
+    edges = edges_of(SECURITY_GROUPS)
+    assert refs(edges, "declare", "lookup", "reference") >= {
+        ("ec2", "example-app-sg", "declare", "", ""),
+        ("ec2", "example-shared-sg", "lookup", "data_lookup", ""),
+        ("ec2", "example-app-sg", "reference", "security_group_id",
+         "aws_vpc_security_group_ingress_rule"),
+        ("ec2", "example-shared-sg", "reference", "referenced_security_group_id",
+         "aws_vpc_security_group_ingress_rule"),
+        ("ec2", "example-app-sg", "reference", "security_group_ids", "aws_lambda_function"),
+        ("ec2", "example-shared-sg", "reference", "security_groups", "aws_ecs_service"),
+        # Declared in another file of the unit: named by the join.
+        ("ec2", "?", "reference", "vpc_security_group_ids", "aws_db_instance"),
+    }
+    groups = [e for e in edges if e.extra["service"] == "ec2"]
+    assert len(groups) == 7
+    # An sg- id, a lookup by tag and a lookup by filter name nothing.
+    stored = json.dumps([[e.target, e.extra] for e in groups])
+    for absent in ("sg-0123", "example-tagged", "example-filtered", "by_tag", "by_filter"):
+        assert absent not in stored
+    rule = one(edges, "security_group_id", "aws_vpc_security_group_ingress_rule")
+    assert (rule.extra["from_port"], rule.extra["to_port"], rule.extra["ip_protocol"]) == (
+        8080, 8080, "tcp",
+    )
+    no_values(edges, "10.0.0.0", "vpc-0123", "subnet-0123")
