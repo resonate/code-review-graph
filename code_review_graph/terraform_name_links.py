@@ -58,8 +58,8 @@ MAX_ROWS = 10
 MAX_TOUCHED = 5
 EXCLUSIVE_NOTE = (
     "An exclusive attachment (aws_iam_policy_attachment, managed_policy_arns, "
-    "*_policy_attachments_exclusive) detaches what it does not list, so it can remove an "
-    "attachment another unit makes."
+    "*_policy_attachments_exclusive, aws_iam_group_membership) removes what it does not list, "
+    "so it can undo an attachment or a membership another unit makes."
 )
 
 _PREFIX = "external:aws-"

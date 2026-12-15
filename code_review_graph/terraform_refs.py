@@ -81,6 +81,9 @@ LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
 HOSTED_ZONE: Target = ("route53", "hosted-zone")
+INSTANCE_PROFILE: Target = ("iam", "instance-profile")
+IAM_GROUP: Target = ("iam", "group")
+IAM_USER: Target = ("iam", "user")
 REST_API: Target = ("apigateway", "api")
 JOB_QUEUE: Target = ("batch", "job-queue")
 COMPUTE_ENVIRONMENT: Target = ("batch", "compute-environment")
@@ -110,6 +113,9 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_batch_job_queue": (JOB_QUEUE, ("name",)),
     "aws_batch_compute_environment": (COMPUTE_ENVIRONMENT, ("name", "compute_environment_name")),
     "aws_api_gateway_rest_api": (REST_API, ("name",)),
+    "aws_iam_instance_profile": (INSTANCE_PROFILE, ("name",)),
+    "aws_iam_group": (IAM_GROUP, ("group_name",)),
+    "aws_iam_user": (IAM_USER, ("user_name",)),
 }
 
 
@@ -180,6 +186,19 @@ RULES: dict[tuple[str, str], Rule] = {
     # part of; ``block_extra`` adds the path, the verb and the stage.
     ("*", "rest_api_id"): Rule(REST_API),
     ("aws_api_gateway_base_path_mapping", "api_id"): Rule(REST_API),
+    # Instance profiles, and who is in which IAM group. ``aws_iam_group_membership`` owns the
+    # whole member list of its group, so it is exclusive; ``aws_iam_user_group_membership`` is not.
+    ("*", "iam_instance_profile"): Rule(INSTANCE_PROFILE, plain=True),
+    ("*", "iam_instance_profile_arn"): Rule(INSTANCE_PROFILE),
+    ("*", "instance_profile"): Rule(INSTANCE_PROFILE, plain=True),
+    ("aws_iam_user_group_membership", "user"): Rule(IAM_USER, ATTACH, plain=True),
+    ("aws_iam_user_group_membership", "groups"): Rule(IAM_GROUP, ATTACH, plain=True),
+    ("aws_iam_group_membership", "group"): Rule(IAM_GROUP, ATTACH, plain=True, exclusive=True),
+    ("aws_iam_group_membership", "users"): Rule(IAM_USER, ATTACH, plain=True, exclusive=True),
+    ("aws_iam_group_policy_attachment", "group"): Rule(IAM_GROUP, plain=True),
+    ("aws_iam_group_policy", "group"): Rule(IAM_GROUP, plain=True),
+    ("aws_iam_user_policy_attachment", "user"): Rule(IAM_USER, plain=True),
+    ("aws_iam_user_policy", "user"): Rule(IAM_USER, plain=True),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -199,6 +218,9 @@ ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
     LOG_GROUP: ("logs", re.compile(r"^log-group:([^:*]+)(?::\*)?$")),
     JOB_QUEUE: ("batch", re.compile(r"^job-queue/([^/*]+)$")),
     COMPUTE_ENVIRONMENT: ("batch", re.compile(r"^compute-environment/([^/*]+)$")),
+    INSTANCE_PROFILE: ("iam", re.compile(r"^instance-profile/(?:[^/*]+/)*([^/*]+)$")),
+    IAM_GROUP: ("iam", re.compile(r"^group/(?:[^/*]+/)*([^/*]+)$")),
+    IAM_USER: ("iam", re.compile(r"^user/(?:[^/*]+/)*([^/*]+)$")),
 }
 LISTENER_TYPES = frozenset({"aws_lb_listener", "aws_alb_listener"})
 LISTENER_RULE_TYPES = frozenset({"aws_lb_listener_rule", "aws_alb_listener_rule"})
@@ -278,6 +300,7 @@ MARKERS = (
     b"aws_cloudwatch_log_group", b"aws_cloudwatch_metric_alarm", b"log_group_name",
     b"aws_batch_",
     b"aws_api_gateway_",
+    b"aws_iam_instance_profile", b"aws_iam_group", b"aws_iam_user", b"instance_profile",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -308,7 +331,8 @@ _FIELD_NAMES = {
 }
 #: Attributes of a block reference that stand for the resource itself.
 _SELF_ATTRS = frozenset(
-    {"arn", "id", "name", "zone_id", "arn_suffix"} | {spec[2] for spec in DECLARABLE.values()}
+    {"arn", "id", "name", "zone_id", "arn_suffix", "group_name", "user_name"}
+    | {spec[2] for spec in DECLARABLE.values()}
 )
 
 

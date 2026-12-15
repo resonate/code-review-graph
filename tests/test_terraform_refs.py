@@ -721,3 +721,92 @@ def test_rest_api_parts_are_edges_on_the_api_with_their_path_verb_and_stage() ->
     }
     # An API given by id is not named, so its stage has no edge.
     no_values(edges, "abcdef1234", "pinned", "dep123")
+
+
+# -- IAM instance profiles, groups and users --------------------------------------------------
+
+IDENTITIES = '''
+resource "aws_iam_instance_profile" "app" {
+  name = "example-app-profile"
+  role = aws_iam_role.app.name
+}
+resource "aws_iam_role" "app" {
+  name = "example-app-role"
+}
+data "aws_iam_instance_profile" "shared" {
+  name = "example-shared-profile"
+}
+resource "aws_instance" "box" {
+  ami                  = "ami-0123456789abcdef0"
+  iam_instance_profile = aws_iam_instance_profile.app.name
+}
+resource "aws_launch_template" "fleet" {
+  name = "example-fleet"
+  iam_instance_profile {
+    arn = data.aws_iam_instance_profile.shared.arn
+  }
+}
+resource "aws_iam_group" "devs" {
+  name = "example-developers"
+}
+data "aws_iam_group" "admins" {
+  group_name = "example-admins"
+}
+resource "aws_iam_user" "ci" {
+  name = "example-ci"
+}
+resource "aws_iam_user_group_membership" "ci" {
+  user   = aws_iam_user.ci.name
+  groups = [aws_iam_group.devs.name, "example-readers"]
+}
+resource "aws_iam_group_membership" "all_devs" {
+  name  = "example-all-devs"
+  group = aws_iam_group.devs.name
+  users = ["example-alice", aws_iam_user.ci.name]
+}
+resource "aws_iam_group_policy_attachment" "devs" {
+  group      = data.aws_iam_group.admins.group_name
+  policy_arn = "arn:aws:iam::111122223333:policy/ExampleReadOnlyPolicy"
+}
+data "aws_iam_policy_document" "trust" {
+  statement {
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::111122223333:user/example-ci"]
+    }
+  }
+}
+'''
+
+
+def test_instance_profiles_groups_and_users_join_by_name() -> None:
+    kinds = ("instance-profile", "group", "user")
+    edges = [e for e in edges_of(IDENTITIES) if e.extra["target_kind"] in kinds]
+    assert all(e.extra["service"] == "iam" for e in edges)
+    found = {
+        (e.extra["target_kind"], e.target.rsplit(":", 1)[-1], e.extra["operation"],
+         e.extra.get("reference", ""), e.extra.get("consumer_type", ""),
+         e.extra.get("exclusive", False))
+        for e in edges
+    }
+    assert found == {
+        ("instance-profile", "example-app-profile", "declare", "", "", False),
+        ("group", "example-developers", "declare", "", "", False),
+        ("user", "example-ci", "declare", "", "", False),
+        ("instance-profile", "example-shared-profile", "lookup", "data_lookup", "", False),
+        ("group", "example-admins", "lookup", "data_lookup", "", False),
+        ("instance-profile", "example-app-profile", "reference", "iam_instance_profile",
+         "aws_instance", False),
+        ("user", "example-ci", "attach", "user", "aws_iam_user_group_membership", False),
+        ("group", "example-developers", "attach", "groups", "aws_iam_user_group_membership",
+         False),
+        ("group", "example-readers", "attach", "groups", "aws_iam_user_group_membership", False),
+        # A group membership owns the whole member list of its group.
+        ("group", "example-developers", "attach", "group", "aws_iam_group_membership", True),
+        ("user", "example-alice", "attach", "users", "aws_iam_group_membership", True),
+        ("user", "example-ci", "attach", "users", "aws_iam_group_membership", True),
+        ("group", "example-admins", "reference", "group", "aws_iam_group_policy_attachment",
+         False),
+        ("user", "example-ci", "arn_reference", "policy_document",
+         "data.aws_iam_policy_document", False),
+    }

@@ -94,6 +94,11 @@
   `_deployment` and `_stage` is an edge on its API through `rest_api_id`, with the `route_path`
   built from the `path_part` chain written in the file, the `http_method`, the `status_code`
   and the `stage` name. An API given by id gets no edge.
+- Terraform `aws_iam_instance_profile`, `aws_iam_group` and `aws_iam_user` are declared by
+  `name` (service `iam`), with `data` lookups by name, `iam_instance_profile` references,
+  group and user policy attachments, their ARNs in policy documents, and memberships:
+  `aws_iam_user_group_membership` (`attach`) and `aws_iam_group_membership`, which owns the
+  whole member list of its group and so carries `exclusive: true`.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

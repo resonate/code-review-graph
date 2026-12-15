@@ -84,7 +84,10 @@ def _fresh_cache() -> None:
 
 def policy_edges(path: Path, source: str, root: Path | None = None) -> list[Any]:
     _nodes, edges = CodeParser(repo_root=root).parse_bytes(path, source.encode())
-    return [e for e in edges if e.kind == "REFERENCES" and e.target.startswith("external:aws-iam:")]
+    return [
+        e for e in edges if e.kind == "REFERENCES"
+        and e.target.startswith("external:aws-iam:") and e.extra["target_kind"] == "policy"
+    ]
 
 
 def facts(edges: list[Any]) -> set[tuple[str, str, str, bool]]:
@@ -334,7 +337,7 @@ def test_cross_repo_requests_terraform_lists_every_unit_of_a_shared_policy(world
     assert block["names_seen"] >= 2 and block["repos_read"] == 2
     policy = block["names"][0]
     assert policy["units"] == 3 and policy["repos"] == ["example-app", "example-policies"]
-    assert policy["exclusive"] is True and "detaches" in block["note"]
+    assert policy["exclusive"] is True and "removes what it does not list" in block["note"]
     first = policy["references"][0]
     assert first == {
         "repo": "example-app", "file": "stacks/app/iam.tf", "line": 4, "unit": "stacks/app",
