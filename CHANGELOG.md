@@ -46,6 +46,13 @@
   `matched_via` and `exclusive`), and `cross_repo_requests_tool origin=terraform` adds the same
   block for the names the selected repos share with another unit. Parse-time change: the index
   fingerprint moves, so repos need one reindex.
+- Terraform IAM roles join the same way (`external:aws-sts:<name>`): a `data "aws_iam_role"`
+  lookup by `name`, and `task_role_arn`, `execution_role_arn`, `role_arn` and `role` on any
+  `aws_` resource, with the resource type that runs as the role as `consumer_type`. A policy
+  document (`data "aws_iam_policy_document"`, or the body of an IAM policy, role or inline
+  policy) is read for the ARNs and block `.arn` references its `resources` and `principals`
+  name (`reference: policy_document`, `statement_field`); a wildcard, a service principal and a
+  service-linked role give no edge.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

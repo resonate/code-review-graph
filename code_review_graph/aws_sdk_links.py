@@ -68,7 +68,7 @@ _ROW_EXTRA = (
     "const_ref", "client_inferred", "constant", "client_factory", "parameter", "bound_via",
     "arg_form", "override_possible", "default_from", "target_alternatives", "env_key",
     "env_forms", "variable", "hops", "via_parameter", "call_sites", "reference",
-    "consumer_type", "exclusive",
+    "consumer_type", "exclusive", "statement_field",
 )
 #: What a client connection names besides the resource: never a user, password or query.
 _CONNECTION_FIELDS = (

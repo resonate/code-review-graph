@@ -11,6 +11,10 @@ expression is run). Three tables say where to look:
 * ``RULES``: an attribute of a ``resource`` block that names one, such as ``policy_arn`` of
   ``aws_iam_role_policy_attachment`` (operation ``attach``) or ``managed_policy_arns`` of
   ``aws_iam_role``. ``reference`` is the attribute, ``consumer_type`` the resource type;
+* a policy document (``data "aws_iam_policy_document"``, or the body of an IAM policy, role or
+  inline policy): each ARN or block ``.arn`` its ``resources`` and ``principals`` name
+  (operation ``arn_reference``, ``reference`` ``policy_document``, ``statement_field``). A
+  wildcard is not a name and a service principal is not an ARN, so neither gives an edge;
 * ``LOOSE_ARNS``: any other quoted ARN of the kind (operation ``arn_reference``, ``reference``
   ``arn_string``).
 
@@ -46,6 +50,7 @@ REF_OPS = frozenset({LOOKUP, ATTACH, REFERENCE, ARN_REFERENCE})
 
 Target = tuple[str, str]
 POLICY: Target = ("iam", "policy")
+ROLE: Target = ("sts", "role")
 
 #: Terraform type -> ``(service, kind, name attribute)`` of every block that declares a name.
 DECLARABLE: dict[str, tuple[str, str, str]] = {
@@ -54,6 +59,7 @@ DECLARABLE: dict[str, tuple[str, str, str]] = {
 #: ``data`` type -> ``(target, attributes that name it)``. ``arn`` takes an ARN, any other a name.
 DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_iam_policy": (POLICY, ("name", "arn")),
+    "aws_iam_role": (ROLE, ("name",)),
 }
 
 
@@ -82,14 +88,34 @@ RULES: dict[tuple[str, str], Rule] = {
         Rule(POLICY, ATTACH, exclusive=True),
     ("aws_iam_group_policy_attachments_exclusive", "policy_arns"):
         Rule(POLICY, ATTACH, exclusive=True),
+    # The role a task, function, state machine, event target ... runs as.
+    ("*", "task_role_arn"): Rule(ROLE),
+    ("*", "execution_role_arn"): Rule(ROLE),
+    ("*", "role_arn"): Rule(ROLE),
+    ("*", "role"): Rule(ROLE, plain=True),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
     POLICY: re.compile(r'"(arn:aws[a-z\-]*:iam::[^:"\s]*:policy/[^"\s]+)"'),
+    ROLE: re.compile(r'"(arn:aws[a-z\-]*:iam::[^:"\s]*:role/[^"\s]+)"'),
 }
+#: Target -> ``(ARN service, pattern of the resource part; group 1 is the name)`` for the kinds
+#: ``reduce_arn`` does not know. A path before an IAM name is dropped; a service-linked role
+#: is AWS's own, not one a repository declares.
+ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
+    ROLE: ("iam", re.compile(r"^role/(?!aws-service-role/|aws-reserved/)(?:[^/]+/)*([^/]+)$")),
+}
+#: Resource types whose body holds a policy document; with ``data "aws_iam_policy_document"``
+#: these are where any ARN (``resources``, ``principals``) is read as a reference.
+POLICY_BLOCKS = frozenset({
+    "aws_iam_policy", "aws_iam_role", "aws_iam_role_policy", "aws_iam_user_policy",
+    "aws_iam_group_policy",
+})
+POLICY_DOCUMENT = "aws_iam_policy_document"
 #: A file with none of these holds nothing this module reads.
 MARKERS = (
     b'"aws_iam_policy"', b"_policy_attachment", b"managed_policy_arns", b":policy/",
+    b"aws_iam_role", b"role_arn", b":role/", b"aws_iam_policy_document",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -106,6 +132,12 @@ _ITEM = re.compile(rf"(?P<string>{_STRING})|(?P<ref>{_REF})")
 _REF_ONLY = re.compile(_REF)
 _INTERPOLATED = re.compile(r'"\$\{[ \t]*([^"{}]+?)[ \t]*\}"')
 _COMMENT = re.compile(r"[ \t]+(?:#|//).*$")
+_STATEMENT_FIELD = re.compile(
+    r"\b(not_resources|resources|identifiers|NotResource|Resource|NotPrincipal|Principal)\b"
+)
+_FIELD_NAMES = {
+    "identifiers": "principals", "Principal": "principals", "NotPrincipal": "principals",
+}
 #: Attributes of a block reference that stand for the resource itself.
 _SELF_ATTRS = frozenset({"arn", "id", "name"})
 
@@ -138,10 +170,23 @@ def arn_name(target: Target, text: str) -> tuple[Optional[str], bool]:
         return None, True
     if "$" in parts[5] or "%" in parts[5]:
         return None, False
+    found = any_arn(text)
+    return (found[1] if found is not None and found[0] == target else None), True
+
+
+def any_arn(text: str) -> Optional[tuple[Target, str]]:
+    """``(target, name)`` of a written ARN of any kind this module knows, else ``None``."""
+    parts = text.split(":", 5)
+    if len(parts) != 6 or parts[0] != "arn" or "$" in parts[5] or "%" in parts[5]:
+        return None
     reduced = reduce_arn(text)
-    if reduced is not None and (reduced[0], reduced[1]) == target:
-        return reduced[2], True
-    return None, True
+    if reduced is not None:
+        return (reduced[0], reduced[1]), reduced[2]
+    for target, (service, pattern) in ARN_PATTERNS.items():
+        match = pattern.match(parts[5]) if parts[2] == service else None
+        if match:
+            return target, match.group(1)
+    return None
 
 
 def written_name(text: str, target: Target, plain: bool) -> tuple[Optional[str], bool]:
@@ -250,7 +295,7 @@ class Scan:
         self.line_of = line_of
         self.out = out
         self.val = val
-        self.name_ok = name_ok
+        self._name_ok = name_ok
         self.max_edges = max_edges
         #: ``(start, offset of the opening brace, type, label, body)`` of each ``data`` block.
         self.data_blocks = [
@@ -262,6 +307,13 @@ class Scan:
         #: Offsets of the strings an attribute rule or a lookup has read.
         self.taken: set[int] = set()
         self._starts = [b[0] for b in blocks]
+
+    def name_ok(self, kind: str, name: str) -> bool:
+        """Whether *name* can be a name of *kind*; a kind with no rule names nothing."""
+        try:
+            return bool(self._name_ok(kind, name))
+        except KeyError:
+            return False
 
     def name_blocks(self) -> None:
         """Read the written name of every declaring ``resource`` block."""
@@ -359,6 +411,50 @@ class Scan:
                     self.add(rule.target, rule.operation, match.group(1), named,
                              self.line_of(at), self.out.scopes.resource(rtype, label), extra)
 
+    def policy_documents(self) -> None:
+        """Every ARN and block ``.arn`` a policy document names (``resources``, ``principals``).
+
+        A wildcard is not a name, so it gives no edge; an S3 ARN is ``aws_sdk_calls``'s.
+        """
+        contexts = [
+            (end - len(body), body, rtype, self.out.scopes.resource(rtype, label))
+            for _start, end, rtype, label, body in self.blocks if rtype in POLICY_BLOCKS
+        ]
+        contexts += [
+            (open_at, body, f"data.{dtype}", None)
+            for _start, open_at, dtype, _label, body in self.data_blocks
+            if dtype == POLICY_DOCUMENT
+        ]
+        for open_at, body, consumer, source in contexts:
+            for item in _ITEM.finditer(body):
+                at = open_at + item.start()
+                if at in self.taken:
+                    continue
+                named: Optional[tuple[Optional[str], Optional[str]]] = None
+                text = item.group("string")
+                wrapped = _INTERPOLATED.fullmatch(text) if text is not None else None
+                if text is not None and wrapped is None:
+                    found = any_arn(text[1:-1]) if text.startswith('"arn:') else None
+                    if found is None or not self.name_ok(found[0][1], found[1]):
+                        continue
+                    target, named = found[0], (found[1], None)
+                else:
+                    raw = wrapped.group(1) if wrapped is not None else item.group("ref")
+                    ref = block_reference(raw) if raw.endswith(".arn") else None
+                    spec = DECLARABLE.get(ref[0]) if ref else None
+                    if ref is None or spec is None:
+                        continue
+                    target = (spec[0], spec[1])
+                    name = self.found.get(ref)
+                    named = (name, None) if name else (None, f"{ref[0]}.{ref[1]}")
+                self.taken.add(at)
+                fields = _STATEMENT_FIELD.findall(body[max(0, item.start() - 2000):item.start()])
+                extra: dict[str, Any] = {"consumer_type": consumer}
+                if fields:
+                    extra["statement_field"] = _FIELD_NAMES.get(fields[-1], "resources")
+                self.add(target, ARN_REFERENCE, "policy_document", named, self.line_of(at),
+                         source, extra)
+
     def loose_arns(self) -> None:
         """Every other quoted ARN of ``LOOSE_ARNS``."""
         for target, pattern in LOOSE_ARNS.items():
@@ -391,4 +487,5 @@ def scan_refs(
     scan.name_blocks()
     scan.lookups()
     scan.attributes()
+    scan.policy_documents()
     scan.loose_arns()
