@@ -1042,3 +1042,8 @@ def labelled_blocks(root: Any, block_type: str) -> list[tuple[tuple[str, ...], A
 def attribute_expression(body: Any, name: str) -> Optional[Any]:
     """Public form of :func:`_attribute_expression`."""
     return _attribute_expression(body, name)
+
+
+def list_items(expr: Any) -> list[Any]:
+    """The element expressions of a list written out (``[a, b]``); nothing otherwise."""
+    return TerragruntEvaluator._list_items(expr)[:MAX_LIST_ITEMS]

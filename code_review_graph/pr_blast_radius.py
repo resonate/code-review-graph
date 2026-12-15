@@ -980,6 +980,9 @@ class FileReport:
     added_bases: list[str] = field(default_factory=list)
     #: Lines of the file at the head (0 when it was not read).
     lines: int = 0
+    #: For a ``.tf`` file: the resources it declares or names at the head, as
+    #: ``terraform_name_links`` rows (joined to the other units by ``pr_blast_radius_tool``).
+    terraform_rows: list[dict[str, Any]] = field(default_factory=list)
     #: Changed functions whose parameters or return type differ from the base's.
     signature_changed: list[str] = field(default_factory=list)
     #: Removed symbol name to the base-graph qualified names it had.
@@ -1443,6 +1446,10 @@ def analyse(
                     head_symbols = [n for n in nodes if n.kind in _SYMBOL_KINDS]
                     head_endpoints = [n for n in nodes if n.kind == "Endpoint"]
                     head_endpoint_nodes.extend(_as_graph_node(n) for n in head_endpoints)
+                    if change.path.endswith(".tf"):
+                        from .terraform_name_links import rows_from_edges
+
+                        report.terraform_rows = rows_from_edges(edges, change.path)
         if not report.parsed:
             reports.append(report)
             continue

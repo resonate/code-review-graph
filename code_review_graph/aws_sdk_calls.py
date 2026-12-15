@@ -44,6 +44,7 @@ from typing import Any, NamedTuple, Optional
 
 from . import aws_terraform_wiring as _wiring
 from . import terraform_names as _tfnames
+from . import terraform_refs as _tfrefs
 from .config_keys import normalize_spring_config_key
 from .infra_references import aws_external_target, reduce_arn, reduce_env_literal
 from .java_config_hops import follow, getter_chain
@@ -405,6 +406,7 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
     "job-queue": re.compile(r"^[A-Za-z0-9_\-]{1,128}$"),
     "batch-job": re.compile(r"^[A-Za-z0-9\-]{1,128}$"),
     "role": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,64}$"),
+    "policy": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
 }
 #: ARN resource prefix per kind for services ``reduce_arn`` does not know.
 _OWN_ARN = {
@@ -2458,7 +2460,8 @@ def _resource_blocks(text: str) -> list[tuple[int, int, str, str, str]]:
 def _scan_terraform(text: str, out: _Out) -> None:
     text = text[:_MAX_TEXT]
     wiring = any(m.decode() in text for m in _wiring.MARKERS)
-    if "aws_s3_bucket" not in text and ":s3:::" not in text and not wiring:
+    refs = any(m.decode() in text for m in _tfrefs.MARKERS)
+    if "aws_s3_bucket" not in text and ":s3:::" not in text and not wiring and not refs:
         return
     starts = _line_starts(text)
 
@@ -2476,6 +2479,11 @@ def _scan_terraform(text: str, out: _Out) -> None:
         _wiring.scan_wiring(
             blocks, labels, line_of, out, Val, lambda kind, name: bool(_NAME_RE[kind].match(name)),
             _MAX_EDGES_PER_FILE,
+        )
+    if refs:
+        _tfrefs.scan_refs(
+            text, blocks, _block, line_of, out, Val,
+            lambda kind, name: bool(_NAME_RE[kind].match(name)), _MAX_EDGES_PER_FILE,
         )
     for start, _end, rtype, label, body in blocks:
         if len(out.edges) >= _MAX_EDGES_PER_FILE:
@@ -2540,7 +2548,9 @@ def aws_sdk_edges(
 
         wants_sdk = repo_root is not None and any(p.search(source) for p in PYTHON_PATTERNS)
     wants_uri = (suffix in _URI_SUFFIXES or is_workflow) and b"s3" in source
-    wants_tf = suffix == ".tf" and any(m in source for m in _wiring.MARKERS)
+    wants_tf = suffix == ".tf" and any(
+        m in source for m in (*_wiring.MARKERS, *_tfrefs.MARKERS)
+    )
     wants_names = suffix == ".tf" and repo_root is not None and _tfnames.wants(source)
     from . import data_store_calls as _stores
 

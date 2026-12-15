@@ -5,7 +5,9 @@ rest of the wiring from the ``resource`` blocks of a ``.tf`` file, with the same
 are written out, never a value, no expression is run):
 
 * **Declarations** of a queue, topic, Lambda function, DynamoDB table, EventBridge rule or
-  EventBridge Scheduler schedule: an edge of operation ``declare``. A rule or schedule keeps its
+  EventBridge Scheduler schedule (and the names of ``IDENTITY_TYPES``: an SSM parameter, an IAM
+  role, a customer managed IAM policy): an edge of operation ``declare``. A rule or schedule
+  keeps its
   schedule expression (``cron(...)`` or ``rate(...)``), a rule its event pattern's ``source``
   values, and a queue the name of its dead-letter queue.
 * **Triggers**: a Lambda event source mapping (queue, stream or table to function), an SNS
@@ -57,12 +59,14 @@ DATA_STORES: dict[str, tuple[str, str, str]] = {
     "aws_elasticsearch_domain": ("es", "search-domain", "domain_name"),
 }
 #: Terraform type -> ``(service, target kind, name attribute)`` of a name application code looks up
-#: by string: an SSM parameter (``get_parameter``) and an IAM role (``sts.assume_role`` names it by
-#: ARN). Declared like the resources above, but not in ``DECLARED`` or ``REF_TYPES``: no trigger
-#: or notification wiring points at them.
+#: by string: an SSM parameter (``get_parameter``), an IAM role (``sts.assume_role`` names it by
+#: ARN) and a customer managed IAM policy (another unit looks it up or attaches it by name or
+#: ARN, see ``terraform_refs``). Declared like the resources above, but not in ``DECLARED`` or
+#: ``REF_TYPES``: no trigger or notification wiring points at them.
 IDENTITY_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_ssm_parameter": ("ssm", "parameter", "name"),
     "aws_iam_role": ("sts", "role", "name"),
+    "aws_iam_policy": ("iam", "policy", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {
@@ -79,6 +83,7 @@ MARKERS = (
     b"aws_apigatewayv2", b"aws_db_instance", b"aws_rds_cluster", b"aws_db_proxy",
     b"aws_elasticache_", b"aws_lb", b"aws_alb", b"aws_elb", b"aws_opensearch_domain",
     b"aws_elasticsearch_domain", b'"aws_ssm_parameter"', b'"aws_iam_role"',
+    b'"aws_iam_policy"',
 )
 _MAX_TARGETS = 20
 

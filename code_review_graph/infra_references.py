@@ -429,9 +429,11 @@ _ARN_RESOURCES: dict[str, tuple[tuple[str, str], ...]] = {
     "batch": (("job-definition/", "job-definition"),),
     "glue": (("job/", "job"),),
     "codebuild": (("project/", "project"),),
+    "iam": (("policy/", "policy"),),
 }
 _ARN_PARTITIONS = frozenset({"aws", "aws-us-gov", "aws-cn"})
 _AWS_NAME = re.compile(r"^[A-Za-z0-9_.\-]{1,256}$")
+_IAM_POLICY_NAME = re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$")
 _PLACEHOLDER_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\-]{0,127}$")
 _SECRET_KEY = re.compile(
     r"secret|passw|token|credential|api[_-]?key|private[_-]?key|access[_-]?key", re.IGNORECASE,
@@ -453,7 +455,9 @@ def reduce_arn(value: str) -> Optional[tuple[str, str, str]]:
 
     The account id and the region are dropped and may be anything, including a part that
     could not be evaluated. The partition, the service and the name must be literal. A
-    version, alias or revision after the name is dropped.
+    version, alias or revision after the name is dropped, and so is the path before the name
+    of an IAM policy. An AWS managed policy (account ``aws``) is not reduced: no repository
+    declares it.
     """
     parts = value.strip().split(":", 5)
     if len(parts) != 6 or parts[0] != "arn" or parts[1] not in _ARN_PARTITIONS:
@@ -468,6 +472,11 @@ def reduce_arn(value: str) -> Optional[tuple[str, str, str]]:
             name = name.split(":", 1)[0]
         elif kind == "table":
             name = name.split("/", 1)[0]
+        elif kind == "policy":
+            if parts[4] == "aws":
+                return None
+            name = name.rsplit("/", 1)[-1]
+            return (service, kind, name) if _IAM_POLICY_NAME.match(name) else None
         if _AWS_NAME.match(name):
             return service, kind, name
         return None

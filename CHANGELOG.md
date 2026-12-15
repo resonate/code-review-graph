@@ -27,6 +27,25 @@
 
 ### Added
 
+- Terraform units that name the same resource are joined by that name, across units and repos,
+  starting with IAM policies. An `aws_iam_policy` with a written (or statically evaluated) name
+  is a `declare` edge (service `iam`, kind `policy`), and each place another file names a policy
+  is an edge to the same `external:aws-iam:<name>` (`terraform_refs.py`): a
+  `data "aws_iam_policy"` block by `name` or `arn` (`lookup`), `policy_arn` of
+  `aws_iam_role_policy_attachment` (and the user and group variants) and of
+  `aws_iam_policy_attachment`, `managed_policy_arns` of `aws_iam_role` (`attach`, with the
+  attribute as `reference` and the resource type as `consumer_type`), and any other
+  `arn:aws:iam::<account>:policy/<name>` string (`arn_reference`). The account id is ignored, a
+  path before the name is dropped, an AWS managed policy (account `aws`) gets no edge, a
+  reference such as `aws_iam_policy.<label>.arn` is named from the block in the same directory,
+  and a name that cannot be reduced gives no edge. Attachments that detach what they do not
+  list (`aws_iam_policy_attachment`, `managed_policy_arns`, `*_policy_attachments_exclusive`)
+  carry `exclusive: true`. `pr_blast_radius_tool` adds `terraform_name_links` for the `.tf`
+  files a pull request changes (per name they touch, the other units that declare or reference
+  it, in this repo and the other registered repos, with `repo`, `file`, `reference`,
+  `matched_via` and `exclusive`), and `cross_repo_requests_tool origin=terraform` adds the same
+  block for the names the selected repos share with another unit. Parse-time change: the index
+  fingerprint moves, so repos need one reindex.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.
