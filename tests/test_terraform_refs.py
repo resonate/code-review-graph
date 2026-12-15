@@ -8,6 +8,7 @@ of ``?`` is a reference to a block that is not in the file, kept for the query-t
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -969,3 +970,40 @@ resource "aws_wafv2_web_acl" "nobody" {
         ("logs", "/example/example-app", "declare", "", ""),
     }
     assert all(e.extra["name_evaluated"] for e in edges)
+
+
+# -- Long lines -------------------------------------------------------------------------------
+
+
+def test_a_long_run_of_blanks_in_a_value_does_not_stall_the_parse() -> None:
+    """A value line padded with thousands of blanks is read in linear time.
+
+    The line readers once used a lazy group followed by blank-matching groups, which
+    backtracked cubically on such a line: a 2,000-blank dimension took about nine seconds, and
+    this whole file, with its thirty-thousand-blank attribute lines, took about ten.
+    """
+    pad = " " * 900  # two padded lines still fit the 2,000-character dimensions body
+    source = (
+        'resource "aws_cloudwatch_metric_alarm" "padded" {\n'
+        '  alarm_name = "example-padded"\n'
+        '  namespace  = "AWS/SQS"\n'
+        "  dimensions = {\n"
+        f'    QueueName = "example-jobs"{pad},\n'
+        f"    FunctionName = broken{pad}value\n"
+        "  }\n"
+        "}\n"
+        'resource "aws_service_discovery_service" "padded" {\n'
+        '  name = "orders"\n'
+        f'  namespace_id = aws_service_discovery_private_dns_namespace.own.id{" " * 30000}x\n'
+        "}\n"
+        'resource "aws_service_discovery_service" "commented" {\n'
+        '  name = "billing"\n'
+        f'  namespace_id = "ns-0123456789abcdef"{" " * 30000}# a comment\n'
+        "}\n"
+    )
+    started = time.perf_counter()
+    edges = edges_of(source)
+    assert time.perf_counter() - started < 5.0
+    # The well-formed padded dimension still names its queue.
+    alarm = "aws_cloudwatch_metric_alarm"
+    assert ("sqs", "example-jobs", "reference", "dimensions", alarm) in refs(edges)

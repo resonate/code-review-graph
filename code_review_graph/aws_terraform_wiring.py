@@ -115,9 +115,13 @@ MARKERS = (
 )
 _MAX_TARGETS = 20
 
-_ATTR_LINE = re.compile(r"^[ \t]*([A-Za-z_][\w\-]*)[ \t]*=[ \t]*(\S.*?)[ \t]*$")
+#: The value runs to the end of the line and the caller strips it; a lazy group followed by
+#: ``[ \t]*$`` backtracks quadratically on a long run of blanks.
+_ATTR_LINE = re.compile(r"^[ \t]*([A-Za-z_][\w\-]*)[ \t]*=[ \t]*(\S[^\n]*)")
 _STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
-_COMMENT = re.compile(r"[ \t]+(?:#|//).*$")
+#: The lookbehind makes only the start of a run of blanks a candidate, so a long run is
+#: scanned once, not once per position.
+_COMMENT = re.compile(r"(?<![ \t])[ \t]+(?:#|//).*$")
 _LITERAL = re.compile(r'"([^"\n$]*)"')
 _INTERP = re.compile(r'"\$\{(.+)\}"')
 _REF = re.compile(

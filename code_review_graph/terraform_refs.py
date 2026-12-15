@@ -257,9 +257,9 @@ POLICY_DOCUMENT = "aws_iam_policy_document"
 #: and producer edges of application code use, so the declaration meets its users on one node.
 #: A Cloud Map service is known as ``<service>.<namespace>``, the name clients resolve.
 DISCOVERY_SERVICE_TYPE = "aws_service_discovery_service"
-_NAMESPACE_ID = re.compile(
-    r"^[ \t]*namespace_id[ \t]*=[ \t]*(?P<value>\S.*?)[ \t]*$", re.M,
-)
+#: The value runs to the end of the line; trailing blanks are stripped in Python, because a
+#: lazy group followed by ``[ \t]*$`` backtracks quadratically on a long run of blanks.
+_NAMESPACE_ID = re.compile(r"^[ \t]*namespace_id[ \t]*=[ \t]*(?P<value>\S[^\n]*)", re.M)
 ALARM_TYPE = "aws_cloudwatch_metric_alarm"
 #: ``(metric namespace, dimension)`` -> the resource the dimension's value names. A dimension
 #: of any other namespace, or one whose value is an id, is not read.
@@ -280,9 +280,14 @@ DIMENSIONS: dict[tuple[str, str], Target] = {
     ("AWS/NetworkELB", "TargetGroup"): TARGET_GROUP,
 }
 _DIMENSIONS = re.compile(r"\bdimensions[ \t]*=[ \t]*\{([^{}]{0,2000})\}")
-_DIMENSION = re.compile(
-    r"^[ \t]*\"?([A-Za-z][A-Za-z0-9]{0,63})\"?[ \t]*=[ \t]*(\S.*?)[ \t]*,?[ \t]*$", re.M,
-)
+#: As ``_NAMESPACE_ID``: the value runs to the end of the line and the trailing blanks and
+#: comma are stripped in Python (``_dimension_value``), not matched with a lazy group.
+_DIMENSION = re.compile(r"^[ \t]*\"?([A-Za-z][A-Za-z0-9]{0,63})\"?[ \t]*=[ \t]*(\S[^\n]*)", re.M)
+
+
+def _dimension_value(raw: str) -> str:
+    """A dimension's value without its trailing blanks and the comma after it."""
+    return raw.rstrip(" \t").rstrip(",").rstrip(" \t")
 _METRIC_NAMESPACE = re.compile(r"\bnamespace[ \t]*=[ \t]*\"(AWS/[A-Za-z0-9]{1,40})\"")
 API_RESOURCE = "aws_api_gateway_resource"
 API_STAGED = frozenset({"aws_api_gateway_stage", "aws_api_gateway_deployment"})
@@ -332,7 +337,9 @@ _REF = (
 _ITEM = re.compile(rf"(?P<string>{_STRING})|(?P<ref>{_REF})")
 _REF_ONLY = re.compile(_REF)
 _INTERPOLATED = re.compile(r'"\$\{[ \t]*([^"{}]+?)[ \t]*\}"')
-_COMMENT = re.compile(r"[ \t]+(?:#|//).*$")
+#: The lookbehind makes only the start of a run of blanks a candidate, so a long run is
+#: scanned once, not once per position.
+_COMMENT = re.compile(r"(?<![ \t])[ \t]+(?:#|//).*$")
 _STATEMENT_FIELD = re.compile(
     r"\b(not_resources|resources|identifiers|values|NotResource|Resource|NotPrincipal|Principal"
     r"|Condition)\b"
@@ -808,7 +815,10 @@ class Scan:
             item = _ITEM.fullmatch(span[1]) if span else None
             name = item.group("string")[1:-1] if item and item.group("string") else ""
             where = _NAMESPACE_ID.search(body)
-            ref = _ITEM.fullmatch(_COMMENT.sub("", where.group("value"))) if where else None
+            ref = (
+                _ITEM.fullmatch(_COMMENT.sub("", where.group("value")).rstrip(" \t"))
+                if where else None
+            )
             named = self.reduce(ref, NAMESPACE, False) if ref is not None else None
             if not name or "$" in name or named is None or not named[0]:
                 continue
@@ -838,7 +848,9 @@ class Scan:
                 space = spaces[-1] if spaces else (first.group(1) if first else None)
                 for entry in _DIMENSION.finditer(found.group(1)):
                     target = DIMENSIONS.get((space or "", entry.group(1)))
-                    item = _ITEM.fullmatch(_COMMENT.sub("", entry.group(2)))
+                    item = _ITEM.fullmatch(
+                        _dimension_value(_COMMENT.sub("", entry.group(2)))
+                    )
                     if target is None or item is None:
                         continue
                     at = open_at + found.start(1) + entry.start(2)
