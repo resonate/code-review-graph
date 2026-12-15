@@ -69,6 +69,7 @@ _ROW_EXTRA = (
     "arg_form", "override_possible", "default_from", "target_alternatives", "env_key",
     "env_forms", "variable", "hops", "via_parameter", "call_sites", "reference",
     "consumer_type", "exclusive", "statement_field",
+    "route_path", "http_method", "status_code", "stage",
     "dimension",
     "namespace",
     "from_port", "to_port", "ip_protocol",

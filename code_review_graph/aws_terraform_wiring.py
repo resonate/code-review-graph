@@ -83,6 +83,7 @@ NAMED_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_cloudwatch_composite_alarm": ("cloudwatch", "alarm", "alarm_name"),
     "aws_batch_job_queue": ("batch", "job-queue", "name"),
     "aws_batch_compute_environment": ("batch", "compute-environment", "name"),
+    "aws_api_gateway_rest_api": ("apigateway", "api", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {

@@ -631,3 +631,93 @@ def test_batch_job_queues_and_compute_environments_join_by_name() -> None:
     }
     kinds = {e.target.rsplit(":", 1)[-1]: e.extra["target_kind"] for e in edges}
     assert kinds["example-spot"] == "compute-environment" and kinds["example-jobs"] == "job-queue"
+
+
+# -- API Gateway REST APIs --------------------------------------------------------------------
+
+REST_API = '''
+resource "aws_api_gateway_rest_api" "public" {
+  name = "example-public-api"
+}
+resource "aws_api_gateway_resource" "orders" {
+  rest_api_id = aws_api_gateway_rest_api.public.id
+  parent_id   = aws_api_gateway_rest_api.public.root_resource_id
+  path_part   = "orders"
+}
+resource "aws_api_gateway_resource" "order" {
+  rest_api_id = aws_api_gateway_rest_api.public.id
+  parent_id   = aws_api_gateway_resource.orders.id
+  path_part   = "{id}"
+}
+resource "aws_api_gateway_method" "get_order" {
+  rest_api_id   = aws_api_gateway_rest_api.public.id
+  resource_id   = aws_api_gateway_resource.order.id
+  http_method   = "GET"
+  authorization = "NONE"
+}
+resource "aws_api_gateway_method_response" "ok" {
+  rest_api_id = aws_api_gateway_rest_api.public.id
+  resource_id = aws_api_gateway_resource.order.id
+  http_method = aws_api_gateway_method.get_order.http_method
+  status_code = "200"
+}
+resource "aws_api_gateway_integration" "get_order" {
+  rest_api_id             = aws_api_gateway_rest_api.public.id
+  resource_id             = aws_api_gateway_resource.order.id
+  http_method             = aws_api_gateway_method.get_order.http_method
+  integration_http_method = "POST"
+  type                    = "AWS_PROXY"
+  uri                     = aws_lambda_function.orders.invoke_arn
+}
+resource "aws_lambda_function" "orders" {
+  function_name = "example-orders"
+}
+resource "aws_api_gateway_deployment" "current" {
+  rest_api_id = aws_api_gateway_rest_api.public.id
+}
+resource "aws_api_gateway_stage" "live" {
+  rest_api_id   = aws_api_gateway_rest_api.public.id
+  deployment_id = aws_api_gateway_deployment.current.id
+  stage_name    = "live"
+}
+data "aws_api_gateway_rest_api" "partner" {
+  name = "example-partner-api"
+}
+resource "aws_api_gateway_resource" "hook" {
+  rest_api_id = data.aws_api_gateway_rest_api.partner.id
+  parent_id   = data.aws_api_gateway_rest_api.partner.root_resource_id
+  path_part   = "hook"
+}
+resource "aws_api_gateway_stage" "pinned" {
+  rest_api_id   = "abcdef1234"
+  deployment_id = "dep123"
+  stage_name    = "pinned"
+}
+'''
+
+
+def test_rest_api_parts_are_edges_on_the_api_with_their_path_verb_and_stage() -> None:
+    edges = [e for e in edges_of(REST_API) if e.extra["service"] == "apigateway"]
+    assert refs(edges, "declare", "lookup") == {
+        ("apigateway", "example-public-api", "declare", "", ""),
+        ("apigateway", "example-partner-api", "lookup", "data_lookup", ""),
+    }
+    parts = {
+        (e.extra["consumer_type"].replace("aws_api_gateway_", ""), e.target.rsplit(":", 1)[-1],
+         e.extra.get("route_path"), e.extra.get("http_method"), e.extra.get("status_code"),
+         e.extra.get("stage"))
+        for e in edges if e.extra["operation"] == "reference"
+    }
+    public, partner = "example-public-api", "example-partner-api"
+    assert parts == {
+        ("resource", public, "/orders", None, None, None),
+        ("resource", public, "/orders/{id}", None, None, None),
+        ("method", public, "/orders/{id}", "GET", None, None),
+        ("method_response", public, "/orders/{id}", "GET", 200, None),
+        ("integration", public, "/orders/{id}", "GET", None, None),
+        ("deployment", public, None, None, None, None),
+        ("stage", public, None, None, None, "live"),
+        ("resource", partner, "/hook", None, None, None),
+    }
+    # An API given by id is not named, so its stage has no edge.
+    no_values(edges, "abcdef1234", "pinned", "dep123")

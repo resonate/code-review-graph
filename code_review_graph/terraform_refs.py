@@ -36,6 +36,11 @@ An ``aws_cloudwatch_metric_alarm`` names what it watches through its ``dimension
 resource a dimension of a known AWS metric namespace names, ``DIMENSIONS``) and the SNS topics
 of its ``alarm_actions``, ``ok_actions`` and ``insufficient_data_actions``.
 
+A REST API (``aws_api_gateway_rest_api``) is declared by ``name``; each resource, method,
+method response, integration, deployment and stage is an edge on it through ``rest_api_id``,
+with the ``route_path`` built from the ``path_part`` chain written in the file, the
+``http_method``, the ``status_code`` and the ``stage`` name.
+
 A ``kafka_topic`` (Kafka provider) with a written ``name`` is a ``declare`` edge to
 ``kafka:<name>``, the node the Kafka listener and producer edges of application code point at.
 
@@ -76,6 +81,7 @@ LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
 HOSTED_ZONE: Target = ("route53", "hosted-zone")
+REST_API: Target = ("apigateway", "api")
 JOB_QUEUE: Target = ("batch", "job-queue")
 COMPUTE_ENVIRONMENT: Target = ("batch", "compute-environment")
 LOG_GROUP: Target = ("logs", "log-group")
@@ -103,6 +109,7 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_cloudwatch_log_group": (LOG_GROUP, ("name",)),
     "aws_batch_job_queue": (JOB_QUEUE, ("name",)),
     "aws_batch_compute_environment": (COMPUTE_ENVIRONMENT, ("name", "compute_environment_name")),
+    "aws_api_gateway_rest_api": (REST_API, ("name",)),
 }
 
 
@@ -169,6 +176,10 @@ RULES: dict[tuple[str, str], Rule] = {
     ("aws_batch_job_queue", "compute_environment"): Rule(COMPUTE_ENVIRONMENT),
     ("*", "job_queue"): Rule(JOB_QUEUE, plain=True),
     ("*", "job_queue_arn"): Rule(JOB_QUEUE),
+    # The REST API a resource, method, method response, integration, deployment or stage is
+    # part of; ``block_extra`` adds the path, the verb and the stage.
+    ("*", "rest_api_id"): Rule(REST_API),
+    ("aws_api_gateway_base_path_mapping", "api_id"): Rule(REST_API),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -236,6 +247,21 @@ _DIMENSION = re.compile(
     r"^[ \t]*\"?([A-Za-z][A-Za-z0-9]{0,63})\"?[ \t]*=[ \t]*(\S.*?)[ \t]*,?[ \t]*$", re.M,
 )
 _METRIC_NAMESPACE = re.compile(r"\bnamespace[ \t]*=[ \t]*\"(AWS/[A-Za-z0-9]{1,40})\"")
+API_RESOURCE = "aws_api_gateway_resource"
+API_STAGED = frozenset({"aws_api_gateway_stage", "aws_api_gateway_deployment"})
+API_ROUTED = frozenset({
+    "aws_api_gateway_method", "aws_api_gateway_method_response", "aws_api_gateway_integration",
+    "aws_api_gateway_integration_response",
+})
+_API_PARENT = re.compile(
+    r"(?:data\.)?aws_api_gateway_(?:resource\.(?P<resource>[A-Za-z0-9_\-]+)\.id"
+    r"|rest_api\.[A-Za-z0-9_\-]+\.root_resource_id)"
+)
+_API_METHOD_REF = re.compile(r"aws_api_gateway_method\.([A-Za-z0-9_\-]+)\.http_method")
+_PATH_PART = re.compile(r"[A-Za-z0-9._\-+{}]{1,128}")
+_HTTP_METHOD = re.compile(r"[A-Z]{3,7}")
+_STAGE_NAME = re.compile(r"[A-Za-z0-9_\-]{1,128}")
+_MAX_PATH_DEPTH = 12
 KAFKA_TOPIC = "kafka_topic"
 KAFKA_PREFIX = "kafka:"
 KAFKA_RESOLUTION = "terraform_kafka_topic"
@@ -251,6 +277,7 @@ MARKERS = (
     b"aws_service_discovery_",
     b"aws_cloudwatch_log_group", b"aws_cloudwatch_metric_alarm", b"log_group_name",
     b"aws_batch_",
+    b"aws_api_gateway_",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -452,6 +479,7 @@ class Scan:
         #: ``(type, label)`` of a listener block -> ``(load balancer name or None, port)``.
         self.listeners: dict[tuple[str, str], tuple[Optional[str], Optional[int]]] = {}
         self._nameless: Optional[set[tuple[str, str]]] = None
+        self._api: Optional[tuple[dict[str, tuple[str, str]], dict[str, str]]] = None
         self._starts = [b[0] for b in blocks]
 
     def name_ok(self, kind: str, name: str) -> bool:
@@ -580,9 +608,77 @@ class Scan:
                 self.add(LOAD_BALANCER, LOOKUP, "data_lookup", named, self.line_of(start),
                          None, extra)
 
+    def literal(self, body: str, attr: str, pattern: re.Pattern[str]) -> Optional[str]:
+        """The quoted top-level *attr* of *body* when all of it matches *pattern*."""
+        span = _top_value(body, attr)
+        text = span[1] if span else ""
+        inside = text[1:-1] if len(text) > 1 and text[0] == text[-1] == '"' else ""
+        return inside if inside and pattern.fullmatch(inside) else None
+
+    def api_tables(self) -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+        """REST API ``resource label -> (path part, parent)`` and ``method label -> verb``."""
+        if self._api is None:
+            parts: dict[str, tuple[str, str]] = {}
+            verbs: dict[str, str] = {}
+            for _start, _end, rtype, label, body in self.blocks:
+                if rtype == API_RESOURCE:
+                    part = self.literal(body, "path_part", _PATH_PART)
+                    span = _top_value(body, "parent_id")
+                    parent = _API_PARENT.fullmatch(span[1].strip()) if span else None
+                    if part and parent:
+                        parts[label] = (part, parent.group("resource") or "")
+                elif rtype == "aws_api_gateway_method":
+                    verb = self.literal(body, "http_method", _HTTP_METHOD)
+                    if verb:
+                        verbs[label] = verb
+            self._api = (parts, verbs)
+        return self._api
+
+    def api_path(self, label: str) -> Optional[str]:
+        """The full path of the REST API resource *label*, when every part is written."""
+        parts, _verbs = self.api_tables()
+        found: list[str] = []
+        while label:
+            if label not in parts or len(found) >= _MAX_PATH_DEPTH:
+                return None
+            part, label = parts[label]
+            found.append(part)
+        return "/" + "/".join(reversed(found))
+
+    def api_extra(self, rtype: str, label: str, body: str) -> dict[str, Any]:
+        """The path, verb, status and stage of a REST API block."""
+        extra: dict[str, Any] = {}
+        if rtype == API_RESOURCE:
+            path = self.api_path(label)
+        else:
+            span = _top_value(body, "resource_id")
+            where = _API_PARENT.fullmatch(span[1].strip()) if span else None
+            path = None
+            if where:
+                path = self.api_path(where.group("resource")) if where.group("resource") else "/"
+        if path:
+            extra["route_path"] = path
+        if rtype in API_ROUTED:
+            verb = self.literal(body, "http_method", _HTTP_METHOD)
+            span = _top_value(body, "http_method")
+            via = _API_METHOD_REF.fullmatch(span[1].strip()) if span and not verb else None
+            verb = verb or (self.api_tables()[1].get(via.group(1)) if via else None)
+            if verb:
+                extra["http_method"] = verb
+            status = self.number(body, "status_code", 599)
+            if status is not None:
+                extra["status_code"] = status
+        if rtype in API_STAGED:
+            stage = self.literal(body, "stage_name", _STAGE_NAME)
+            if stage:
+                extra["stage"] = stage
+        return extra
+
     def block_extra(self, rtype: str, label: str, body: str) -> dict[str, Any]:
         """What a listener, a listener rule or a target attachment adds to its edges."""
         extra: dict[str, Any] = {}
+        if rtype.startswith("aws_api_gateway_"):
+            return self.api_extra(rtype, label, body)
         if rtype in LISTENER_TYPES:
             port = self.number(body, "port")
             if port is not None:
