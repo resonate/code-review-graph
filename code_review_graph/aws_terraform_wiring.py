@@ -88,6 +88,13 @@ NAMED_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_iam_group": ("iam", "group", "name"),
     "aws_iam_user": ("iam", "user", "name"),
     "aws_kms_alias": ("kms", "alias", "name"),
+    # Declared by name only. ``aws_acm_certificate`` (a domain, which is not a name of the
+    # certificate), ``aws_vpc_endpoint`` (a service name many endpoints share) and
+    # ``aws_kms_key`` have no name of their own, so they are not here.
+    "aws_wafv2_web_acl": ("wafv2", "web-acl", "name"),
+    "aws_wafv2_ip_set": ("wafv2", "ip-set", "name"),
+    "aws_athena_workgroup": ("athena", "workgroup", "name"),
+    "aws_emr_security_configuration": ("emr", "security-configuration", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {

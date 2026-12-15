@@ -104,6 +104,9 @@
   `kms_key_id` / `kms_master_key_id` / `kms_key_arn` attributes and `alias/<name>` strings in a
   policy document are references to it. `aws_kms_key` has no name and is not declared; a key
   id or key ARN gives no edge.
+- Terraform `aws_wafv2_web_acl`, `aws_wafv2_ip_set`, `aws_athena_workgroup` and
+  `aws_emr_security_configuration` are declared by `name`. `aws_acm_certificate`,
+  `aws_vpc_endpoint` and `aws_kms_key` have no name of their own and are not declared.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

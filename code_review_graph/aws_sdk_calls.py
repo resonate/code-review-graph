@@ -417,6 +417,10 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
     "group": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
     "user": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
     "alias": re.compile(r"^alias/[A-Za-z0-9/_\-]{1,250}$"),
+    "web-acl": re.compile(r"^[A-Za-z0-9_\-]{1,128}$"),
+    "ip-set": re.compile(r"^[A-Za-z0-9_\-]{1,128}$"),
+    "workgroup": re.compile(r"^[A-Za-z0-9._\-]{1,128}$"),
+    "security-configuration": re.compile(r"^[A-Za-z0-9._\-]{1,128}$"),
     "policy": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
 }
 #: ARN resource prefix per kind for services ``reduce_arn`` does not know.

@@ -889,3 +889,83 @@ def test_a_kms_key_is_known_by_its_alias_and_never_by_its_id() -> None:
     # aws_kms_key has no name: it is not declared, and a key id or key ARN names nothing.
     assert all(e.extra["target_kind"] == "alias" for e in edges)
     no_values(edges_of(KEYS), "1234abcd", "111122223333", "example data key")
+
+
+# -- Types declared by name only --------------------------------------------------------------
+
+NAMED_ONLY = '''
+resource "aws_wafv2_web_acl" "edge" {
+  name  = "example-edge-acl"
+  scope = "REGIONAL"
+}
+resource "aws_wafv2_ip_set" "office" {
+  name               = "example-office"
+  scope              = "REGIONAL"
+  ip_address_version = "IPV4"
+  addresses          = ["192.0.2.0/24"]
+}
+resource "aws_athena_workgroup" "reports" {
+  name = "example-reports"
+}
+resource "aws_emr_security_configuration" "tls" {
+  name          = "example-tls"
+  configuration = "{}"
+}
+resource "aws_acm_certificate" "site" {
+  domain_name       = "www.example.com"
+  validation_method = "DNS"
+}
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id       = "vpc-0123456789abcdef0"
+  service_name = "com.amazonaws.us-east-1.s3"
+}
+resource "aws_wafv2_web_acl" "computed" {
+  name  = "${var.prefix}-acl"
+  scope = "REGIONAL"
+}
+'''
+
+
+def test_types_with_a_name_are_declared_and_types_without_one_are_skipped() -> None:
+    edges = edges_of(NAMED_ONLY)
+    found = {
+        (e.extra["service"], e.extra["target_kind"], e.target.rsplit(":", 1)[-1],
+         e.extra["operation"])
+        for e in edges
+    }
+    assert found == {
+        ("wafv2", "web-acl", "example-edge-acl", "declare"),
+        ("wafv2", "ip-set", "example-office", "declare"),
+        ("athena", "workgroup", "example-reports", "declare"),
+        ("emr", "security-configuration", "example-tls", "declare"),
+    }
+    # A certificate and a VPC endpoint have no name of their own; an address is never kept.
+    no_values(edges, "www.example.com", "com.amazonaws", "192.0.2.0", "var.prefix")
+
+
+def test_a_name_built_from_a_local_is_evaluated_for_the_new_types(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    source = '''
+locals {
+  stem = "example-${lower("APP")}"
+}
+resource "aws_security_group" "app" {
+  name = "${local.stem}-sg"
+}
+resource "aws_cloudwatch_log_group" "app" {
+  name = "/example/${local.stem}"
+}
+resource "aws_wafv2_web_acl" "nobody" {
+  name  = var.nobody_sets_this
+  scope = "REGIONAL"
+}
+'''
+    path = tmp_path / "unit" / "main.tf"
+    path.parent.mkdir()
+    path.write_text(source)
+    edges = edges_of(source, path, tmp_path)
+    assert refs(edges) == {
+        ("ec2", "example-app-sg", "declare", "", ""),
+        ("logs", "/example/example-app", "declare", "", ""),
+    }
+    assert all(e.extra["name_evaluated"] for e in edges)
