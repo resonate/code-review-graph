@@ -428,3 +428,58 @@ def test_route53_records_and_zones_join_by_their_written_names() -> None:
     # A zone id is not a name, a lookup by id names nothing, a computed record name is not
     # guessed, and what a record points at is never kept.
     no_values(edges_of(DNS), "Z0123456789", "var.host", "rds.amazonaws.com", "10.0.0.10")
+
+
+# -- Service discovery ------------------------------------------------------------------------
+
+DISCOVERY = '''
+data "aws_service_discovery_dns_namespace" "internal" {
+  name = "example.internal"
+  type = "DNS_PRIVATE"
+}
+resource "aws_service_discovery_private_dns_namespace" "own" {
+  name = "own.internal"
+  vpc  = "vpc-0123456789abcdef0"
+}
+resource "aws_service_discovery_service" "orders" {
+  name = "orders"
+  dns_config {
+    namespace_id = data.aws_service_discovery_dns_namespace.internal.id
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+  }
+}
+resource "aws_service_discovery_service" "billing" {
+  name         = "billing"
+  namespace_id = aws_service_discovery_private_dns_namespace.own.id
+}
+resource "aws_service_discovery_service" "elsewhere" {
+  name         = "elsewhere"
+  namespace_id = aws_service_discovery_private_dns_namespace.other_file.id
+}
+resource "aws_service_discovery_service" "pinned" {
+  name         = "pinned"
+  namespace_id = "ns-0123456789abcdef"
+}
+'''
+
+
+def test_a_discovery_service_is_keyed_by_its_name_and_its_namespace() -> None:
+    edges = [e for e in edges_of(DISCOVERY) if e.extra["service"] == "servicediscovery"]
+    consumer = "aws_service_discovery_service"
+    assert refs(edges) == {
+        ("servicediscovery", "own.internal", "declare", "", ""),
+        ("servicediscovery", "example.internal", "lookup", "data_lookup", ""),
+        ("servicediscovery", "example.internal", "reference", "namespace_id", consumer),
+        ("servicediscovery", "own.internal", "reference", "namespace_id", consumer),
+        ("servicediscovery", "?", "reference", "namespace_id", consumer),
+        ("servicediscovery", "orders.example.internal", "declare", "", ""),
+        ("servicediscovery", "billing.own.internal", "declare", "", ""),
+    }
+    orders = next(e for e in edges if e.target.endswith(":orders.example.internal"))
+    assert orders.extra["target_kind"] == "discovery-service"
+    assert orders.extra["namespace"] == "example.internal"
+    # A service whose namespace is not named in the file has no key, so no edge of its own.
+    no_values(edges, "elsewhere", "pinned", "ns-0123", "vpc-0123")

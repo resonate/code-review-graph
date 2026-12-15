@@ -29,6 +29,9 @@ A security group is named only through a reference to its block (``aws_security_
 or a ``data`` lookup by ``name``): an ``sg-`` id is not a name, and a lookup by tag or filter
 names nothing. A security group rule keeps its ports and protocol, never an address range.
 
+An ``aws_service_discovery_service`` is declared as ``<name>.<namespace name>`` when its
+``namespace_id`` points at a namespace named in the same file.
+
 A ``kafka_topic`` (Kafka provider) with a written ``name`` is a ``declare`` edge to
 ``kafka:<name>``, the node the Kafka listener and producer edges of application code point at.
 
@@ -69,6 +72,8 @@ LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
 HOSTED_ZONE: Target = ("route53", "hosted-zone")
+NAMESPACE: Target = ("servicediscovery", "namespace")
+DISCOVERY_SERVICE: Target = ("servicediscovery", "discovery-service")
 
 #: Terraform type -> ``(service, kind, name attribute)`` of every block that declares a name.
 DECLARABLE: dict[str, tuple[str, str, str]] = {
@@ -85,6 +90,8 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_alb_target_group": (TARGET_GROUP, ("name", "arn")),
     "aws_security_group": (SECURITY_GROUP, ("name",)),
     "aws_route53_zone": (HOSTED_ZONE, ("name",)),
+    "aws_service_discovery_dns_namespace": (NAMESPACE, ("name",)),
+    "aws_service_discovery_http_namespace": (NAMESPACE, ("name",)),
 }
 
 
@@ -138,6 +145,8 @@ RULES: dict[tuple[str, str], Rule] = {
     # The ``zone_id`` of a load balancer is not a block of this kind, so it gives no edge.
     ("*", "zone_id"): Rule(HOSTED_ZONE),
     ("*", "hosted_zone_id"): Rule(HOSTED_ZONE),
+    # The Cloud Map namespace a discovery service registers in.
+    ("*", "namespace_id"): Rule(NAMESPACE),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -173,6 +182,11 @@ POLICY_BLOCKS = frozenset({
 POLICY_DOCUMENT = "aws_iam_policy_document"
 #: A topic of the Kafka provider. Its edge goes to ``kafka:<topic>``, the target the listener
 #: and producer edges of application code use, so the declaration meets its users on one node.
+#: A Cloud Map service is known as ``<service>.<namespace>``, the name clients resolve.
+DISCOVERY_SERVICE_TYPE = "aws_service_discovery_service"
+_NAMESPACE_ID = re.compile(
+    r"^[ \t]*namespace_id[ \t]*=[ \t]*(?P<value>\S.*?)[ \t]*$", re.M,
+)
 KAFKA_TOPIC = "kafka_topic"
 KAFKA_PREFIX = "kafka:"
 KAFKA_RESOLUTION = "terraform_kafka_topic"
@@ -185,6 +199,7 @@ MARKERS = (
     b"security_group",
     b'"kafka_topic"',
     b"aws_route53_",
+    b"aws_service_discovery_",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -587,6 +602,34 @@ class Scan:
                     self.add(rule.target, rule.operation, match.group(1), named,
                              self.line_of(at), self.out.scopes.resource(rtype, label), extra)
 
+    def discovery_services(self) -> None:
+        """A Cloud Map service is declared as ``<its name>.<the name of its namespace>``.
+
+        The namespace is the block ``namespace_id`` points at, read in this file. With no such
+        name there is no key to give the service, so it gets no edge of its own (its
+        ``namespace_id`` reference is still written, for the join).
+        """
+        for start, _end, rtype, label, body in self.blocks:
+            if rtype != DISCOVERY_SERVICE_TYPE:
+                continue
+            span = _top_value(body, "name")
+            item = _ITEM.fullmatch(span[1]) if span else None
+            name = item.group("string")[1:-1] if item and item.group("string") else ""
+            where = _NAMESPACE_ID.search(body)
+            ref = _ITEM.fullmatch(_COMMENT.sub("", where.group("value"))) if where else None
+            named = self.reduce(ref, NAMESPACE, False) if ref is not None else None
+            if not name or "$" in name or named is None or not named[0]:
+                continue
+            full = f"{name}.{named[0]}"
+            if self.name_ok(DISCOVERY_SERVICE[1], full):
+                self.out.add(
+                    DISCOVERY_SERVICE[0], "declare", self.val(full), self.line_of(start),
+                    "terraform", kind=DISCOVERY_SERVICE[1], access="declare",
+                    source=self.out.scopes.resource(rtype, label),
+                    extra={"terraform_label": label, "terraform_type": rtype,
+                           "namespace": named[0]},
+                )
+
     def kafka_topics(self) -> None:
         """A ``kafka_topic`` block with a written name declares ``kafka:<name>``."""
         for start, _end, rtype, label, body in self.blocks:
@@ -688,4 +731,5 @@ def scan_refs(
     scan.attributes()
     scan.policy_documents()
     scan.kafka_topics()
+    scan.discovery_services()
     scan.loose_arns()

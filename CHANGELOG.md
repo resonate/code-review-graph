@@ -74,6 +74,11 @@
   by `name` (service `route53`, kinds `record` and `hosted-zone`); `data "aws_route53_zone"` by
   `name` is a lookup, and a `zone_id` that points at a zone block is a reference to the zone. A
   zone id and a record's values are never read.
+- Terraform Cloud Map names: a service discovery namespace is declared by `name`,
+  `data "aws_service_discovery_dns_namespace"` is a lookup by `name`, and an
+  `aws_service_discovery_service` is declared as `<service>.<namespace>` (kind
+  `discovery-service`) when its `namespace_id` points at a namespace named in the same file;
+  with no namespace name it gets no edge of its own.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.
