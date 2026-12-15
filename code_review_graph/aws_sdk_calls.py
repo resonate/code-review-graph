@@ -416,6 +416,7 @@ _NAME_RE: dict[str, re.Pattern[str]] = {
     "instance-profile": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
     "group": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
     "user": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
+    "alias": re.compile(r"^alias/[A-Za-z0-9/_\-]{1,250}$"),
     "policy": re.compile(r"^[A-Za-z0-9_+=,.@\-]{1,128}$"),
 }
 #: ARN resource prefix per kind for services ``reduce_arn`` does not know.

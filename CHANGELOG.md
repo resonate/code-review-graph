@@ -99,6 +99,11 @@
   group and user policy attachments, their ARNs in policy documents, and memberships:
   `aws_iam_user_group_membership` (`attach`) and `aws_iam_group_membership`, which owns the
   whole member list of its group and so carries `exclusive: true`.
+- Terraform KMS keys join by alias: `aws_kms_alias` is declared as `alias/<name>` (service
+  `kms`), and `data "aws_kms_alias"`, `data "aws_kms_key"` with an alias `key_id`,
+  `kms_key_id` / `kms_master_key_id` / `kms_key_arn` attributes and `alias/<name>` strings in a
+  policy document are references to it. `aws_kms_key` has no name and is not declared; a key
+  id or key ARN gives no edge.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

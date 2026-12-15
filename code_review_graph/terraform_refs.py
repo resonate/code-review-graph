@@ -41,6 +41,10 @@ method response, integration, deployment and stage is an edge on it through ``re
 with the ``route_path`` built from the ``path_part`` chain written in the file, the
 ``http_method``, the ``status_code`` and the ``stage`` name.
 
+A KMS key has no name, so ``aws_kms_key`` is not declared: the key is known by its alias.
+``aws_kms_alias`` is declared as ``alias/<name>``, and an ``alias/<name>`` string in a
+``kms_key_id`` style attribute, a ``data "aws_kms_key"`` lookup or a policy document names it.
+
 A ``kafka_topic`` (Kafka provider) with a written ``name`` is a ``declare`` edge to
 ``kafka:<name>``, the node the Kafka listener and producer edges of application code point at.
 
@@ -81,6 +85,8 @@ LOAD_BALANCER: Target = ("elasticloadbalancing", "load-balancer")
 TARGET_GROUP: Target = ("elasticloadbalancing", "target-group")
 SECURITY_GROUP: Target = ("ec2", "security-group")
 HOSTED_ZONE: Target = ("route53", "hosted-zone")
+#: A KMS key has no name of its own: it is known by its alias, written ``alias/<name>``.
+KMS_ALIAS: Target = ("kms", "alias")
 INSTANCE_PROFILE: Target = ("iam", "instance-profile")
 IAM_GROUP: Target = ("iam", "group")
 IAM_USER: Target = ("iam", "user")
@@ -116,6 +122,8 @@ DATA_LOOKUPS: dict[str, tuple[Target, tuple[str, ...]]] = {
     "aws_iam_instance_profile": (INSTANCE_PROFILE, ("name",)),
     "aws_iam_group": (IAM_GROUP, ("group_name",)),
     "aws_iam_user": (IAM_USER, ("user_name",)),
+    "aws_kms_alias": (KMS_ALIAS, ("name",)),
+    "aws_kms_key": (KMS_ALIAS, ("key_id",)),
 }
 
 
@@ -199,6 +207,12 @@ RULES: dict[tuple[str, str], Rule] = {
     ("aws_iam_group_policy", "group"): Rule(IAM_GROUP, plain=True),
     ("aws_iam_user_policy_attachment", "user"): Rule(IAM_USER, plain=True),
     ("aws_iam_user_policy", "user"): Rule(IAM_USER, plain=True),
+    # The key a resource is encrypted with, when it is given by alias (or by a block that
+    # is): a key id or a key ARN is not a name.
+    ("*", "kms_key_id"): Rule(KMS_ALIAS, plain=True),
+    ("*", "kms_master_key_id"): Rule(KMS_ALIAS, plain=True),
+    ("*", "kms_key_arn"): Rule(KMS_ALIAS, plain=True),
+    ("*", "kms_key"): Rule(KMS_ALIAS, plain=True),
 }
 #: Target -> pattern of a quoted ARN of that kind, wherever it is written in the file.
 LOOSE_ARNS: dict[Target, re.Pattern[str]] = {
@@ -221,6 +235,7 @@ ARN_PATTERNS: dict[Target, tuple[str, re.Pattern[str]]] = {
     INSTANCE_PROFILE: ("iam", re.compile(r"^instance-profile/(?:[^/*]+/)*([^/*]+)$")),
     IAM_GROUP: ("iam", re.compile(r"^group/(?:[^/*]+/)*([^/*]+)$")),
     IAM_USER: ("iam", re.compile(r"^user/(?:[^/*]+/)*([^/*]+)$")),
+    KMS_ALIAS: ("kms", re.compile(r"^(alias/[A-Za-z0-9/_\-]+)$")),
 }
 LISTENER_TYPES = frozenset({"aws_lb_listener", "aws_alb_listener"})
 LISTENER_RULE_TYPES = frozenset({"aws_lb_listener_rule", "aws_alb_listener_rule"})
@@ -301,6 +316,7 @@ MARKERS = (
     b"aws_batch_",
     b"aws_api_gateway_",
     b"aws_iam_instance_profile", b"aws_iam_group", b"aws_iam_user", b"instance_profile",
+    b"aws_kms_", b"kms_key", b"alias/",
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -318,7 +334,8 @@ _REF_ONLY = re.compile(_REF)
 _INTERPOLATED = re.compile(r'"\$\{[ \t]*([^"{}]+?)[ \t]*\}"')
 _COMMENT = re.compile(r"[ \t]+(?:#|//).*$")
 _STATEMENT_FIELD = re.compile(
-    r"\b(not_resources|resources|identifiers|NotResource|Resource|NotPrincipal|Principal)\b"
+    r"\b(not_resources|resources|identifiers|values|NotResource|Resource|NotPrincipal|Principal"
+    r"|Condition)\b"
 )
 _ROUTE_VALUES = {
     key: re.compile(key + r"[ \t]*\{[^{}]*?values[ \t]*=[ \t]*\[([^\]]*)\]", re.S)
@@ -326,7 +343,9 @@ _ROUTE_VALUES = {
 }
 _ROUTE_LABEL = re.compile(r"[A-Za-z0-9*?._\-/{}:]{1,128}")
 _PROTOCOL = re.compile(r"[A-Z_]{2,12}")
+_ALIAS_STRING = re.compile(r"alias/[A-Za-z0-9/_\-]{1,250}")
 _FIELD_NAMES = {
+    "values": "condition", "Condition": "condition",
     "identifiers": "principals", "Principal": "principals", "NotPrincipal": "principals",
 }
 #: Attributes of a block reference that stand for the resource itself.
@@ -878,6 +897,8 @@ class Scan:
                 wrapped = _INTERPOLATED.fullmatch(text) if text is not None else None
                 if text is not None and wrapped is None:
                     found = any_arn(text[1:-1]) if text.startswith('"arn:') else None
+                    if found is None and _ALIAS_STRING.fullmatch(text[1:-1]):
+                        found = (KMS_ALIAS, text[1:-1])
                     if found is None or not self.name_ok(found[0][1], found[1]):
                         continue
                     target, named = found[0], (found[1], None)

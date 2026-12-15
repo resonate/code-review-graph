@@ -810,3 +810,82 @@ def test_instance_profiles_groups_and_users_join_by_name() -> None:
         ("user", "example-ci", "arn_reference", "policy_document",
          "data.aws_iam_policy_document", False),
     }
+
+
+# -- KMS --------------------------------------------------------------------------------------
+
+KEYS = '''
+resource "aws_kms_key" "data" {
+  description = "example data key"
+}
+resource "aws_kms_alias" "data" {
+  name          = "alias/example-data"
+  target_key_id = aws_kms_key.data.key_id
+}
+data "aws_kms_alias" "shared" {
+  name = "alias/example-shared"
+}
+data "aws_kms_key" "by_alias" {
+  key_id = "alias/example-logs"
+}
+data "aws_kms_key" "by_id" {
+  key_id = "1234abcd-12ab-34cd-56ef-1234567890ab"
+}
+resource "aws_sqs_queue" "jobs" {
+  name              = "example-jobs"
+  kms_master_key_id = "alias/example-data"
+}
+resource "aws_cloudwatch_log_group" "app" {
+  name       = "/example/app"
+  kms_key_id = data.aws_kms_key.by_alias.arn
+}
+resource "aws_sns_topic" "alerts" {
+  name              = "example-alerts"
+  kms_master_key_id = data.aws_kms_alias.shared.name
+}
+resource "aws_ebs_volume" "disk" {
+  availability_zone = "us-east-1a"
+  kms_key_id        = aws_kms_key.data.arn
+}
+resource "aws_dynamodb_table" "orders" {
+  name = "example-orders"
+  server_side_encryption {
+    enabled     = true
+    kms_key_arn = "arn:aws:kms:us-east-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+  }
+}
+data "aws_iam_policy_document" "use_key" {
+  statement {
+    actions   = ["kms:Decrypt"]
+    resources = ["arn:aws:kms:us-east-1:111122223333:alias/example-data", "*"]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:RequestAlias"
+      values   = ["alias/example-shared"]
+    }
+  }
+}
+'''
+
+
+def test_a_kms_key_is_known_by_its_alias_and_never_by_its_id() -> None:
+    edges = [e for e in edges_of(KEYS) if e.extra["service"] == "kms"]
+    document = "data.aws_iam_policy_document"
+    assert refs(edges) == {
+        ("kms", "alias/example-data", "declare", "", ""),
+        ("kms", "alias/example-shared", "lookup", "data_lookup", ""),
+        ("kms", "alias/example-logs", "lookup", "data_lookup", ""),
+        ("kms", "alias/example-data", "reference", "kms_master_key_id", "aws_sqs_queue"),
+        ("kms", "alias/example-logs", "reference", "kms_key_id", "aws_cloudwatch_log_group"),
+        ("kms", "alias/example-shared", "reference", "kms_master_key_id", "aws_sns_topic"),
+        ("kms", "alias/example-data", "arn_reference", "policy_document", document),
+        ("kms", "alias/example-shared", "arn_reference", "policy_document", document),
+    }
+    fields = {
+        e.target.rsplit(":", 1)[-1]: e.extra["statement_field"]
+        for e in edges if e.extra.get("reference") == "policy_document"
+    }
+    assert fields == {"alias/example-data": "resources", "alias/example-shared": "condition"}
+    # aws_kms_key has no name: it is not declared, and a key id or key ARN names nothing.
+    assert all(e.extra["target_kind"] == "alias" for e in edges)
+    no_values(edges_of(KEYS), "1234abcd", "111122223333", "example data key")

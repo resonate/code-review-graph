@@ -87,6 +87,7 @@ NAMED_TYPES: dict[str, tuple[str, str, str]] = {
     "aws_iam_instance_profile": ("iam", "instance-profile", "name"),
     "aws_iam_group": ("iam", "group", "name"),
     "aws_iam_user": ("iam", "user", "name"),
+    "aws_kms_alias": ("kms", "alias", "name"),
 }
 #: Terraform type -> ``(service, kind)`` of a resource that can be named in an ARN attribute.
 REF_TYPES: dict[str, tuple[str, str]] = {
