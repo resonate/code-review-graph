@@ -44,6 +44,7 @@ from .errors import GraphStoreError
 from .graph import GraphStore, _sanitize_name
 from .repo_cache import MEMO
 from .terraform_links import open_store
+from .terraform_refs import KAFKA_PREFIX, KAFKA_RESOLUTION
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,16 @@ _SQL = (
     "AND json_extract(extra, '$.resolution') = ? "
     "AND json_extract(extra, '$.sdk') = 'terraform' ORDER BY file_path, line, id"
 )
+
+#: Kafka topics: the ``kafka_topic`` a Terraform file declares and the listeners and producers
+#: of application code, which share the ``kafka:<topic>`` target.
+_KAFKA_SQL = (
+    "SELECT file_path, line, target_qualified, extra, kind FROM edges "
+    "WHERE target_qualified >= 'kafka:' AND target_qualified < 'kafka;' "
+    "AND +kind IN ('REFERENCES', 'CONSUMES', 'PRODUCES') AND json_valid(extra) "
+    "ORDER BY file_path, line, id"
+)
+_KAFKA_SIDES = {"CONSUMES": "consumes", "PRODUCES": "produces"}
 
 Row = dict[str, Any]
 Key = tuple[str, str]
@@ -122,13 +133,34 @@ def _row(file: str, line: Any, target: str, info: Any) -> Optional[Row]:
     }
 
 
+def _kafka_row(file: str, line: Any, target: str, info: Any, kind: str) -> Optional[Row]:
+    """A Kafka topic edge as a row: a Terraform declaration, or code that uses the topic."""
+    if not isinstance(info, dict) or not target.startswith(KAFKA_PREFIX):
+        return None
+    topic = info.get("topic")
+    if not isinstance(topic, str) or target != KAFKA_PREFIX + topic:
+        return None
+    declared = kind == "REFERENCES" and info.get("resolution") == KAFKA_RESOLUTION
+    if not declared and kind not in _KAFKA_SIDES:
+        return None
+    return {
+        "file": file, "line": line, "name": topic, "service": "kafka", "kind": "topic",
+        "_key": "kafka:topic", "reference": "declare" if declared else _KAFKA_SIDES[kind],
+        "consumer_type": "", "exclusive": False, "matched_via": "literal", "_ref": None,
+        "_block": None, "_code": not declared,
+    }
+
+
 def rows_from_edges(edges: Iterable[Any], file: str) -> list[Row]:
     """The rows of one file's parsed *edges* (``EdgeInfo``), as *file*."""
     rows = []
     for edge in edges:
         if getattr(edge, "kind", "") != "REFERENCES":
             continue
-        row = _row(file, edge.line, str(edge.target), edge.extra)
+        row = (
+            _row(file, edge.line, str(edge.target), edge.extra)
+            or _kafka_row(file, edge.line, str(edge.target), edge.extra, "REFERENCES")
+        )
         if row is not None:
             rows.append(row)
     return rows
@@ -143,6 +175,14 @@ def read_rows(store: GraphStore, repo_path: Path) -> list[Row]:
         except ValueError:
             continue
         row = _row(_relative(file_path, repo_path), line, target, info)
+        if row is not None:
+            rows.append(row)
+    for file_path, line, target, raw, kind in store._conn.execute(_KAFKA_SQL).fetchall():
+        try:
+            info = json.loads(raw)
+        except ValueError:
+            continue
+        row = _kafka_row(_relative(file_path, repo_path), line, target, info, kind)
         if row is not None:
             rows.append(row)
     return resolve_refs(rows)
@@ -338,7 +378,8 @@ def registry_links(
             unreadable += 1
             continue
         rows_by_repo[index] = found
-        wanted.update((row["_key"], row["name"]) for row in found)
+        # A name counts when Terraform names it; code that uses a topic is only its other side.
+        wanted.update((row["_key"], row["name"]) for row in found if not row.get("_code"))
     if not wanted:
         return None
     for index, entry in enumerate(all_repos):

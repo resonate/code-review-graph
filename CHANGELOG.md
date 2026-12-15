@@ -66,6 +66,10 @@
   `referenced_security_group_id` on any resource (an ingress rule keeps its ports and protocol)
   are references through the block they point at. An `sg-` id and a lookup by tag or filter
   give no edge.
+- A `kafka_topic` (Kafka Terraform provider) with a written `name` is a `declare` edge to
+  `kafka:<name>`, the node the Kafka listener and producer edges of application code already
+  use, and `terraform_name_links` lists the code that consumes or produces the topic next to
+  the unit that declares it.
 - Terraform `aws_ssm_parameter` and `aws_iam_role` resources with a written (or statically
   evaluated, `name_evaluated`) name are now `declare` edges, so an `awssdk` call that reads an SSM
   parameter or assumes a role by name finds its Terraform owner instead of `no_owner_lookup`.

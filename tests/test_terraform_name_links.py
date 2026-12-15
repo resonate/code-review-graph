@@ -456,3 +456,45 @@ def test_a_change_that_names_no_shared_policy_adds_no_block(world: Path) -> None
     _git(root, "checkout", "-q", "main")
     reply = pr_blast_radius_func(head="pr", base="main", repo_root=str(root))
     assert reply["status"] == "ok" and "terraform_name_links" not in reply
+
+
+# -- Other kinds of name ----------------------------------------------------------------------
+
+LISTENER = '''
+package com.example;
+
+import org.springframework.kafka.annotation.KafkaListener;
+
+public class OrderListener {
+    @KafkaListener(topics = "example.orders")
+    public void onOrder(String body) {
+    }
+}
+'''
+
+
+def test_a_kafka_topic_meets_the_code_that_listens_to_it(world: Path) -> None:
+    topics = (
+        'resource "kafka_topic" "orders" {\n  name               = "example.orders"\n'
+        "  replication_factor = 3\n  partitions         = 6\n}\n"
+        'resource "kafka_topic" "unused" {\n  name = "example.unused"\n}\n'
+        'resource "kafka_topic" "computed" {\n  name = "${var.prefix}.orders"\n}\n'
+    )
+    make_repo(world, "example-topics", {"kafka/topics.tf": topics})
+    make_repo(world, "example-orders", {"src/main/java/com/example/OrderListener.java": LISTENER})
+    block = cross_repo_requests_func(
+        origin="terraform", repos=["example-topics"],
+    )["terraform_name_links"]
+    topic = next(p for p in block["names"] if p["service"] == "kafka")
+    assert (topic["kind"], topic["name"], topic["repos"]) == (
+        "topic", "example.orders", ["example-orders", "example-topics"],
+    )
+    assert {(r["repo"], r["reference"]) for r in topic["references"]} == {
+        ("example-topics", "declare"), ("example-orders", "consumes"),
+    }
+    # A topic nobody else names, and one whose name is not written, are not links.
+    assert [p["name"] for p in block["names"] if p["service"] == "kafka"] == ["example.orders"]
+    # Code alone does not make a Terraform name: the listener's repo has nothing to report.
+    assert "terraform_name_links" not in cross_repo_requests_func(
+        origin="terraform", repos=["example-orders"],
+    )

@@ -29,6 +29,9 @@ A security group is named only through a reference to its block (``aws_security_
 or a ``data`` lookup by ``name``): an ``sg-`` id is not a name, and a lookup by tag or filter
 names nothing. A security group rule keeps its ports and protocol, never an address range.
 
+A ``kafka_topic`` (Kafka provider) with a written ``name`` is a ``declare`` edge to
+``kafka:<name>``, the node the Kafka listener and producer edges of application code point at.
+
 ``exclusive`` is set for an attachment that detaches every policy it does not list:
 ``aws_iam_policy_attachment`` (it owns every attachment of the policy), ``managed_policy_arns``
 and the ``aws_iam_*_policy_attachments_exclusive`` resources.
@@ -162,12 +165,19 @@ POLICY_BLOCKS = frozenset({
     "aws_iam_group_policy",
 })
 POLICY_DOCUMENT = "aws_iam_policy_document"
+#: A topic of the Kafka provider. Its edge goes to ``kafka:<topic>``, the target the listener
+#: and producer edges of application code use, so the declaration meets its users on one node.
+KAFKA_TOPIC = "kafka_topic"
+KAFKA_PREFIX = "kafka:"
+KAFKA_RESOLUTION = "terraform_kafka_topic"
+_KAFKA_NAME = re.compile(r"[A-Za-z0-9._\-]{1,249}")
 #: A file with none of these holds nothing this module reads.
 MARKERS = (
     b'"aws_iam_policy"', b"_policy_attachment", b"managed_policy_arns", b":policy/",
     b"aws_iam_role", b"role_arn", b":role/", b"aws_iam_policy_document",
     b"aws_lb", b"aws_alb", b"target_group_arn", b"load_balancer_arn",
     b"security_group",
+    b'"kafka_topic"',
 )
 _MAX_LIST_CHARS = 8000
 _MAX_ITEMS = 50
@@ -570,6 +580,28 @@ class Scan:
                     self.add(rule.target, rule.operation, match.group(1), named,
                              self.line_of(at), self.out.scopes.resource(rtype, label), extra)
 
+    def kafka_topics(self) -> None:
+        """A ``kafka_topic`` block with a written name declares ``kafka:<name>``."""
+        for start, _end, rtype, label, body in self.blocks:
+            if rtype != KAFKA_TOPIC or len(self.out.edges) >= self.max_edges:
+                continue
+            span = _top_value(body, "name")
+            item = _ITEM.fullmatch(span[1]) if span else None
+            name = item.group("string")[1:-1] if item and item.group("string") else ""
+            if not _KAFKA_NAME.fullmatch(name):
+                continue
+            self.out.edges.append(self.out.make_edge(
+                kind="REFERENCES", source=self.out.scopes.resource(rtype, label),
+                target=KAFKA_PREFIX + name, file_path=self.out.scopes.file_path,
+                line=self.line_of(start),
+                extra={
+                    "resolution": KAFKA_RESOLUTION, "service": "kafka", "operation": "declare",
+                    "resource": name, "topic": name, "target_kind": "topic",
+                    "access": "declare", "sdk": "terraform", "terraform_type": rtype,
+                    "terraform_label": label, "confidence": 1.0, "confidence_tier": "EXTRACTED",
+                },
+            ))
+
     def policy_documents(self) -> None:
         """Every ARN and block ``.arn`` a policy document names (``resources``, ``principals``).
 
@@ -648,4 +680,5 @@ def scan_refs(
     scan.listener_blocks()
     scan.attributes()
     scan.policy_documents()
+    scan.kafka_topics()
     scan.loose_arns()
